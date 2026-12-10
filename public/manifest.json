@@ -1,0 +1,8 @@
+{
+  "name": "Yang Yang Gaming Shop",
+  "short_name": "Yang Shop",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#6d28d9"
+}
