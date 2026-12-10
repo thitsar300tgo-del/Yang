@@ -1,0 +1,1957 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  GAMES_CATALOG,
+  INITIAL_INBOX_MESSAGES,
+  PAYMENT_ACCOUNTS,
+  PROMO_SLIDES,
+  SHOP_CONTACT,
+} from '../data/catalog';
+import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
+import {
+  approveCloudOrder,
+  approveCloudRecharge,
+  claimCloudVipBonus,
+  createCloudOrder,
+  createCloudRecharge,
+  deriveUserIdFromPhone,
+  fetchCloudSnapshot,
+  notifyTelegramOrder,
+  notifyTelegramRecharge,
+  playCloudSpinWheel,
+  rejectCloudOrder,
+  rejectCloudRecharge,
+  resetAllCloudVipClaims,
+  resetCloudVipClaim,
+  syncShopSettingsToCloud,
+  type TelegramNotifyResult,
+} from '../lib/supabaseStore';
+import type {
+  GameItem,
+  GamePackage,
+  InboxMessage,
+  OrderRecord,
+  PaymentAccount,
+  PromoSlide,
+  RechargeRecord,
+  SavedGameId,
+  ServerRegion,
+  ShopSettings,
+  SpinWheelSegment,
+  SpinWheelSettings,
+  UserAccount,
+  VipClaimRecord,
+  VipTier,
+} from '../types/store';
+import { hashSecret, verifySecret } from '../utils/crypto';
+import {
+  DEFAULT_SPIN_WHEEL_SETTINGS,
+  computeSpinEligibility,
+  computeTodayApprovedDepositMmk,
+  getMyanmarDateKey,
+  resolveSpinWheelSettings,
+  selectSpinWheelWinner,
+} from '../utils/spinWheel';
+import {
+  DEFAULT_VIP_TIERS,
+  belongsToUser,
+  calculateVipDiscount,
+  computeCustomerVipSummary,
+  resolveVipTiers,
+} from '../utils/vip';
+import {
+  DEFAULT_CLASSIC_THEME_HEX,
+  normalizeStoreThemeHex,
+} from '../utils/storeTheme';
+
+const STORAGE_KEYS = {
+  user: 'yanyan_user_v1',
+  wallet: 'yanyan_wallet_mmk_v1',
+  savedIds: 'yanyan_saved_ids_v1',
+  orders: 'yanyan_orders_v1',
+  recharges: 'yanyan_recharges_v1',
+  messages: 'yanyan_messages_v1',
+  orderCounter: 'yanyan_order_counter_v1',
+  rechargeCounter: 'yanyan_recharge_counter_v1',
+  shopSettings: 'yanyan_shop_settings_v1',
+  gamesCatalog: 'yanyan_games_catalog_v1',
+  paymentAccounts: 'yanyan_payment_accounts_v1',
+  promoSlides: 'yanyan_promo_slides_v1',
+  vipClaims: 'yanyan_vip_claims_v1',
+  spinUsage: 'yanyan_spin_usage_v1',
+  legacyAdminPin: 'yanyan_admin_pin_v1',
+};
+
+const DEFAULT_ADMIN_PIN = '1234';
+
+const DEFAULT_SHOP_SETTINGS: ShopSettings = {
+  shopName: SHOP_CONTACT.brandName,
+  shopTagline: SHOP_CONTACT.brandTagline,
+  shopBio: 'Instant Delivery · 24/7 MMK Top-Up',
+  bgColor: DEFAULT_CLASSIC_THEME_HEX,
+  supportContact: {
+    phone: SHOP_CONTACT.phone,
+    phoneEnabled: true,
+    viber: SHOP_CONTACT.viber,
+    viberEnabled: true,
+    facebookLabel: SHOP_CONTACT.facebookLabel,
+    facebookUrl: SHOP_CONTACT.facebookUrl,
+    facebookEnabled: true,
+    hours: SHOP_CONTACT.hours,
+    extraChannels: [],
+  },
+  vipLevels: DEFAULT_VIP_TIERS,
+  spinWheel: DEFAULT_SPIN_WHEEL_SETTINGS,
+};
+
+function readArrayStorage<T>(key: string, fallback: T[]): T[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readRecordStorage<T>(key: string, fallback: Record<string, T>): Record<string, T> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, T>)
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readObjectStorage<T extends object>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as T)
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readNumberStorage(key: string, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(JSON.parse(raw));
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeGamesList(list: GameItem[]): GameItem[] {
+  return (Array.isArray(list) ? list : GAMES_CATALOG)
+    .filter((g): g is GameItem => Boolean(g && typeof g === 'object'))
+    .map((g) => ({
+      ...g,
+      title: g.title || 'Game',
+      shortTitle: g.shortTitle || g.title || 'Game',
+      subtitle: g.subtitle || '',
+      currencyName: g.currencyName || 'Coins',
+      idLabel: g.idLabel || 'Player ID',
+      idPlaceholder: g.idPlaceholder || 'Enter Player ID',
+      packages: {
+        Global: Array.isArray(g.packages?.Global) ? g.packages.Global : [],
+        Myanmar: Array.isArray(g.packages?.Myanmar) ? g.packages.Myanmar : [],
+      },
+    }));
+}
+
+function normalizePaymentAccountsList(list: PaymentAccount[]): PaymentAccount[] {
+  return (Array.isArray(list) ? list : PAYMENT_ACCOUNTS)
+    .filter((p): p is PaymentAccount => Boolean(p && typeof p === 'object'))
+    .map((p) => ({
+      ...p,
+      provider: p.provider || 'Payment',
+      accountNumber: p.accountNumber || '',
+      accountName: p.accountName || '',
+      shortCode: p.shortCode || 'PAY',
+      guideSteps: Array.isArray(p.guideSteps) ? p.guideSteps : [],
+    }));
+}
+
+function writeStorage<T>(key: string, value: T): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function formatNow(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+function sanitizeStoredRechargesForCache(list: RechargeRecord[]): RechargeRecord[] {
+  if (!Array.isArray(list)) return [];
+  // Never store giant base64 strings in localStorage when a cloud URL exists or size is huge
+  return list.map((item) => {
+    if (
+      item &&
+      item.screenshotPreview &&
+      item.screenshotPreview.startsWith('data:image/') &&
+      isSupabaseConfigured
+    ) {
+      return { ...item, screenshotPreview: undefined };
+    }
+    return item;
+  });
+}
+
+export function useStoreState() {
+  const [user, setUser] = useState<UserAccount | null>(() => {
+    const stored = readObjectStorage<Partial<UserAccount>>(STORAGE_KEYS.user, {});
+    if (!stored || !stored.phone || !stored.name || !stored.email) return null;
+    return {
+      userId: stored.userId || deriveUserIdFromPhone(stored.phone),
+      name: String(stored.name),
+      phone: String(stored.phone),
+      email: String(stored.email),
+      verifiedAt: stored.verifiedAt || new Date().toISOString(),
+      lastLoginAt: stored.lastLoginAt,
+    };
+  });
+  const [walletBalance, setWalletBalance] = useState<number>(() =>
+    readNumberStorage(STORAGE_KEYS.wallet, 0),
+  );
+  const [savedIds, setSavedIds] = useState<Record<string, SavedGameId>>(() =>
+    readRecordStorage<SavedGameId>(STORAGE_KEYS.savedIds, {}),
+  );
+  const [orders, setOrders] = useState<OrderRecord[]>(() =>
+    readArrayStorage<OrderRecord>(STORAGE_KEYS.orders, []),
+  );
+  const [recharges, setRecharges] = useState<RechargeRecord[]>(() =>
+    readArrayStorage<RechargeRecord>(STORAGE_KEYS.recharges, []),
+  );
+  const [messages, setMessages] = useState<InboxMessage[]>(() =>
+    readArrayStorage<InboxMessage>(STORAGE_KEYS.messages, INITIAL_INBOX_MESSAGES),
+  );
+  const [orderCounter, setOrderCounter] = useState<number>(() =>
+    readNumberStorage(STORAGE_KEYS.orderCounter, 0),
+  );
+  const [rechargeCounter, setRechargeCounter] = useState<number>(() =>
+    readNumberStorage(STORAGE_KEYS.rechargeCounter, 0),
+  );
+  const [shopSettings, setShopSettings] = useState<ShopSettings>(() => {
+    const stored = readObjectStorage<Partial<ShopSettings>>(
+      STORAGE_KEYS.shopSettings,
+      DEFAULT_SHOP_SETTINGS,
+    );
+    return {
+      ...DEFAULT_SHOP_SETTINGS,
+      ...stored,
+      shopName: stored.shopName || DEFAULT_SHOP_SETTINGS.shopName,
+      shopTagline: stored.shopTagline || DEFAULT_SHOP_SETTINGS.shopTagline,
+      shopBio: stored.shopBio || DEFAULT_SHOP_SETTINGS.shopBio,
+      bgColor: normalizeStoreThemeHex(stored.bgColor),
+      vipLevels: resolveVipTiers(stored.vipLevels),
+      spinWheel: resolveSpinWheelSettings(stored.spinWheel),
+    };
+  });
+  const [games, setGames] = useState<GameItem[]>(() =>
+    normalizeGamesList(readArrayStorage<GameItem>(STORAGE_KEYS.gamesCatalog, GAMES_CATALOG)),
+  );
+  const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>(() =>
+    normalizePaymentAccountsList(
+      readArrayStorage<PaymentAccount>(STORAGE_KEYS.paymentAccounts, PAYMENT_ACCOUNTS),
+    ),
+  );
+  const [promoSlides, setPromoSlides] = useState<PromoSlide[]>(() =>
+    readArrayStorage<PromoSlide>(STORAGE_KEYS.promoSlides, PROMO_SLIDES),
+  );
+  const [vipClaims, setVipClaims] = useState<VipClaimRecord[]>(() =>
+    readArrayStorage<VipClaimRecord>(STORAGE_KEYS.vipClaims, []),
+  );
+  const [spinUsageState, setSpinUsageState] = useState<{
+    dateKey: string;
+    counts: Record<string, { count: number; lastAt: string }>;
+  }>(() =>
+    readObjectStorage(STORAGE_KEYS.spinUsage, {
+      dateKey: getMyanmarDateKey(),
+      counts: {},
+    }),
+  );
+  const [currentMyanmarDayKey, setCurrentMyanmarDayKey] = useState<string>(() =>
+    getMyanmarDateKey(),
+  );
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+
+  const latestRef = useRef({
+    shopSettings,
+    games,
+    paymentAccounts,
+    promoSlides,
+    user,
+  });
+  latestRef.current = {
+    shopSettings,
+    games,
+    paymentAccounts,
+    promoSlides,
+    user,
+  };
+
+  const recentlyLocalOrderIdsRef = useRef<Set<string>>(new Set());
+  const recentlyLocalRechargeIdsRef = useRef<Set<string>>(new Set());
+  const realtimeRefreshTimerRef = useRef<number | null>(null);
+  const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
+
+  // Migrate any legacy plain-text Admin PIN into PBKDF2 hash and remove legacy key
+  useEffect(() => {
+    const migrateLegacyPin = async () => {
+      try {
+        const legacyRaw = window.localStorage.getItem(STORAGE_KEYS.legacyAdminPin);
+        if (!legacyRaw) return;
+        const parsed = JSON.parse(legacyRaw) as string;
+        window.localStorage.removeItem(STORAGE_KEYS.legacyAdminPin);
+        if (typeof parsed === 'string' && parsed.trim().length >= 4 && !shopSettings.adminPinHash) {
+          const hashed = await hashSecret(parsed.trim());
+          setShopSettings((prev) => ({ ...prev, adminPinHash: hashed }));
+        }
+      } catch {
+        window.localStorage.removeItem(STORAGE_KEYS.legacyAdminPin);
+      }
+    };
+    void migrateLegacyPin();
+  }, [shopSettings.adminPinHash]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.user, user);
+  }, [user]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.wallet, walletBalance);
+  }, [walletBalance]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.savedIds, savedIds);
+  }, [savedIds]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.orders, orders);
+  }, [orders]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.recharges, sanitizeStoredRechargesForCache(recharges));
+  }, [recharges]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.messages, messages);
+  }, [messages]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.orderCounter, orderCounter);
+  }, [orderCounter]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.rechargeCounter, rechargeCounter);
+  }, [rechargeCounter]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.shopSettings, shopSettings);
+  }, [shopSettings]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.gamesCatalog, games);
+  }, [games]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.paymentAccounts, paymentAccounts);
+  }, [paymentAccounts]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.promoSlides, promoSlides);
+  }, [promoSlides]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.vipClaims, vipClaims);
+  }, [vipClaims]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEYS.spinUsage, spinUsageState);
+  }, [spinUsageState]);
+
+  const refreshCloudData = useCallback(
+    async (
+      explicitUserId?: string,
+      options?: { silent?: boolean; force?: boolean },
+    ): Promise<boolean> => {
+      if (!isSupabaseConfigured) return false;
+      if (inFlightRefreshRef.current && !options?.force) {
+        return inFlightRefreshRef.current;
+      }
+
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setIsSyncingCloud(true);
+      }
+
+      const task = (async () => {
+        try {
+          const uid = explicitUserId ?? latestRef.current.user?.userId;
+          const snapshot = await fetchCloudSnapshot(uid);
+          if (!snapshot) return false;
+
+          setOrders(Array.isArray(snapshot.orders) ? snapshot.orders : []);
+          setRecharges(Array.isArray(snapshot.recharges) ? snapshot.recharges : []);
+
+          if (snapshot.shopSettings) {
+            setShopSettings((prev) => ({
+              ...prev,
+              ...snapshot.shopSettings,
+              shopName: snapshot.shopSettings?.shopName || prev.shopName,
+              shopTagline: snapshot.shopSettings?.shopTagline || prev.shopTagline,
+              shopBio: snapshot.shopSettings?.shopBio || prev.shopBio,
+              bgColor: snapshot.shopSettings?.bgColor
+                ? normalizeStoreThemeHex(snapshot.shopSettings.bgColor)
+                : prev.bgColor,
+              supportContact: snapshot.shopSettings?.supportContact || prev.supportContact,
+              vipLevels:
+                snapshot.shopSettings?.vipLevels !== undefined
+                  ? resolveVipTiers(snapshot.shopSettings.vipLevels)
+                  : resolveVipTiers(prev.vipLevels),
+              spinWheel:
+                snapshot.shopSettings?.spinWheel !== undefined
+                  ? resolveSpinWheelSettings(snapshot.shopSettings.spinWheel)
+                  : resolveSpinWheelSettings(prev.spinWheel),
+            }));
+          }
+          if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));
+          if (Array.isArray(snapshot.paymentAccounts)) {
+            setPaymentAccounts(normalizePaymentAccountsList(snapshot.paymentAccounts));
+          }
+          if (Array.isArray(snapshot.promoSlides)) setPromoSlides(snapshot.promoSlides);
+          if (Array.isArray(snapshot.vipClaims)) setVipClaims(snapshot.vipClaims);
+          if (
+            typeof snapshot.userWalletBalance === 'number' &&
+            Number.isFinite(snapshot.userWalletBalance) &&
+            recentlyLocalOrderIdsRef.current.size === 0
+          ) {
+            setWalletBalance(snapshot.userWalletBalance);
+          }
+          if (uid && typeof snapshot.userSpinsUsedToday === 'number') {
+            const todayKey = getMyanmarDateKey();
+            const count = Math.max(0, snapshot.userSpinsUsedToday);
+            setSpinUsageState((prev) => ({
+              dateKey: todayKey,
+              counts: {
+                ...(prev.dateKey === todayKey ? prev.counts : {}),
+                [uid]: {
+                  count,
+                  lastAt:
+                    prev.dateKey === todayKey && prev.counts[uid]?.lastAt
+                      ? prev.counts[uid].lastAt
+                      : new Date().toISOString(),
+                },
+              },
+            }));
+          }
+          return true;
+        } catch {
+          return false;
+        } finally {
+          inFlightRefreshRef.current = null;
+          if (!silent) {
+            setIsSyncingCloud(false);
+          }
+        }
+      })();
+
+      inFlightRefreshRef.current = task;
+      return task;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (isSupabaseConfigured) {
+      void refreshCloudData(user?.userId, { silent: true });
+    }
+  }, [refreshCloudData, user?.userId]);
+
+  const hasPendingItems =
+    (Array.isArray(recharges) ? recharges : []).some((r) => r.status === 'စစ်ဆေးဆဲ') ||
+    (Array.isArray(orders) ? orders : []).some(
+      (o) => o.status === 'စစ်ဆေးဆဲ' || o.status === 'လုပ်ဆောင်နေပါသည်',
+    );
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+
+    const syncIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshCloudData(latestRef.current.user?.userId, { silent: true });
+      }
+    };
+
+    const scheduleRealtimeRefresh = (delayMs = 600) => {
+      if (realtimeRefreshTimerRef.current !== null) {
+        window.clearTimeout(realtimeRefreshTimerRef.current);
+      }
+      realtimeRefreshTimerRef.current = window.setTimeout(() => {
+        realtimeRefreshTimerRef.current = null;
+        void refreshCloudData(latestRef.current.user?.userId, { silent: true });
+      }, delayMs);
+    };
+
+    const onStorageSync = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEYS.shopSettings && event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue) as ShopSettings;
+          if (parsed && typeof parsed === 'object') {
+            setShopSettings((prev) => ({
+              ...prev,
+              ...parsed,
+              bgColor: normalizeStoreThemeHex(parsed.bgColor ?? prev.bgColor),
+            }));
+          }
+        } catch {
+          // Ignore malformed storage payload
+        }
+      }
+    };
+
+    window.addEventListener('focus', syncIfVisible);
+    window.addEventListener('storage', onStorageSync);
+    document.addEventListener('visibilitychange', syncIfVisible);
+
+    const intervalMs = hasPendingItems ? 15000 : 45000;
+    const timer = window.setInterval(syncIfVisible, intervalMs);
+
+    const client = supabase;
+    const realtimeChannel = client
+      ? client
+          .channel('yanyan_orders_recharges_realtime')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'orders' },
+            (payload) => {
+              const row = payload?.new as { id?: string; status?: string } | undefined;
+              if (
+                row?.id &&
+                recentlyLocalOrderIdsRef.current.has(row.id) &&
+                (!row.status || row.status === 'စစ်ဆေးဆဲ')
+              ) {
+                return;
+              }
+              scheduleRealtimeRefresh(550);
+            },
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'recharges' },
+            (payload) => {
+              const row = payload?.new as { id?: string; status?: string } | undefined;
+              if (
+                row?.id &&
+                recentlyLocalRechargeIdsRef.current.has(row.id) &&
+                (!row.status || row.status === 'စစ်ဆေးဆဲ')
+              ) {
+                return;
+              }
+              scheduleRealtimeRefresh(550);
+            },
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'shop_settings' },
+            () => {
+              scheduleRealtimeRefresh(350);
+            },
+          )
+          .subscribe()
+      : null;
+
+    return () => {
+      window.removeEventListener('focus', syncIfVisible);
+      window.removeEventListener('storage', onStorageSync);
+      document.removeEventListener('visibilitychange', syncIfVisible);
+      window.clearInterval(timer);
+      if (realtimeRefreshTimerRef.current !== null) {
+        window.clearTimeout(realtimeRefreshTimerRef.current);
+        realtimeRefreshTimerRef.current = null;
+      }
+      if (client && realtimeChannel) {
+        void client.removeChannel(realtimeChannel).catch(() => {});
+      }
+    };
+  }, [hasPendingItems, refreshCloudData]);
+
+  const pushSettingsSnapshotToCloud = useCallback(
+    (overrides?: {
+      shopSettings?: ShopSettings;
+      games?: GameItem[];
+      paymentAccounts?: PaymentAccount[];
+      promoSlides?: PromoSlide[];
+    }) => {
+      if (!isSupabaseConfigured) return;
+      const snap = {
+        shopSettings: overrides?.shopSettings || latestRef.current.shopSettings,
+        games: overrides?.games || latestRef.current.games,
+        paymentAccounts: overrides?.paymentAccounts || latestRef.current.paymentAccounts,
+        promoSlides: overrides?.promoSlides || latestRef.current.promoSlides,
+      };
+      void syncShopSettingsToCloud(snap).catch(() => {
+        // Keep local state resilient if network fails temporarily
+      });
+    },
+    [],
+  );
+
+  const loginUser = useCallback((account: UserAccount, cloudWalletBalance?: number) => {
+    setUser(account);
+    if (typeof cloudWalletBalance === 'number') {
+      setWalletBalance(cloudWalletBalance);
+    }
+    const welcomeMsg: InboxMessage = {
+      id: `msg-login-${Date.now()}`,
+      title: `မင်္ဂလာပါ ${account.name}`,
+      body: `Gmail (${account.email}) ဖြင့် အကောင့်အတည်ပြု ဝင်ရောက်ပြီးပါပြီ။ Recharge ပြုလုပ်ပြီး ဂိမ်းပစ္စည်းများ ဝယ်ယူနိုင်ပါပြီ။`,
+      createdAt: formatNow(),
+      read: false,
+      kind: 'system',
+    };
+    setMessages((prev) => [welcomeMsg, ...prev]);
+  }, []);
+
+  const logoutUser = useCallback(() => {
+    setUser(null);
+    if (isSupabaseConfigured) {
+      setWalletBalance(0);
+      void supabase?.auth.signOut().catch(() => {});
+    }
+  }, []);
+
+  const saveGameId = useCallback((gameId: string, userId: string, serverId?: string) => {
+    setSavedIds((prev) => ({
+      ...prev,
+      [gameId]: {
+        gameId,
+        userId: userId.trim(),
+        serverId: serverId?.trim() || undefined,
+        updatedAt: formatNow(),
+      },
+    }));
+  }, []);
+
+  const removeSavedGameId = useCallback((gameId: string) => {
+    setSavedIds((prev) => {
+      const next = { ...prev };
+      delete next[gameId];
+      return next;
+    });
+  }, []);
+
+  const vipLevels = useMemo(
+    () => resolveVipTiers(shopSettings.vipLevels),
+    [shopSettings.vipLevels],
+  );
+
+  const vipSummary = useMemo(
+    () =>
+      computeCustomerVipSummary({
+        user,
+        orders,
+        vipTiers: vipLevels,
+        vipClaims,
+      }),
+    [user, orders, vipLevels, vipClaims],
+  );
+
+  const currentVipTierRef = useRef<VipTier | null>(null);
+  currentVipTierRef.current = vipSummary.currentTier;
+
+  const placeOrder = useCallback(
+    async (params: {
+      gameId: string;
+      gameTitle: string;
+      serverRegion: ServerRegion;
+      packageId: string;
+      packageName: string;
+      quantity: number;
+      unitPriceMmk: number;
+      gameUserId: string;
+      gameServerId?: string;
+      onTelegramResult?: (result: TelegramNotifyResult) => void;
+    }): Promise<OrderRecord | null> => {
+      const originalPriceMmk = params.unitPriceMmk * params.quantity;
+      const discountCalc = calculateVipDiscount(originalPriceMmk, currentVipTierRef.current);
+      const totalPriceMmk = discountCalc.finalAmountMmk;
+      if (walletBalance < totalPriceMmk) {
+        return null;
+      }
+
+      const id = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const currentUser = latestRef.current.user;
+      const createdAtFallback = formatNow();
+
+      const dispatchOrderTelegramInBackground = (orderRecord: OrderRecord) => {
+        void notifyTelegramOrder({
+          id: orderRecord.id,
+          order_code: orderRecord.orderNo,
+          user_id: orderRecord.userId ?? currentUser?.userId ?? null,
+          user_name: orderRecord.userName ?? currentUser?.name ?? null,
+          user_phone: orderRecord.userPhone ?? currentUser?.phone ?? null,
+          user_email: orderRecord.userEmail ?? currentUser?.email ?? null,
+          game_id: orderRecord.gameId,
+          game_title: orderRecord.gameTitle,
+          pack_id: orderRecord.packageId,
+          pack_name: orderRecord.packageName,
+          server_region: orderRecord.serverRegion,
+          game_id_value: orderRecord.gameUserId,
+          server_id_value: orderRecord.gameServerId ?? null,
+          quantity: orderRecord.quantity,
+          unit_amount: orderRecord.unitPriceMmk,
+          original_amount: orderRecord.originalPriceMmk ?? null,
+          discount_percent: orderRecord.discountPercent ?? 0,
+          discount_amount: orderRecord.discountAmountMmk ?? 0,
+          vip_level: orderRecord.vipLevelName ?? null,
+          total_amount: orderRecord.totalPriceMmk,
+          status: orderRecord.status,
+          created_at: new Date().toISOString(),
+        })
+          .then((res) => {
+            params.onTelegramResult?.(res);
+          })
+          .catch((err) => {
+            params.onTelegramResult?.({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Telegram notification failed',
+            });
+          });
+      };
+
+      if (isSupabaseConfigured) {
+        const optimisticOrder: OrderRecord = {
+          id,
+          orderNo: '#...',
+          userId: currentUser?.userId,
+          userName: currentUser?.name,
+          userPhone: currentUser?.phone,
+          userEmail: currentUser?.email,
+          gameId: params.gameId,
+          gameTitle: params.gameTitle,
+          serverRegion: params.serverRegion,
+          packageId: params.packageId,
+          packageName: params.packageName,
+          quantity: params.quantity,
+          unitPriceMmk: params.unitPriceMmk,
+          originalPriceMmk:
+            discountCalc.discountAmountMmk > 0 ? discountCalc.originalTotalMmk : undefined,
+          discountPercent:
+            discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
+          discountAmountMmk:
+            discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
+          vipLevelName: discountCalc.vipLevelName,
+          totalPriceMmk,
+          gameUserId: params.gameUserId,
+          gameServerId: params.gameServerId,
+          status: 'စစ်ဆေးဆဲ',
+          createdAt: createdAtFallback,
+        };
+
+        recentlyLocalOrderIdsRef.current.add(id);
+        window.setTimeout(() => recentlyLocalOrderIdsRef.current.delete(id), 15000);
+
+        // Optimistic UI: immediately update wallet balance & prepend pending order
+        setWalletBalance((prev) => Math.max(0, prev - totalPriceMmk));
+        setOrders((prev) => [optimisticOrder, ...prev]);
+
+        let created: OrderRecord;
+        try {
+          created = await createCloudOrder({
+            id,
+            user: currentUser,
+            gameId: params.gameId,
+            gameTitle: params.gameTitle,
+            serverRegion: params.serverRegion,
+            packageId: params.packageId,
+            packageName: params.packageName,
+            quantity: params.quantity,
+            unitPriceMmk: params.unitPriceMmk,
+            originalPriceMmk:
+              discountCalc.discountAmountMmk > 0 ? discountCalc.originalTotalMmk : undefined,
+            discountPercent:
+              discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
+            discountAmountMmk:
+              discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
+            vipLevelName: discountCalc.vipLevelName,
+            totalPriceMmk,
+            gameUserId: params.gameUserId,
+            gameServerId: params.gameServerId,
+          });
+        } catch (err) {
+          recentlyLocalOrderIdsRef.current.delete(id);
+          setWalletBalance((prev) => prev + totalPriceMmk);
+          setOrders((prev) => prev.filter((o) => o.id !== id));
+          throw err;
+        }
+
+        setOrders((prev) =>
+          prev.some((o) => o.id === id)
+            ? prev.map((o) => (o.id === id ? created : o))
+            : [created, ...prev],
+        );
+        setMessages((prev) => [
+          {
+            id: `msg-ord-${Date.now()}`,
+            title: `Order ${created.orderNo} လက်ခံရရှိပါပြီ`,
+            body: `${params.gameTitle} (${params.packageName} x${params.quantity}) · ID: ${params.gameUserId}${params.gameServerId ? ` (${params.gameServerId})` : ''}${discountCalc.discountAmountMmk > 0 ? ` · ${discountCalc.vipLevelName} (-${discountCalc.discountPercent}% VIP Discount)` : ''} ကို Admin အတည်ပြုရန် စောင့်ဆိုင်းနေပါသည်။`,
+            createdAt: created.createdAt || createdAtFallback,
+            read: false,
+            kind: 'order',
+          },
+          ...prev,
+        ]);
+
+        dispatchOrderTelegramInBackground(created);
+        return created;
+      }
+
+      const nextCounter = orderCounter + 1;
+      const orderNo = `#${String(nextCounter).padStart(4, '0')}`;
+
+      const newOrder: OrderRecord = {
+        id,
+        orderNo,
+        userId: currentUser?.userId,
+        userName: currentUser?.name,
+        userPhone: currentUser?.phone,
+        userEmail: currentUser?.email,
+        gameId: params.gameId,
+        gameTitle: params.gameTitle,
+        serverRegion: params.serverRegion,
+        packageId: params.packageId,
+        packageName: params.packageName,
+        quantity: params.quantity,
+        unitPriceMmk: params.unitPriceMmk,
+        originalPriceMmk:
+          discountCalc.discountAmountMmk > 0 ? discountCalc.originalTotalMmk : undefined,
+        discountPercent:
+          discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
+        discountAmountMmk:
+          discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
+        vipLevelName: discountCalc.vipLevelName,
+        totalPriceMmk,
+        gameUserId: params.gameUserId,
+        gameServerId: params.gameServerId,
+        status: 'စစ်ဆေးဆဲ',
+        createdAt: createdAtFallback,
+      };
+
+      setOrderCounter(nextCounter);
+      setWalletBalance((prev) => Math.max(0, prev - totalPriceMmk));
+      setOrders((prev) => [newOrder, ...prev]);
+      setMessages((prev) => [
+        {
+          id: `msg-ord-${Date.now()}`,
+          title: `Order ${orderNo} လက်ခံရရှိပါပြီ`,
+          body: `${params.gameTitle} (${params.packageName} x${params.quantity}) · ID: ${params.gameUserId}${params.gameServerId ? ` (${params.gameServerId})` : ''}${discountCalc.discountAmountMmk > 0 ? ` · ${discountCalc.vipLevelName} (-${discountCalc.discountPercent}% VIP Discount)` : ''} ကို Admin အတည်ပြုရန် စောင့်ဆိုင်းနေပါသည်။`,
+          createdAt: createdAtFallback,
+          read: false,
+          kind: 'order',
+        },
+        ...prev,
+      ]);
+
+      dispatchOrderTelegramInBackground(newOrder);
+      return newOrder;
+    },
+    [orderCounter, walletBalance],
+  );
+
+  const approveOrder = useCallback(
+    async (orderId: string) => {
+      const target = orders.find((o) => o.id === orderId);
+      if (
+        !target ||
+        (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
+      ) {
+        return;
+      }
+
+      if (isSupabaseConfigured) {
+        const updated = await approveCloudOrder(orderId).catch(() => null);
+        if (!updated) return;
+      }
+
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, status: 'အတည်ပြုပြီး' } : o,
+        ),
+      );
+      setMessages((msgs) => [
+        {
+          id: `msg-ord-ok-${Date.now()}`,
+          title: `Order ${target.orderNo} အတည်ပြုပြီးပါပြီ`,
+          body: `${target.gameTitle} (${target.packageName} x${target.quantity}) ကို ID: ${target.gameUserId}${target.gameServerId ? ` (${target.gameServerId})` : ''} သို့ ပေးပို့အတည်ပြုပြီးပါပြီ။`,
+          createdAt: formatNow(),
+          read: false,
+          kind: 'order',
+        },
+        ...msgs,
+      ]);
+    },
+    [orders],
+  );
+
+  const rejectOrder = useCallback(
+    async (orderId: string, reason?: string) => {
+      const target = orders.find((o) => o.id === orderId);
+      if (
+        !target ||
+        (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
+      ) {
+        return;
+      }
+
+      const trimmedReason = reason?.trim() || '';
+      const defaultReason = 'Order ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။';
+      const savedNote = trimmedReason || defaultReason;
+      const now = formatNow();
+
+      if (isSupabaseConfigured) {
+        const updated = await rejectCloudOrder(orderId, savedNote).catch(() => null);
+        if (!updated) return;
+      }
+
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId
+            ? { ...o, status: 'ပယ်ဖျက်ပြီး', adminNote: savedNote }
+            : o,
+        ),
+      );
+
+      const currentUserId = latestRef.current.user?.userId;
+      if (!target.userId || !currentUserId || target.userId === currentUserId) {
+        setWalletBalance((bal) => bal + target.totalPriceMmk);
+      }
+
+      setMessages((msgs) => [
+        {
+          id: `msg-ord-rej-${Date.now()}`,
+          title: `Order ${target.orderNo} ပယ်ဖျက်ပြီး ငွေပြန်အမ်းပြီးပါပြီ`,
+          body: trimmedReason
+            ? `${target.gameTitle} (${target.packageName}) — အကြောင်းပြချက်: ${trimmedReason} · ${target.totalPriceMmk.toLocaleString('en-US')} MMK ကို Wallet ထဲသို့ ပြန်လည်ထည့်သွင်းပေးပြီးပါပြီ။`
+            : `${target.gameTitle} (${target.packageName}) — ${defaultReason} (${target.totalPriceMmk.toLocaleString('en-US')} MMK ကို Wallet ထဲသို့ ပြန်လည်ထည့်သွင်းပေးပြီးပါပြီ။)`,
+          createdAt: now,
+          read: false,
+          kind: 'order',
+        },
+        ...msgs,
+      ]);
+    },
+    [orders],
+  );
+
+  const submitRecharge = useCallback(
+    async (params: {
+      amountMmk: number;
+      provider: string;
+      accountNumber: string;
+      receiptFile?: File;
+      precompressedBlob?: Blob;
+      screenshotPreview?: string;
+      screenshotName?: string;
+      onTelegramResult?: (result: TelegramNotifyResult) => void;
+    }): Promise<RechargeRecord> => {
+      const id = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const currentUser = latestRef.current.user;
+
+      if (isSupabaseConfigured) {
+        recentlyLocalRechargeIdsRef.current.add(id);
+        window.setTimeout(() => recentlyLocalRechargeIdsRef.current.delete(id), 15000);
+
+        let created: RechargeRecord;
+        try {
+          created = await createCloudRecharge({
+            id,
+            user: currentUser,
+            amountMmk: params.amountMmk,
+            provider: params.provider,
+            accountNumber: params.accountNumber,
+            receiptFile: params.receiptFile,
+            precompressedBlob: params.precompressedBlob,
+            receiptName: params.screenshotName,
+          });
+        } catch (err) {
+          recentlyLocalRechargeIdsRef.current.delete(id);
+          throw err;
+        }
+
+        setRecharges((prev) => [created, ...prev]);
+        setMessages((prev) => [
+          {
+            id: `msg-rec-${Date.now()}`,
+            title: `Recharge ${created.rechargeNo} လက်ခံရရှိပါပြီ`,
+            body: `${params.provider} မှ ${params.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှုကို Admin စစ်ဆေးနေပါသည်။`,
+            createdAt: created.createdAt || formatNow(),
+            read: false,
+            kind: 'recharge',
+          },
+          ...prev,
+        ]);
+
+        // Send Telegram notification in background without blocking UI completion
+        void notifyTelegramRecharge({
+          id: created.id,
+          recharge_code: created.rechargeNo,
+          user_id: created.userId ?? currentUser?.userId ?? null,
+          user_name: created.userName ?? currentUser?.name ?? null,
+          user_phone: created.userPhone ?? currentUser?.phone ?? null,
+          user_email: created.userEmail ?? currentUser?.email ?? null,
+          payment_method: created.provider,
+          account_number: created.accountNumber,
+          amount: created.amountMmk,
+          receipt_url: created.screenshotPreview ?? null,
+          receipt_name: created.screenshotName ?? params.screenshotName ?? null,
+          status: created.status,
+          created_at: new Date().toISOString(),
+        })
+          .then((res) => {
+            params.onTelegramResult?.(res);
+          })
+          .catch((err) => {
+            params.onTelegramResult?.({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Telegram notification failed',
+            });
+          });
+
+        return created;
+      }
+
+      const nextCounter = rechargeCounter + 1;
+      const rechargeNo = `RC-${String(nextCounter).padStart(4, '0')}`;
+      const createdAt = formatNow();
+
+      const createdAtIso = new Date().toISOString();
+      const newRecharge: RechargeRecord = {
+        id,
+        rechargeNo,
+        userId: currentUser?.userId,
+        userName: currentUser?.name,
+        userPhone: currentUser?.phone,
+        userEmail: currentUser?.email,
+        amountMmk: params.amountMmk,
+        provider: params.provider,
+        accountNumber: params.accountNumber,
+        screenshotPreview: params.screenshotPreview,
+        screenshotName: params.screenshotName,
+        status: 'စစ်ဆေးဆဲ',
+        createdAt,
+        createdAtIso,
+      };
+
+      setRechargeCounter(nextCounter);
+      setRecharges((prev) => [newRecharge, ...prev]);
+      setMessages((prev) => [
+        {
+          id: `msg-rec-${Date.now()}`,
+          title: `Recharge ${rechargeNo} လက်ခံရရှိပါပြီ`,
+          body: `${params.provider} မှ ${params.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှုကို Admin စစ်ဆေးနေပါသည်။`,
+          createdAt,
+          read: false,
+          kind: 'recharge',
+        },
+        ...prev,
+      ]);
+
+      return newRecharge;
+    },
+    [rechargeCounter],
+  );
+
+  const approveRecharge = useCallback(
+    async (rechargeId: string) => {
+      const target = recharges.find((r) => r.id === rechargeId);
+      if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
+
+      let reviewedAtIso = new Date().toISOString();
+      if (isSupabaseConfigured) {
+        const updated = await approveCloudRecharge(rechargeId).catch(() => null);
+        if (!updated) return;
+        if (updated.reviewedAtIso) {
+          reviewedAtIso = updated.reviewedAtIso;
+        }
+      }
+
+      setRecharges((prev) =>
+        prev.map((r) =>
+          r.id === rechargeId
+            ? { ...r, status: 'အတည်ပြုပြီး', reviewedAtIso }
+            : r,
+        ),
+      );
+
+      const currentUserId = latestRef.current.user?.userId;
+      if (!target.userId || !currentUserId || target.userId === currentUserId) {
+        setWalletBalance((bal) => bal + target.amountMmk);
+      }
+
+      setMessages((msgs) => [
+        {
+          id: `msg-rec-ok-${Date.now()}`,
+          title: `Recharge ${target.rechargeNo} အတည်ပြုပြီးပါပြီ`,
+          body: `သင့် Wallet ထဲသို့ ${target.amountMmk.toLocaleString('en-US')} MMK ထည့်သွင်းပြီးပါပြီ။`,
+          createdAt: formatNow(),
+          read: false,
+          kind: 'recharge',
+        },
+        ...msgs,
+      ]);
+    },
+    [recharges],
+  );
+
+  const rejectRecharge = useCallback(
+    async (rechargeId: string, reason?: string) => {
+      const target = recharges.find((r) => r.id === rechargeId);
+      if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
+
+      const trimmedReason = reason?.trim() || '';
+      const defaultReason =
+        'ငွေဖြည့်သွင်းမှု အချက်အလက် မကိုက်ညီပါသဖြင့် ပယ်ဖျက်ထားပါသည်။';
+      const savedNote = trimmedReason || defaultReason;
+      const now = formatNow();
+
+      if (isSupabaseConfigured) {
+        const updated = await rejectCloudRecharge(rechargeId, savedNote).catch(() => null);
+        if (!updated) return;
+      }
+
+      setRecharges((prev) =>
+        prev.map((r) =>
+          r.id === rechargeId
+            ? { ...r, status: 'ပယ်ဖျက်ပြီး', adminNote: savedNote }
+            : r,
+        ),
+      );
+      setMessages((msgs) => [
+        {
+          id: `msg-rec-rej-${Date.now()}`,
+          title: `Recharge ${target.rechargeNo} ငြင်းပယ်ခံရပါသည်`,
+          body: trimmedReason
+            ? `${target.provider} မှ ${target.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှု — အကြောင်းပြချက်: ${trimmedReason}`
+            : `${target.provider} မှ ${target.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှု — ${defaultReason}`,
+          createdAt: now,
+          read: false,
+          kind: 'recharge',
+        },
+        ...msgs,
+      ]);
+    },
+    [recharges],
+  );
+
+  const updateShopSettings = useCallback(
+    (patch: Partial<ShopSettings>) => {
+      setShopSettings((prev) => {
+        const nextPatch =
+          patch.bgColor !== undefined
+            ? { ...patch, bgColor: normalizeStoreThemeHex(patch.bgColor) }
+            : patch;
+        const next = { ...prev, ...nextPatch };
+        pushSettingsSnapshotToCloud({ shopSettings: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const verifyAdminPin = useCallback(
+    async (candidatePin: string): Promise<boolean> => {
+      const clean = candidatePin.trim();
+      if (!clean) return false;
+      const storedHash = latestRef.current.shopSettings.adminPinHash;
+      if (storedHash) {
+        return verifySecret(clean, storedHash);
+      }
+      return clean === DEFAULT_ADMIN_PIN;
+    },
+    [],
+  );
+
+  const updateAdminPin = useCallback(
+    async (newPin: string): Promise<void> => {
+      const cleanPin = newPin.trim();
+      if (cleanPin.length < 4) return;
+      const hashed = await hashSecret(cleanPin);
+      updateShopSettings({ adminPinHash: hashed });
+    },
+    [updateShopSettings],
+  );
+
+  const updateGame = useCallback(
+    (
+      gameId: string,
+      patch: Partial<
+        Pick<
+          GameItem,
+          | 'title'
+          | 'shortTitle'
+          | 'subtitle'
+          | 'currencyName'
+          | 'image'
+          | 'iconBadge'
+          | 'enabled'
+          | 'isPlaceholder'
+        >
+      >,
+    ) => {
+      setGames((prev) => {
+        const next = prev.map((g) => (g.id === gameId ? { ...g, ...patch } : g));
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const addGameSlot = useCallback(
+    (params?: {
+      title?: string;
+      subtitle?: string;
+      currencyName?: string;
+      image?: string;
+      iconBadge?: string;
+      asBlankSlot?: boolean;
+    }) => {
+      const isBlank = Boolean(params?.asBlankSlot);
+      const id = `custom-game-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const title =
+        params?.title?.trim() || (isBlank ? 'New Game Slot (Draft)' : 'New Game');
+      const newGame: GameItem = {
+        id,
+        title,
+        shortTitle: title,
+        subtitle: params?.subtitle?.trim() || (isBlank ? 'Placeholder Slot' : 'Top-Up'),
+        currencyName: params?.currencyName?.trim() || 'Coins',
+        image: params?.image || undefined,
+        iconBadge: params?.iconBadge?.trim() || '🎮',
+        accentColor: '#d97706',
+        isPlaceholder: isBlank,
+        enabled: !isBlank,
+        idLabel: 'Player ID',
+        idPlaceholder: 'Enter Player ID',
+        hasServerId: true,
+        serverIdLabel: 'Server ID',
+        serverIdPlaceholder: 'Server',
+        packages: {
+          Global: [],
+          Myanmar: [],
+        },
+      };
+      setGames((prev) => {
+        const next = [...prev, newGame];
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+      return newGame;
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const updatePackage = useCallback(
+    (
+      gameId: string,
+      server: ServerRegion,
+      pkgId: string,
+      patch: Partial<GamePackage>,
+    ) => {
+      setGames((prev) => {
+        const next = prev.map((g) => {
+          if (g.id !== gameId) return g;
+          return {
+            ...g,
+            packages: {
+              ...g.packages,
+              [server]: (g.packages[server] || []).map((p) =>
+                p.id === pkgId ? { ...p, ...patch } : p,
+              ),
+            },
+          };
+        });
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const addPackage = useCallback(
+    (
+      gameId: string,
+      servers: ServerRegion[],
+      pkgData: Omit<GamePackage, 'id'>,
+    ) => {
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      setGames((prev) => {
+        const next = prev.map((g) => {
+          if (g.id !== gameId) return g;
+          const nextPackages = { ...g.packages };
+          servers.forEach((srv) => {
+            const newPkg: GamePackage = {
+              ...pkgData,
+              id: `${gameId}-${srv.toLowerCase()}-${stamp}`,
+            };
+            nextPackages[srv] = [...(nextPackages[srv] || []), newPkg];
+          });
+          return {
+            ...g,
+            packages: nextPackages,
+          };
+        });
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const addBlankPackageSlots = useCallback(
+    (gameId: string, server: ServerRegion, count = 1) => {
+      setGames((prev) => {
+        const next = prev.map((g) => {
+          if (g.id !== gameId) return g;
+          const existing = g.packages[server] || [];
+          const baseIndex = existing.filter((p) => p.isPlaceholder).length + 1;
+          const newSlots: GamePackage[] = Array.from({ length: count }, (_, idx) => ({
+            id: `${gameId}-${server.toLowerCase()}-slot-${Date.now()}-${idx}`,
+            name: `Extra Slot #${baseIndex + idx} (နေရာလွတ်)`,
+            subLabel: 'Editable template slot',
+            priceMmk: 0,
+            category: 'packs',
+            instantDelivery: true,
+            popular: false,
+            iconBadge: '✨',
+            badgeText: 'Slot',
+            customNote: '',
+            isPlaceholder: true,
+            enabled: false,
+          }));
+
+          return {
+            ...g,
+            packages: {
+              ...g.packages,
+              [server]: [...existing, ...newSlots],
+            },
+          };
+        });
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const deletePackage = useCallback(
+    (gameId: string, server: ServerRegion, pkgId: string) => {
+      setGames((prev) => {
+        const next = prev.map((g) => {
+          if (g.id !== gameId) return g;
+          return {
+            ...g,
+            packages: {
+              ...g.packages,
+              [server]: (g.packages[server] || []).filter((p) => p.id !== pkgId),
+            },
+          };
+        });
+        pushSettingsSnapshotToCloud({ games: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const updatePaymentAccount = useCallback(
+    (id: string, patch: Partial<PaymentAccount>) => {
+      setPaymentAccounts((prev) => {
+        const next = prev.map((acc) => (acc.id === id ? { ...acc, ...patch } : acc));
+        pushSettingsSnapshotToCloud({ paymentAccounts: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const addPaymentAccount = useCallback(
+    (params: Omit<PaymentAccount, 'id'>): PaymentAccount => {
+      const id = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const newAccount: PaymentAccount = {
+        ...params,
+        id,
+        enabled: params.enabled ?? true,
+        isCustom: true,
+      };
+      setPaymentAccounts((prev) => {
+        const next = [...prev, newAccount];
+        pushSettingsSnapshotToCloud({ paymentAccounts: next });
+        return next;
+      });
+      return newAccount;
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const deletePaymentAccount = useCallback(
+    (id: string) => {
+      setPaymentAccounts((prev) => {
+        const next = prev.filter((acc) => acc.id !== id);
+        pushSettingsSnapshotToCloud({ paymentAccounts: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const restoreDefaultPaymentAccounts = useCallback(() => {
+    setPaymentAccounts(PAYMENT_ACCOUNTS);
+    pushSettingsSnapshotToCloud({ paymentAccounts: PAYMENT_ACCOUNTS });
+  }, [pushSettingsSnapshotToCloud]);
+
+  const addPromoSlide = useCallback(
+    (params: Omit<PromoSlide, 'id'>): PromoSlide => {
+      const id = `slide-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const newSlide: PromoSlide = {
+        ...params,
+        id,
+      };
+      setPromoSlides((prev) => {
+        const next = [...prev, newSlide];
+        pushSettingsSnapshotToCloud({ promoSlides: next });
+        return next;
+      });
+      return newSlide;
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const updatePromoSlide = useCallback(
+    (id: string, patch: Partial<PromoSlide>) => {
+      setPromoSlides((prev) => {
+        const next = prev.map((slide) => (slide.id === id ? { ...slide, ...patch } : slide));
+        pushSettingsSnapshotToCloud({ promoSlides: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const deletePromoSlide = useCallback(
+    (id: string) => {
+      setPromoSlides((prev) => {
+        const next = prev.filter((slide) => slide.id !== id);
+        pushSettingsSnapshotToCloud({ promoSlides: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const resetPromoSlides = useCallback(() => {
+    setPromoSlides(PROMO_SLIDES);
+    pushSettingsSnapshotToCloud({ promoSlides: PROMO_SLIDES });
+  }, [pushSettingsSnapshotToCloud]);
+
+  const addVipLevel = useCallback(
+    (params: Omit<VipTier, 'id'>): VipTier => {
+      const id = `vip-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const created: VipTier = {
+        ...params,
+        id,
+        enabled: params.enabled ?? true,
+      };
+      setShopSettings((prev) => {
+        const currentList = resolveVipTiers(prev.vipLevels);
+        const nextList = [...currentList, created].sort(
+          (a, b) => a.requiredAmountMmk - b.requiredAmountMmk,
+        );
+        const next = { ...prev, vipLevels: nextList };
+        pushSettingsSnapshotToCloud({ shopSettings: next });
+        return next;
+      });
+      return created;
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const updateVipLevel = useCallback(
+    (id: string, patch: Partial<VipTier>) => {
+      setShopSettings((prev) => {
+        const currentList = resolveVipTiers(prev.vipLevels);
+        const nextList = currentList
+          .map((tier) => (tier.id === id ? { ...tier, ...patch } : tier))
+          .sort((a, b) => a.requiredAmountMmk - b.requiredAmountMmk);
+        const next = { ...prev, vipLevels: nextList };
+        pushSettingsSnapshotToCloud({ shopSettings: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const deleteVipLevel = useCallback(
+    (id: string) => {
+      setShopSettings((prev) => {
+        const currentList = resolveVipTiers(prev.vipLevels);
+        const nextList = currentList.filter((tier) => tier.id !== id);
+        const next = { ...prev, vipLevels: nextList };
+        pushSettingsSnapshotToCloud({ shopSettings: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const resetVipLevels = useCallback(() => {
+    setShopSettings((prev) => {
+      const next = { ...prev, vipLevels: DEFAULT_VIP_TIERS };
+      pushSettingsSnapshotToCloud({ shopSettings: next });
+      return next;
+    });
+  }, [pushSettingsSnapshotToCloud]);
+
+  const claimVipBonus = useCallback(
+    async (
+      tierId: string,
+    ): Promise<{ ok: boolean; bonusAmountMmk: number; error?: string }> => {
+      const currentUser = latestRef.current.user;
+      if (!currentUser) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: 'VIP Bonus ရယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
+        };
+      }
+
+      const tier = vipLevels.find(
+        (t) => t.id === tierId && t.enabled !== false,
+      );
+      if (!tier) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: 'သက်ဆိုင်ရာ VIP Level ကို ရှာမတွေ့ပါ သို့မဟုတ် ပိတ်ထားပါသည်။',
+        };
+      }
+
+      const bonusAmount = Math.max(0, Math.round(Number(tier.bonusAmountMmk) || 0));
+      if (bonusAmount <= 0) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: 'ဒီ VIP Level အတွက် Bonus သတ်မှတ်ထားခြင်း မရှိပါ။',
+        };
+      }
+
+      if (vipSummary.totalSpentMmk < tier.requiredAmountMmk) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: `ပြီးစီးသည့် Order စုစုပေါင်း ${tier.requiredAmountMmk.toLocaleString('en-US')} MMK ပြည့်မီမှ Claim ယူနိုင်ပါမည်။`,
+        };
+      }
+
+      const alreadyClaimed = vipClaims.some(
+        (c) => c.tierId === tier.id && belongsToUser(c, currentUser),
+      );
+      if (alreadyClaimed) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: `${tier.name} Bonus ကို ရယူပြီးသား ဖြစ်ပါသည်။`,
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        try {
+          const result = await claimCloudVipBonus({ user: currentUser, tier });
+          setVipClaims((prev) => {
+            if (prev.some((c) => c.id === result.claim.id)) return prev;
+            return [result.claim, ...prev];
+          });
+          if (typeof result.walletBalance === 'number') {
+            setWalletBalance(result.walletBalance);
+          } else {
+            setWalletBalance((bal) => bal + result.bonusAmountMmk);
+          }
+          setMessages((msgs) => [
+            {
+              id: `msg-vip-claim-${Date.now()}`,
+              title: `🎁 ${tier.name} VIP Bonus ရယူပြီးပါပြီ`,
+              body: `သင့် Wallet ထဲသို့ VIP Bonus ${result.bonusAmountMmk.toLocaleString('en-US')} MMK ထည့်သွင်းပေးပြီးပါပြီ။`,
+              createdAt: formatNow(),
+              read: false,
+              kind: 'system',
+            },
+            ...msgs,
+          ]);
+          return { ok: true, bonusAmountMmk: result.bonusAmountMmk };
+        } catch (err) {
+          return {
+            ok: false,
+            bonusAmountMmk: 0,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'VIP Bonus Claim လုပ်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+          };
+        }
+      }
+
+      const newClaim: VipClaimRecord = {
+        id: `${currentUser.userId}::${tier.id}`,
+        userId: currentUser.userId,
+        userName: currentUser.name,
+        userPhone: currentUser.phone,
+        userEmail: currentUser.email,
+        tierId: tier.id,
+        tierName: tier.name,
+        bonusAmountMmk: bonusAmount,
+        claimedAt: formatNow(),
+      };
+
+      setVipClaims((prev) => [newClaim, ...prev]);
+      setWalletBalance((bal) => bal + bonusAmount);
+      setMessages((msgs) => [
+        {
+          id: `msg-vip-claim-${Date.now()}`,
+          title: `🎁 ${tier.name} VIP Bonus ရယူပြီးပါပြီ`,
+          body: `သင့် Wallet ထဲသို့ VIP Bonus ${bonusAmount.toLocaleString('en-US')} MMK ထည့်သွင်းပေးပြီးပါပြီ။`,
+          createdAt: formatNow(),
+          read: false,
+          kind: 'system',
+        },
+        ...msgs,
+      ]);
+
+      return { ok: true, bonusAmountMmk: bonusAmount };
+    },
+    [vipLevels, vipSummary.totalSpentMmk, vipClaims],
+  );
+
+  const resetVipClaim = useCallback(async (claimId: string) => {
+    setVipClaims((prev) => prev.filter((item) => item.id !== claimId));
+    if (isSupabaseConfigured) {
+      await resetCloudVipClaim(claimId).catch(() => {});
+    }
+  }, []);
+
+  const resetAllVipClaims = useCallback(async () => {
+    setVipClaims([]);
+    if (isSupabaseConfigured) {
+      await resetAllCloudVipClaims().catch(() => {});
+    }
+  }, []);
+
+  // Automatic Daily Reset at 12:00 AM Myanmar Time (UTC+6:30)
+  useEffect(() => {
+    const checkDayRollover = () => {
+      const nextDay = getMyanmarDateKey();
+      setCurrentMyanmarDayKey((prev) => {
+        if (prev !== nextDay) {
+          setSpinUsageState({ dateKey: nextDay, counts: {} });
+          return nextDay;
+        }
+        return prev;
+      });
+    };
+    const timer = window.setInterval(checkDayRollover, 30000);
+    window.addEventListener('focus', checkDayRollover);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', checkDayRollover);
+    };
+  }, []);
+
+  const spinWheelSettings = useMemo(
+    () => resolveSpinWheelSettings(shopSettings.spinWheel),
+    [shopSettings.spinWheel],
+  );
+
+  const spinsUsedToday = useMemo(() => {
+    const uid = user?.userId || 'guest';
+    if (spinUsageState.dateKey !== currentMyanmarDayKey) return 0;
+    const entry = spinUsageState.counts?.[uid];
+    if (!entry) return 0;
+    if (
+      spinWheelSettings.limitsResetAt &&
+      (!entry.lastAt || entry.lastAt <= spinWheelSettings.limitsResetAt)
+    ) {
+      return 0;
+    }
+    return Math.max(0, Math.floor(Number(entry.count) || 0));
+  }, [currentMyanmarDayKey, spinUsageState, spinWheelSettings.limitsResetAt, user?.userId]);
+
+  const todayApprovedDepositMmk = useMemo(() => {
+    return computeTodayApprovedDepositMmk({
+      recharges,
+      todayKey: currentMyanmarDayKey,
+      matchesUser: (rec) => {
+        if (user) return belongsToUser(rec, user);
+        return !isSupabaseConfigured && !rec.userId;
+      },
+    });
+  }, [currentMyanmarDayKey, recharges, user]);
+
+  const spinEligibility = useMemo(
+    () =>
+      computeSpinEligibility({
+        settings: spinWheelSettings,
+        todayApprovedDepositMmk,
+        spinsUsedToday,
+      }),
+    [spinWheelSettings, todayApprovedDepositMmk, spinsUsedToday],
+  );
+
+  const updateSpinWheelSettings = useCallback(
+    (patch: Partial<SpinWheelSettings>) => {
+      setShopSettings((prev) => {
+        const current = resolveSpinWheelSettings(prev.spinWheel);
+        const merged = resolveSpinWheelSettings({ ...current, ...patch });
+        const next = { ...prev, spinWheel: merged };
+        pushSettingsSnapshotToCloud({ shopSettings: next });
+        return next;
+      });
+    },
+    [pushSettingsSnapshotToCloud],
+  );
+
+  const resetSpinDailyLimits = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    setSpinUsageState({
+      dateKey: getMyanmarDateKey(),
+      counts: {},
+    });
+    updateSpinWheelSettings({ limitsResetAt: nowIso });
+  }, [updateSpinWheelSettings]);
+
+  const playSpinWheel = useCallback(async (): Promise<{
+    ok: boolean;
+    segment?: SpinWheelSegment;
+    bonusAmountMmk: number;
+    walletBalance?: number;
+    error?: string;
+  }> => {
+    const currentUser = latestRef.current.user;
+    const currentSpin = resolveSpinWheelSettings(
+      latestRef.current.shopSettings.spinWheel,
+    );
+
+    if (!currentSpin.enabled) {
+      return {
+        ok: false,
+        bonusAmountMmk: 0,
+        error: 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။',
+      };
+    }
+
+    if (isSupabaseConfigured && !currentUser) {
+      return {
+        ok: false,
+        bonusAmountMmk: 0,
+        error: 'Spin Bonus ရယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
+      };
+    }
+
+    if (isSupabaseConfigured && currentUser) {
+      const res = await playCloudSpinWheel({ user: currentUser });
+      if (!res.ok || !res.segment) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: res.error || 'Spin Wheel လှည့်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+        };
+      }
+
+      const todayKey = getMyanmarDateKey();
+      const nowIso = new Date().toISOString();
+      const bonus = Math.max(0, Math.round(Number(res.bonusAmountMmk) || 0));
+      setSpinUsageState((prev) => ({
+        dateKey: todayKey,
+        counts: {
+          ...(prev.dateKey === todayKey ? prev.counts : {}),
+          [currentUser.userId]: {
+            count:
+              typeof res.spinsUsedToday === 'number'
+                ? res.spinsUsedToday
+                : (prev.dateKey === todayKey
+                    ? prev.counts[currentUser.userId]?.count || 0
+                    : 0) + 1,
+            lastAt: nowIso,
+          },
+        },
+      }));
+
+      return {
+        ok: true,
+        segment: res.segment,
+        bonusAmountMmk: bonus,
+        walletBalance:
+          typeof res.walletBalance === 'number' ? res.walletBalance : undefined,
+      };
+    }
+
+    if (!spinEligibility.canSpin) {
+      return {
+        ok: false,
+        bonusAmountMmk: 0,
+        error:
+          spinEligibility.blockReason ||
+          'ယနေ့အတွက် လှည့်ခွင့်မရှိတော့ပါ / သတ်မှတ်ငွေပမာဏ ထပ်မံဖြည့်သွင်းပါ။',
+      };
+    }
+
+    const uid = currentUser?.userId || 'guest';
+    const { segment } = selectSpinWheelWinner(currentSpin);
+    const bonusAmountMmk = Math.max(
+      0,
+      Math.round(Number(segment.bonusAmountMmk) || 0),
+    );
+    const todayKey = getMyanmarDateKey();
+    const nowIso = new Date().toISOString();
+    setSpinUsageState((prev) => ({
+      dateKey: todayKey,
+      counts: {
+        ...(prev.dateKey === todayKey ? prev.counts : {}),
+        [uid]: {
+          count: spinsUsedToday + 1,
+          lastAt: nowIso,
+        },
+      },
+    }));
+
+    return {
+      ok: true,
+      segment,
+      bonusAmountMmk,
+      walletBalance: walletBalance + bonusAmountMmk,
+    };
+  }, [spinEligibility, spinsUsedToday, walletBalance]);
+
+  const commitSpinWheelRewardToWallet = useCallback(
+    (params: {
+      segment: SpinWheelSegment;
+      bonusAmountMmk: number;
+      nextWalletBalance?: number;
+    }) => {
+      const bonus = Math.max(0, Math.round(Number(params.bonusAmountMmk) || 0));
+      if (typeof params.nextWalletBalance === 'number') {
+        setWalletBalance(params.nextWalletBalance);
+      } else if (bonus > 0) {
+        setWalletBalance((bal) => bal + bonus);
+      }
+
+      if (bonus > 0) {
+        setMessages((msgs) => [
+          {
+            id: `msg-spin-${Date.now()}`,
+            title: `🎡 Spin Wheel Bonus (${params.segment.label}) ရရှိပါပြီ`,
+            body: `ကံစမ်းမဲဘီးမှ ${bonus.toLocaleString('en-US')} MMK ကို သင့် Wallet ထဲသို့ အလိုအလျောက် ထည့်သွင်းပေးပြီးပါပြီ။`,
+            createdAt: formatNow(),
+            read: false,
+            kind: 'system',
+          },
+          ...msgs,
+        ]);
+      }
+    },
+    [],
+  );
+
+  const markMessageRead = useCallback((messageId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, read: true } : m)),
+    );
+  }, []);
+
+  const markAllMessagesRead = useCallback(() => {
+    setMessages((prev) => prev.map((m) => ({ ...m, read: true })));
+  }, []);
+
+  const unreadCount = (Array.isArray(messages) ? messages : []).filter((m) => m && !m.read).length;
+
+  return {
+    user,
+    walletBalance,
+    savedIds,
+    orders,
+    recharges,
+    messages,
+    unreadCount,
+    shopSettings,
+    vipLevels,
+    vipClaims,
+    vipSummary,
+    spinWheelSettings,
+    spinsUsedToday,
+    spinEligibility,
+    games,
+    paymentAccounts,
+    promoSlides,
+    isSyncingCloud,
+    refreshCloudData,
+    loginUser,
+    logoutUser,
+    saveGameId,
+    removeSavedGameId,
+    placeOrder,
+    approveOrder,
+    rejectOrder,
+    submitRecharge,
+    approveRecharge,
+    rejectRecharge,
+    updateShopSettings,
+    updateSpinWheelSettings,
+    resetSpinDailyLimits,
+    playSpinWheel,
+    commitSpinWheelRewardToWallet,
+    verifyAdminPin,
+    updateAdminPin,
+    updateGame,
+    addGameSlot,
+    updatePackage,
+    addPackage,
+    addBlankPackageSlots,
+    deletePackage,
+    updatePaymentAccount,
+    addPaymentAccount,
+    deletePaymentAccount,
+    restoreDefaultPaymentAccounts,
+    addPromoSlide,
+    updatePromoSlide,
+    deletePromoSlide,
+    resetPromoSlides,
+    addVipLevel,
+    updateVipLevel,
+    deleteVipLevel,
+    resetVipLevels,
+    claimVipBonus,
+    resetVipClaim,
+    resetAllVipClaims,
+    markMessageRead,
+    markAllMessagesRead,
+  };
+}

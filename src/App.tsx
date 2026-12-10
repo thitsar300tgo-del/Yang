@@ -1,0 +1,486 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+import { AccountView } from './components/AccountView';
+import { AdminPanelModal } from './components/AdminPanelModal';
+import { AuthModal } from './components/AuthModal';
+import { BottomNav } from './components/BottomNav';
+import { GameDetailView } from './components/GameDetailView';
+import { HomeView } from './components/HomeView';
+import {
+  GuideModal,
+  NewsEventsModal,
+  PaymentGuideModal,
+  SupportModal,
+} from './components/InfoModals';
+import { OrdersView } from './components/OrdersView';
+import { PurchaseModal } from './components/PurchaseModal';
+import { RechargeView } from './components/RechargeView';
+import {
+  SpinWheelFloatingWidget,
+  SpinWheelModal,
+} from './components/SpinWheelWidget';
+import { ToastContainer } from './components/ToastContainer';
+import { TopHeader } from './components/TopHeader';
+import { useStoreState } from './hooks/useStoreState';
+import type {
+  GameItem,
+  GamePackage,
+  NavTab,
+  OrdersSubView,
+  PaymentAccount,
+  ServerRegion,
+  ToastItem,
+} from './types/store';
+import { applyStoreThemeToDocument } from './utils/storeTheme';
+
+export default function App() {
+  const store = useStoreState();
+
+  const [activeTab, setActiveTab] = useState<NavTab>('home');
+  const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  const [ordersSubView, setOrdersSubView] = useState<OrdersSubView>('orders');
+  const [rechargeHistoryOpen, setRechargeHistoryOpen] = useState(false);
+
+  const [purchaseTarget, setPurchaseTarget] = useState<{
+    gameId: string;
+    pkg: GamePackage;
+    server: ServerRegion;
+  } | null>(null);
+
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [guideModalOpen, setGuideModalOpen] = useState(false);
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
+  const [newsModalOpen, setNewsModalOpen] = useState(false);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [paymentGuideAccount, setPaymentGuideAccount] = useState<PaymentAccount | null>(null);
+  const [spinWheelDismissed, setSpinWheelDismissed] = useState(false);
+  const [spinWheelModalOpen, setSpinWheelModalOpen] = useState(false);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [orderTelegramNotice, setOrderTelegramNotice] = useState<{
+    tone: 'error' | 'warn';
+    message: string;
+  } | null>(null);
+
+  const safeGames = Array.isArray(store.games) ? store.games : [];
+  const safeOrders = Array.isArray(store.orders) ? store.orders : [];
+  const safeRecharges = Array.isArray(store.recharges) ? store.recharges : [];
+  const safeMessages = Array.isArray(store.messages) ? store.messages : [];
+  const safePaymentAccounts = Array.isArray(store.paymentAccounts) ? store.paymentAccounts : [];
+  const safePromoSlides = Array.isArray(store.promoSlides) ? store.promoSlides : [];
+  const safeVipLevels = Array.isArray(store.vipLevels) ? store.vipLevels : [];
+  const safeVipClaims = Array.isArray(store.vipClaims) ? store.vipClaims : [];
+  const safeSavedIds = store.savedIds || {};
+
+  const selectedGame =
+    safeGames.find((g) => g.id === selectedGameId) || null;
+  const purchaseGame = purchaseTarget
+    ? safeGames.find((g) => g.id === purchaseTarget.gameId) || null
+    : null;
+
+  useEffect(() => {
+    const name = store.shopSettings?.shopName || 'Yan Yan Gaming Shop';
+    const tagline = store.shopSettings?.shopTagline || 'Game Top-Up Store';
+    document.title = `${name} — ${tagline}`;
+  }, [store.shopSettings?.shopName, store.shopSettings?.shopTagline]);
+
+  useEffect(() => {
+    applyStoreThemeToDocument(store.shopSettings?.bgColor);
+  }, [store.shopSettings?.bgColor]);
+
+  const notify = useCallback(
+    (message: string, tone: ToastItem['tone'] = 'info') => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+      const durationMs = tone === 'error' || tone === 'warn' ? 7500 : 3800;
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, durationMs);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const checkHash = () => {
+      if (window.location.hash === '#admin') {
+        setAdminModalOpen(true);
+        window.history.replaceState(
+          null,
+          '',
+          window.location.pathname + window.location.search,
+        );
+      }
+    };
+    checkHash();
+    window.addEventListener('hashchange', checkHash);
+    return () => window.removeEventListener('hashchange', checkHash);
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'home') {
+      setSpinWheelDismissed(false);
+      setSpinWheelModalOpen(false);
+    }
+  }, [activeTab]);
+
+  const handleNavigateTab = useCallback((tab: NavTab) => {
+    setActiveTab(tab);
+    if (tab !== 'home') {
+      setSelectedGameId(null);
+    }
+    if (tab === 'home') {
+      setSelectedGameId(null);
+      setSpinWheelDismissed(false);
+    }
+    if (tab === 'recharge') {
+      setRechargeHistoryOpen(false);
+    }
+  }, []);
+
+  const handleNavigateOrders = useCallback((subView: OrdersSubView) => {
+    setOrdersSubView(subView);
+    setSelectedGameId(null);
+    setActiveTab('orders');
+  }, []);
+
+  const handleSelectGame = useCallback((game: GameItem) => {
+    setSelectedGameId(game.id);
+    setActiveTab('home');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleConfirmPurchase = useCallback(
+    async (params: {
+      gameUserId: string;
+      gameServerId?: string;
+      quantity: number;
+      saveIdChecked: boolean;
+    }) => {
+      if (!purchaseTarget || !purchaseGame) return;
+
+      if (params.saveIdChecked) {
+        store.saveGameId(
+          purchaseGame.id,
+          params.gameUserId,
+          params.gameServerId,
+        );
+      }
+
+      setOrderTelegramNotice(null);
+
+      try {
+        const created = await store.placeOrder({
+          gameId: purchaseGame.id,
+          gameTitle: purchaseGame.title,
+          serverRegion: purchaseTarget.server,
+          packageId: purchaseTarget.pkg.id,
+          packageName: purchaseTarget.pkg.name,
+          quantity: params.quantity,
+          unitPriceMmk: purchaseTarget.pkg.priceMmk,
+          gameUserId: params.gameUserId,
+          gameServerId: params.gameServerId,
+          onTelegramResult: (tg) => {
+            if (!tg.ok) {
+              const msg = `Telegram Error: ${tg.error || 'Telegram Bot ဆီ Order message မပို့နိုင်ပါ။'}`;
+              notify(msg, 'error');
+              setOrderTelegramNotice({ tone: 'error', message: msg });
+            }
+          },
+        });
+
+        if (!created) {
+          notify('Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။', 'error');
+          return;
+        }
+
+        setPurchaseTarget(null);
+        notify(
+          `Order ${created.orderNo} တင်သွင်းပြီးပါပြီ! Admin အတည်ပြုရန် စောင့်ဆိုင်းနေပါသည်။`,
+          'success',
+        );
+
+        setOrdersSubView('orders');
+        setSelectedGameId(null);
+        setActiveTab('orders');
+      } catch (err) {
+        const errMsg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Order တင်သွင်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။';
+        notify(errMsg, 'error');
+        setOrderTelegramNotice({ tone: 'error', message: errMsg });
+      }
+    },
+    [purchaseTarget, purchaseGame, store, notify],
+  );
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-page)] text-[var(--theme-page-ink)] pb-20 md:pb-10 transition-colors duration-200">
+      <TopHeader
+        activeTab={activeTab}
+        walletBalance={store.walletBalance}
+        user={store.user}
+        unreadCount={store.unreadCount}
+        shopSettings={store.shopSettings}
+        onNavigate={handleNavigateTab}
+        onQuickRecharge={() => {
+          setRechargeHistoryOpen(false);
+          setSelectedGameId(null);
+          setActiveTab('recharge');
+        }}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onSecretTrigger={() => setAdminModalOpen(true)}
+      />
+
+      <main className="max-w-[430px] md:max-w-5xl mx-auto px-3 md:px-6 pt-3 md:pt-5">
+        {activeTab === 'home' && selectedGame && (
+          <GameDetailView
+            game={selectedGame}
+            games={safeGames}
+            savedId={safeSavedIds[selectedGame.id]}
+            vipTier={store.vipSummary?.currentTier || null}
+            onBack={() => setSelectedGameId(null)}
+            onGoHome={() => setSelectedGameId(null)}
+            onSwitchGame={(game) => setSelectedGameId(game.id)}
+            onSelectPackage={(pkg, server) =>
+              setPurchaseTarget({ gameId: selectedGame.id, pkg, server })
+            }
+          />
+        )}
+
+        {activeTab === 'home' && !selectedGame && (
+          <HomeView
+            games={safeGames}
+            promoSlides={safePromoSlides}
+            shopSettings={store.shopSettings}
+            unreadCount={store.unreadCount}
+            onSelectGame={handleSelectGame}
+            onOpenGuide={() => setGuideModalOpen(true)}
+            onOpenSupport={() => setSupportModalOpen(true)}
+            onOpenNewsEvents={() => setNewsModalOpen(true)}
+            onNavigateOrders={handleNavigateOrders}
+            onNavigateTab={handleNavigateTab}
+          />
+        )}
+
+        {activeTab === 'orders' && (
+          <OrdersView
+            subView={ordersSubView}
+            orders={safeOrders}
+            messages={safeMessages}
+            unreadCount={store.unreadCount}
+            isRefreshing={store.isSyncingCloud}
+            telegramNotice={orderTelegramNotice}
+            onDismissTelegramNotice={() => setOrderTelegramNotice(null)}
+            onRefresh={() => store.refreshCloudData(store.user?.userId)}
+            onChangeSubView={setOrdersSubView}
+            onMarkMessageRead={store.markMessageRead}
+            onMarkAllRead={store.markAllMessagesRead}
+            onGoShop={() => handleNavigateTab('home')}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'recharge' && (
+          <RechargeView
+            key={rechargeHistoryOpen ? 'history' : 'form'}
+            user={store.user}
+            walletBalance={store.walletBalance}
+            recharges={safeRecharges}
+            paymentAccounts={safePaymentAccounts}
+            initialShowHistory={rechargeHistoryOpen}
+            onSubmitRecharge={async (params) => {
+              await store.submitRecharge({
+                amountMmk: params.amountMmk,
+                provider: params.provider,
+                accountNumber: params.accountNumber,
+                receiptFile: params.receiptFile,
+                precompressedBlob: params.precompressedBlob,
+                screenshotPreview: params.screenshotPreview,
+                screenshotName: params.screenshotName,
+                onTelegramResult: (tg) => {
+                  params.onTelegramResult?.(tg);
+                  if (!tg.ok) {
+                    notify(
+                      `Telegram Error: ${tg.error || 'Telegram Bot ဆီ message မပို့နိုင်ပါ။'}`,
+                      'error',
+                    );
+                  } else if (tg.fallbackToText) {
+                    notify(
+                      `Telegram သို့ စာသား + Receipt link ဖြင့် ပို့ပြီးပါပြီ (${tg.warning || 'receipt photo unreachable'})`,
+                      'warn',
+                    );
+                  }
+                },
+              });
+              notify('Recharge တင်သွင်းမှု လက်ခံရရှိပါပြီ။ Admin စစ်ဆေးနေပါသည်။', 'success');
+            }}
+            onOpenPaymentGuide={(account) => setPaymentGuideAccount(account)}
+            onRequireLogin={() => setAuthModalOpen(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <AccountView
+            user={store.user}
+            walletBalance={store.walletBalance}
+            ordersCount={safeOrders.length}
+            rechargesCount={safeRecharges.length}
+            unreadCount={store.unreadCount}
+            savedIds={safeSavedIds}
+            games={safeGames}
+            shopSettings={store.shopSettings}
+            vipSummary={store.vipSummary}
+            onClaimVipBonus={store.claimVipBonus}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onLogout={store.logoutUser}
+            onNavigateTab={handleNavigateTab}
+            onNavigateOrders={handleNavigateOrders}
+            onRemoveSavedId={store.removeSavedGameId}
+            onNotify={notify}
+          />
+        )}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        unreadCount={store.unreadCount}
+        onSelectTab={handleNavigateTab}
+      />
+
+      <PurchaseModal
+        isOpen={Boolean(purchaseTarget && purchaseGame)}
+        game={purchaseGame}
+        pkg={purchaseTarget?.pkg || null}
+        server={purchaseTarget?.server || 'Global'}
+        user={store.user}
+        walletBalance={store.walletBalance}
+        savedId={purchaseGame ? safeSavedIds[purchaseGame.id] : undefined}
+        vipTier={store.vipSummary?.currentTier || null}
+        nextVipTier={store.vipSummary?.nextTier || null}
+        remainingToNextMmk={store.vipSummary?.remainingToNextMmk ?? 0}
+        onClose={() => setPurchaseTarget(null)}
+        onSaveId={store.saveGameId}
+        onConfirmPurchase={handleConfirmPurchase}
+        onGoToRecharge={() => {
+          setPurchaseTarget(null);
+          setSelectedGameId(null);
+          setActiveTab('recharge');
+        }}
+        onRequireLogin={() => setAuthModalOpen(true)}
+        onNotify={notify}
+      />
+
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={(account, cloudBal) => store.loginUser(account, cloudBal)}
+        onNotify={notify}
+      />
+
+      <GuideModal isOpen={guideModalOpen} onClose={() => setGuideModalOpen(false)} />
+      <SupportModal
+        isOpen={supportModalOpen}
+        shopSettings={store.shopSettings}
+        onClose={() => setSupportModalOpen(false)}
+        onNotify={notify}
+      />
+      <NewsEventsModal
+        isOpen={newsModalOpen}
+        games={safeGames}
+        onClose={() => setNewsModalOpen(false)}
+        onSelectGame={handleSelectGame}
+      />
+      <PaymentGuideModal
+        account={paymentGuideAccount}
+        onClose={() => setPaymentGuideAccount(null)}
+      />
+
+      <AdminPanelModal
+        isOpen={adminModalOpen}
+        isSyncingCloud={store.isSyncingCloud}
+        recharges={safeRecharges}
+        orders={safeOrders}
+        shopSettings={store.shopSettings}
+        games={safeGames}
+        paymentAccounts={safePaymentAccounts}
+        promoSlides={safePromoSlides}
+        onClose={() => setAdminModalOpen(false)}
+        onRefreshCloud={() => store.refreshCloudData()}
+        onVerifyAdminPin={store.verifyAdminPin}
+        onApproveRecharge={store.approveRecharge}
+        onRejectRecharge={store.rejectRecharge}
+        onApproveOrder={store.approveOrder}
+        onRejectOrder={store.rejectOrder}
+        onUpdateShopSettings={store.updateShopSettings}
+        onUpdateAdminPin={store.updateAdminPin}
+        onUpdateGame={store.updateGame}
+        onAddGameSlot={store.addGameSlot}
+        onUpdatePackage={store.updatePackage}
+        onAddPackage={store.addPackage}
+        onAddBlankPackageSlots={store.addBlankPackageSlots}
+        onDeletePackage={store.deletePackage}
+        onUpdatePaymentAccount={store.updatePaymentAccount}
+        onAddPaymentAccount={store.addPaymentAccount}
+        onDeletePaymentAccount={store.deletePaymentAccount}
+        onRestoreDefaultPaymentAccounts={store.restoreDefaultPaymentAccounts}
+        onAddPromoSlide={store.addPromoSlide}
+        onUpdatePromoSlide={store.updatePromoSlide}
+        onDeletePromoSlide={store.deletePromoSlide}
+        onResetPromoSlides={store.resetPromoSlides}
+        vipLevels={safeVipLevels}
+        vipClaims={safeVipClaims}
+        onAddVipLevel={store.addVipLevel}
+        onUpdateVipLevel={store.updateVipLevel}
+        onDeleteVipLevel={store.deleteVipLevel}
+        onResetVipLevels={store.resetVipLevels}
+        onResetVipClaim={store.resetVipClaim}
+        onResetAllVipClaims={store.resetAllVipClaims}
+        spinWheelSettings={store.spinWheelSettings}
+        onUpdateSpinWheelSettings={store.updateSpinWheelSettings}
+        onResetSpinDailyLimits={store.resetSpinDailyLimits}
+        onNotify={notify}
+      />
+
+      {activeTab === 'home' && !selectedGame && !spinWheelDismissed && (
+        <SpinWheelFloatingWidget
+          settings={store.spinWheelSettings}
+          eligibility={store.spinEligibility}
+          onOpen={() => setSpinWheelModalOpen(true)}
+          onDismiss={() => {
+            setSpinWheelDismissed(true);
+            setSpinWheelModalOpen(false);
+          }}
+        />
+      )}
+
+      <SpinWheelModal
+        isOpen={spinWheelModalOpen}
+        settings={store.spinWheelSettings}
+        user={store.user}
+        walletBalance={store.walletBalance}
+        eligibility={store.spinEligibility}
+        onClose={() => setSpinWheelModalOpen(false)}
+        onRequireLogin={() => setAuthModalOpen(true)}
+        onGoRecharge={() => {
+          setSpinWheelModalOpen(false);
+          handleNavigateTab('recharge');
+        }}
+        onPlaySpin={store.playSpinWheel}
+        onCommitReward={store.commitSpinWheelRewardToWallet}
+        onNotify={notify}
+      />
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

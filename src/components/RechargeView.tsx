@@ -1,0 +1,881 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Eye,
+  History,
+  ImagePlus,
+  Loader2,
+  Trash2,
+  Upload,
+  Wallet,
+  X,
+  XCircle,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { formatMmk } from '../data/catalog';
+import { isSupabaseConfigured } from '../lib/supabaseClient';
+import type { TelegramNotifyResult } from '../lib/supabaseStore';
+import type { PaymentAccount, RechargeRecord, UserAccount } from '../types/store';
+import { compressImageToBlob, compressImageToDataUrl } from '../utils/imageHelper';
+
+interface RechargeViewProps {
+  user: UserAccount | null;
+  walletBalance: number;
+  recharges: RechargeRecord[];
+  paymentAccounts: PaymentAccount[];
+  initialShowHistory?: boolean;
+  onSubmitRecharge: (params: {
+    amountMmk: number;
+    provider: string;
+    accountNumber: string;
+    receiptFile?: File;
+    precompressedBlob?: Blob;
+    screenshotPreview?: string;
+    screenshotName?: string;
+    onTelegramResult?: (result: TelegramNotifyResult) => void;
+  }) => Promise<void> | void;
+  onOpenPaymentGuide: (account: PaymentAccount) => void;
+  onRequireLogin: () => void;
+  onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
+}
+
+const PRESET_AMOUNTS = [5000, 10000, 20000, 50000, 100000];
+
+export function RechargeView({
+  user,
+  walletBalance,
+  recharges,
+  paymentAccounts,
+  initialShowHistory = false,
+  onSubmitRecharge,
+  onOpenPaymentGuide,
+  onRequireLogin,
+  onNotify,
+}: RechargeViewProps) {
+  const safeRecharges = Array.isArray(recharges) ? recharges : [];
+  const safePaymentAccounts = Array.isArray(paymentAccounts) ? paymentAccounts : [];
+  const activeAccounts = safePaymentAccounts.filter((acc) => acc && acc.enabled !== false);
+  const [showHistory, setShowHistory] = useState(initialShowHistory);
+  const [currency, setCurrency] = useState<'MMK'>('MMK');
+  const [amountInput, setAmountInput] = useState('10000');
+  const [selectedAccountId, setSelectedAccountId] = useState(
+    activeAccounts[0]?.id || '',
+  );
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [receiptFile, setReceiptFile] = useState<File | undefined>(undefined);
+  const [screenshotPreview, setScreenshotPreview] = useState<string | undefined>(undefined);
+  const [screenshotName, setScreenshotName] = useState<string | undefined>(undefined);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [telegramNotice, setTelegramNotice] = useState<{
+    tone: 'error' | 'warn';
+    message: string;
+  } | null>(null);
+  const [selectedRechargeDetail, setSelectedRechargeDetail] =
+    useState<RechargeRecord | null>(null);
+  const [receiptZoomed, setReceiptZoomed] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const precompressedBlobRef = useRef<{ file: File; promise: Promise<Blob> } | null>(null);
+  const previewObjectUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (previewObjectUrlRef.current) {
+        URL.revokeObjectURL(previewObjectUrlRef.current);
+        previewObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const selectedAccount =
+    activeAccounts.find((a) => a.id === selectedAccountId) || activeAccounts[0];
+
+  const clearPreviewState = () => {
+    if (previewObjectUrlRef.current) {
+      URL.revokeObjectURL(previewObjectUrlRef.current);
+      previewObjectUrlRef.current = null;
+    }
+    precompressedBlobRef.current = null;
+    setReceiptFile(undefined);
+    setScreenshotPreview(undefined);
+    setScreenshotName(undefined);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleCopyNumber = async (account: PaymentAccount) => {
+    try {
+      await navigator.clipboard.writeText(account.accountNumber);
+      setCopiedId(account.id);
+      onNotify(`${account.provider} (${account.accountNumber}) ကို Copy ကူးပြီးပါပြီ။`, 'success');
+      window.setTimeout(() => setCopiedId((curr) => (curr === account.id ? null : curr)), 1800);
+    } catch {
+      onNotify(`Copy မအောင်မြင်ပါ - ${account.accountNumber}`, 'warn');
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('ကျေးဇူးပြု၍ Image ဖိုင် (PNG/JPG) သာ ရွေးချယ်ပါ။', 'warn');
+      return;
+    }
+    try {
+      setSubmitError(null);
+      if (previewObjectUrlRef.current) {
+        URL.revokeObjectURL(previewObjectUrlRef.current);
+        previewObjectUrlRef.current = null;
+      }
+      setReceiptFile(file);
+      if (isSupabaseConfigured) {
+        const objectUrl = URL.createObjectURL(file);
+        previewObjectUrlRef.current = objectUrl;
+        setScreenshotPreview(objectUrl);
+        // Start background compression immediately while user reviews/taps Submit
+        precompressedBlobRef.current = {
+          file,
+          promise: compressImageToBlob(file, 840),
+        };
+      } else {
+        precompressedBlobRef.current = null;
+        const previewUrl = await compressImageToDataUrl(file);
+        setScreenshotPreview(previewUrl);
+      }
+      setScreenshotName(file.name);
+      onNotify('ငွေလွှဲပြေစာ Screenshot ထည့်သွင်းပြီးပါပြီ။', 'success');
+    } catch {
+      onNotify('ပုံဖတ်ရှုရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    setSubmitError(null);
+
+    if (!user) {
+      onNotify('ငွေဖြည့်သွင်းရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။', 'warn');
+      onRequireLogin();
+      return;
+    }
+
+    const numericAmount = Number(amountInput.replace(/[^0-9]/g, ''));
+    if (!numericAmount || numericAmount < 1000) {
+      onNotify('အနည်းဆုံး 1,000 MMK မှစတင်၍ ဖြည့်သွင်းနိုင်ပါသည်။', 'warn');
+      return;
+    }
+
+    if (!selectedAccount) {
+      onNotify('လက်ရှိ ငွေဖြည့်နိုင်သော Payment Account မရှိသေးပါ။', 'warn');
+      return;
+    }
+
+    if (!screenshotPreview && !receiptFile) {
+      onNotify('ငွေလွှဲပြေစာ Screenshot ပုံကို Upload တင်ပေးပါ။', 'warn');
+      return;
+    }
+
+    setIsSubmitting(true);
+    setTelegramNotice(null);
+    try {
+      const precompressedBlob =
+        receiptFile && precompressedBlobRef.current?.file === receiptFile
+          ? await precompressedBlobRef.current.promise
+          : undefined;
+
+      await onSubmitRecharge({
+        amountMmk: numericAmount,
+        provider: selectedAccount.provider,
+        accountNumber: selectedAccount.accountNumber,
+        receiptFile,
+        precompressedBlob,
+        screenshotPreview,
+        screenshotName,
+        onTelegramResult: (tgResult) => {
+          if (!tgResult.ok) {
+            setTelegramNotice({
+              tone: 'error',
+              message: `Telegram Notification Error: ${tgResult.error || 'Telegram Bot ဆီသို့ မပို့နိုင်ပါ။'}`,
+            });
+          } else if (tgResult.fallbackToText) {
+            setTelegramNotice({
+              tone: 'warn',
+              message: `Telegram သို့ စာသား + Receipt link ဖြင့် ပို့ပြီးပါပြီ (Photo fallback: ${tgResult.warning || 'receipt URL unreachable'})`,
+            });
+          }
+        },
+      });
+
+      setSubmitError(null);
+      clearPreviewState();
+      setShowHistory(true);
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === 'object' &&
+              err !== null &&
+              'message' in err &&
+              typeof (err as { message: unknown }).message === 'string'
+            ? (err as { message: string }).message
+            : typeof err === 'string'
+              ? err
+              : 'Unknown error';
+      const fullMessage = `ငွေဖြည့်သွင်းမှု တင်သွင်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။ (${rawMsg})`;
+      setSubmitError(fullMessage);
+      onNotify(fullMessage, 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Header Wallet Summary & View Toggle */}
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 shadow-[var(--theme-card-shadow)] flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-10 h-10 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] flex items-center justify-center shrink-0">
+            <Wallet className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="text-[11px] text-[var(--ink-muted)] font-medium">
+              Current Wallet Balance
+            </div>
+            <div className="font-mono-num text-base font-extrabold text-[var(--ink-main)]">
+              {formatMmk(walletBalance)}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-soft)] rounded-xl">
+          <button
+            type="button"
+            onClick={() => setShowHistory(false)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              !showHistory
+                ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+            }`}
+          >
+            Recharge
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHistory(true)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              showHistory
+                ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History ({safeRecharges.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {showHistory ? (
+        /* Recharge History View */
+        <section aria-label="Recharge history" className="space-y-3">
+          {telegramNotice && (
+            <div
+              role="alert"
+              className={`flex items-start justify-between gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs font-medium break-words ${
+                telegramNotice.tone === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-[#fffbeb] border-[#f59e0b] text-[#92400e]'
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{telegramNotice.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTelegramNotice(null)}
+                aria-label="Dismiss Telegram notice"
+                className="w-6 h-6 rounded-lg flex items-center justify-center opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {safeRecharges.length === 0 ? (
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-8 text-center">
+              <History className="w-8 h-8 text-[var(--theme-accent-text)] mx-auto mb-2 opacity-80" />
+              <p className="text-xs font-bold text-[var(--ink-main)]">
+                Recharge မှတ်တမ်း မရှိသေးပါ
+              </p>
+              <p className="text-[11px] text-[var(--ink-muted)] mt-1">
+                {activeAccounts.length > 0
+                  ? `${activeAccounts.map((a) => a.provider).join(', ')} ဖြင့် ငွေဖြည့်သွင်းနိုင်ပါသည်။`
+                  : 'ငွေဖြည့်သွင်းရန် Payment Account များကို မကြာမီ ထည့်သွင်းပေးပါမည်။'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowHistory(false)}
+                className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
+              >
+                ငွေဖြည့်သွင်းမည်
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {safeRecharges.map((item) => {
+                const isConfirmed = item.status === 'အတည်ပြုပြီး';
+                const isRejected = item.status === 'ပယ်ဖျက်ပြီး';
+                return (
+                  <div
+                    key={item.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setReceiptZoomed(false);
+                      setSelectedRechargeDetail(item);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setReceiptZoomed(false);
+                        setSelectedRechargeDetail(item);
+                      }
+                    }}
+                    aria-label={`View receipt and details for ${item.rechargeNo}`}
+                    className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 shadow-[var(--theme-card-shadow)] hover:border-[var(--border-strong)] active:scale-[0.99] transition-all cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      {item.screenshotPreview ? (
+                        <img
+                          src={item.screenshotPreview}
+                          alt={`Slip for ${item.rechargeNo}`}
+                          referrerPolicy="no-referrer"
+                          className="w-12 h-12 rounded-xl object-cover border border-[var(--border-soft)] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-[var(--theme-accent-text)] flex items-center justify-center shrink-0">
+                          <Eye className="w-4 h-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-bold text-[var(--ink-main)]">
+                          <span className="font-mono-num">{item.rechargeNo}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{item.provider}</span>
+                        </div>
+                        <div className="font-mono-num text-sm font-extrabold text-[var(--theme-accent-text)] mt-0.5">
+                          +{formatMmk(item.amountMmk)}
+                        </div>
+                        <div className="text-[11px] text-[var(--ink-muted)] mt-0.5 font-mono-num">
+                          {item.createdAt}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:items-end justify-between gap-1 pt-2 sm:pt-0 border-t sm:border-t-0 border-[var(--border-soft)]">
+                      <span
+                        className={`inline-flex items-center gap-1 text-xs font-bold ${
+                          isConfirmed
+                            ? 'text-[#15803d]'
+                            : isRejected
+                              ? 'text-red-600'
+                              : 'text-[#b45309]'
+                        }`}
+                      >
+                        {isConfirmed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : isRejected ? (
+                          <XCircle className="w-3.5 h-3.5" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5" />
+                        )}
+                        <span>{item.status}</span>
+                      </span>
+
+                      <span
+                        className={`text-[11px] max-w-[230px] sm:text-right truncate ${
+                          isRejected ? 'text-red-700 font-medium' : 'text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        {isConfirmed
+                          ? 'Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ'
+                          : isRejected
+                            ? item.adminNote
+                              ? `အကြောင်းပြချက်: ${item.adminNote}`
+                              : 'ငွေဖြည့်သွင်းမှု ပယ်ဖျက်ထားပါသည်'
+                            : 'Admin စစ်ဆေးနေပါသည်'}
+                      </span>
+
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--theme-accent-text)]">
+                        <Eye className="w-3 h-3" />
+                        <span>ပြေစာပုံ ကြည့်ရန် (Tap)</span>
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : (
+        /* Recharge Form */
+        <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* Left Column: Currency, Amount & Payment Accounts */}
+          <div className="lg:col-span-7 space-y-4">
+            {/* Currency & Amount Input */}
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 shadow-[var(--theme-card-shadow)] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="recharge-amount"
+                  className="text-xs font-bold text-[var(--ink-main)]"
+                >
+                  Top-Up Amount (ငွေပမာဏ)
+                </label>
+                <select
+                  aria-label="Currency selector"
+                  value={currency}
+                  onChange={(e) => setCurrency(e.target.value as 'MMK')}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-xs font-bold text-[var(--ink-main)] outline-none"
+                >
+                  <option value="MMK">MMK (Myanmar Kyat)</option>
+                </select>
+              </div>
+
+              <div className="relative flex items-center">
+                <input
+                  id="recharge-amount"
+                  type="number"
+                  min={1000}
+                  step={500}
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="ဥပမာ - 10000"
+                  className="w-full px-3.5 py-2.5 pr-16 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] font-mono-num text-sm font-bold text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                />
+                <span className="absolute right-3.5 text-xs font-bold text-[var(--ink-muted)]">
+                  MMK
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {PRESET_AMOUNTS.map((preset) => {
+                  const active = Number(amountInput) === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setAmountInput(String(preset))}
+                      className={`px-2.5 py-1.5 rounded-lg font-mono-num text-[11px] font-bold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)]'
+                          : 'bg-[var(--bg-subtle)] text-[var(--ink-muted)] border border-[var(--border-soft)] hover:text-[var(--ink-main)]'
+                      }`}
+                    >
+                      {preset.toLocaleString('en-US')}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Payment Accounts */}
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 shadow-[var(--theme-card-shadow)] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold text-[var(--ink-main)]">
+                  Payment Accounts (ငွေလွှဲရန် အကောင့်များ)
+                </h2>
+                <span className="text-[11px] text-[var(--ink-muted)]">Tap to select</span>
+              </div>
+
+              <div className="space-y-2">
+                {activeAccounts.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-[var(--bg-subtle)] border border-dashed border-[var(--border-strong)] text-center text-xs text-[var(--ink-muted)]">
+                    လက်ရှိ အသုံးပြုနိုင်သော Payment Account မရှိသေးပါ။
+                  </div>
+                ) : (
+                  activeAccounts.map((acc) => {
+                    const isSelected = selectedAccount?.id === acc.id;
+                    const isCopied = copiedId === acc.id;
+                    return (
+                      <div
+                        key={acc.id}
+                        onClick={() => setSelectedAccountId(acc.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedAccountId(acc.id);
+                          }
+                        }}
+                        className={`p-3 rounded-xl border transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-[var(--bg-subtle)] border-[var(--theme-accent-text)] ring-1 ring-[var(--border-strong)] shadow-xs'
+                            : 'bg-[var(--bg-surface)] border-[var(--border-soft)] hover:border-[var(--border-strong)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-extrabold shrink-0 ${acc.brandBg} ${acc.brandText}`}
+                            >
+                              {acc.shortCode}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[var(--ink-main)] truncate">
+                                {acc.provider} · {acc.accountName}
+                              </div>
+                              <div className="font-mono-num text-xs font-bold text-[var(--theme-accent-text)]">
+                                {acc.accountNumber}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className="flex items-center gap-1.5 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleCopyNumber(acc)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[11px] font-bold text-[var(--ink-main)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                            >
+                              {isCopied ? (
+                                <>
+                                  <Check className="w-3 h-3 text-[#15803d]" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3 text-[var(--theme-accent-text)]" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onOpenPaymentGuide(acc)}
+                              aria-label={`${acc.provider} transfer guide`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-pill)] text-[11px] font-bold text-[var(--bg-pill-ink)] hover:brightness-95 cursor-pointer"
+                            >
+                              <BookOpen className="w-3 h-3" />
+                              <span>Guide</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Screenshot Upload & Submit */}
+          <div className="lg:col-span-5 space-y-4">
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 shadow-[var(--theme-card-shadow)] space-y-3">
+              <div>
+                <h2 className="text-xs font-bold text-[var(--ink-main)]">
+                  Payment Screenshot (ငွေလွှဲပြေစာ)
+                </h2>
+                <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                  {selectedAccount
+                    ? `${selectedAccount.provider} (${selectedAccount.accountNumber}) သို့ လွှဲပြီးကြောင်း Screenshot တင်ပါ။`
+                    : 'ငွေလွှဲရန် Payment Account ကို ဦးစွာရွေးချယ်ပါ။'}
+                </p>
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleFileChange}
+                className="hidden"
+                id="recharge-slip-input"
+              />
+
+              {screenshotPreview ? (
+                <div className="relative rounded-xl overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-subtle)]">
+                  <img
+                    src={screenshotPreview}
+                    alt="Uploaded payment slip preview"
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-56 object-contain bg-black/5"
+                  />
+                  <div className="p-2.5 bg-[var(--bg-surface)] border-t border-[var(--border-soft)] flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--ink-muted)] truncate">
+                      {screenshotName || 'payment-slip.jpg'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearPreviewState}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <label
+                  htmlFor="recharge-slip-input"
+                  className="flex flex-col items-center justify-center gap-2 py-8 px-4 rounded-xl border-2 border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:border-[var(--theme-accent-text)] transition-colors cursor-pointer text-center"
+                >
+                  <div className="w-10 h-10 rounded-full bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] flex items-center justify-center">
+                    <ImagePlus className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-[var(--ink-main)]">
+                      Tap to Upload Screenshot
+                    </div>
+                    <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                      PNG, JPG ငွေလွှဲပြေစာပုံ ရွေးချယ်ပါ
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {submitError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2.5 text-xs text-red-700 font-medium break-words"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{submitError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={!selectedAccount || isSubmitting}
+                className="w-full h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm hover:brightness-95 active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait transition-all cursor-pointer"
+              >
+                {isSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Upload className="w-4 h-4" />
+                )}
+                <span>
+                  {isSubmitting ? 'Submitting...' : 'Submit Recharge Request'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Recharge Receipt Image & ID Detail Modal */}
+      {selectedRechargeDetail && (() => {
+        const detail =
+          safeRecharges.find((r) => r.id === selectedRechargeDetail.id) ||
+          selectedRechargeDetail;
+        const isConfirmed = detail.status === 'အတည်ပြုပြီး';
+        const isRejected = detail.status === 'ပယ်ဖျက်ပြီး';
+        const numericId = (detail.rechargeNo || '').replace(/^RC-/i, '');
+        const defaultRejectedText =
+          'ငွေဖြည့်သွင်းမှု အချက်အလက် မကိုက်ညီပါသဖြင့် ပယ်ဖျက်ထားပါသည်။';
+        const hasCustomRejectReason =
+          Boolean(detail.adminNote) && detail.adminNote !== defaultRejectedText;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="recharge-detail-title"
+            onClick={() => setSelectedRechargeDetail(null)}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-[2px] p-0 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[430px] sm:max-w-lg bg-[var(--bg-page)] rounded-t-3xl sm:rounded-2xl border border-[var(--border-strong)] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
+            >
+              <div className="sm:hidden w-10 h-1.5 bg-[var(--border-strong)] rounded-full mx-auto mt-2.5" />
+
+              {/* Modal Header */}
+              <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-soft)] bg-[var(--bg-surface)] shrink-0">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2
+                      id="recharge-detail-title"
+                      className="text-sm font-bold text-[var(--ink-main)] font-mono-num truncate"
+                    >
+                      {detail.rechargeNo}
+                    </h2>
+                    <span className="px-2 py-0.5 rounded-md bg-[var(--bg-pill)] text-[var(--bg-pill-ink)] font-mono-num text-[10px] font-extrabold">
+                      ID #{numericId}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                    {detail.provider} · {detail.createdAt}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedRechargeDetail(null)}
+                  aria-label="Close receipt modal"
+                  className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Modal Body */}
+              <div className="p-4 overflow-y-auto space-y-3.5">
+                {/* Summary Strip */}
+                <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[10px] font-bold text-[var(--ink-muted)]">
+                        Recharge Amount
+                      </div>
+                      <div className="font-mono-num text-lg font-extrabold text-[var(--theme-accent-text)]">
+                        +{formatMmk(detail.amountMmk)}
+                      </div>
+                    </div>
+
+                    <div className="text-right">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
+                          isConfirmed
+                            ? 'bg-emerald-50 text-[#15803d] border border-emerald-200'
+                            : isRejected
+                              ? 'bg-red-50 text-red-600 border border-red-200'
+                              : 'bg-[var(--bg-pill)] text-[var(--bg-pill-ink)] border border-[var(--border-strong)]'
+                        }`}
+                      >
+                        {isConfirmed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : isRejected ? (
+                          <XCircle className="w-3.5 h-3.5" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5" />
+                        )}
+                        <span>{detail.status}</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-[var(--border-soft)] grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <div className="text-[10px] text-[var(--ink-soft)]">Payment Method</div>
+                      <div className="font-bold text-[var(--ink-main)]">{detail.provider}</div>
+                      <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                        {detail.accountNumber}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[var(--ink-soft)]">Exact ID &amp; Date</div>
+                      <div className="font-mono-num font-bold text-[var(--ink-main)]">
+                        {detail.rechargeNo} ({numericId})
+                      </div>
+                      <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                        {detail.createdAt}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`text-xs rounded-xl px-3.5 py-2.5 border leading-relaxed ${
+                      isConfirmed
+                        ? 'bg-emerald-50/70 border-emerald-200 text-[#15803d] font-bold'
+                        : isRejected
+                          ? 'bg-red-50/70 border-red-200 text-red-700 font-bold'
+                          : 'text-[11px] text-[var(--ink-muted)] bg-[var(--bg-subtle)] border-[var(--border-soft)]'
+                    }`}
+                  >
+                    {isConfirmed
+                      ? 'Wallet ထဲသို့ ငွေထည့်သွင်း အတည်ပြုပြီးပါပြီ။'
+                      : isRejected
+                        ? hasCustomRejectReason
+                          ? `ပယ်ဖျက်ပြီး — အကြောင်းပြချက်: ${detail.adminNote}`
+                          : `ပယ်ဖျက်ပြီး — ${defaultRejectedText}`
+                        : 'Admin စစ်ဆေးနေပါသည် — အတည်ပြုပြီးပါက Wallet ထဲသို့ ငွေထည့်သွင်းပေးပါမည်။'}
+                  </div>
+                </div>
+
+                {/* Uploaded Payment Receipt Image */}
+                <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-[var(--ink-main)]">
+                      Payment Receipt Image (ပြေစာပုံ)
+                    </div>
+                    {detail.screenshotPreview && (
+                      <button
+                        type="button"
+                        onClick={() => setReceiptZoomed((z) => !z)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-pill)] text-[var(--bg-pill-ink)] text-[11px] font-bold hover:brightness-95 cursor-pointer"
+                      >
+                        {receiptZoomed ? (
+                          <>
+                            <ZoomOut className="w-3.5 h-3.5" />
+                            <span>Fit View</span>
+                          </>
+                        ) : (
+                          <>
+                            <ZoomIn className="w-3.5 h-3.5" />
+                            <span>Zoom In</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+
+                  {detail.screenshotPreview ? (
+                    <div
+                      onClick={() => setReceiptZoomed((z) => !z)}
+                      className={`rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] max-h-[50vh] cursor-zoom-in ${
+                        receiptZoomed ? 'overflow-auto cursor-zoom-out' : 'overflow-hidden flex items-center justify-center'
+                      }`}
+                    >
+                      <img
+                        src={detail.screenshotPreview}
+                        alt={`Receipt image for ${detail.rechargeNo}`}
+                        referrerPolicy="no-referrer"
+                        className={
+                          receiptZoomed
+                            ? 'w-[175%] max-w-none h-auto block'
+                            : 'w-full max-h-[48vh] object-contain block'
+                        }
+                      />
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] p-6 text-center space-y-1">
+                      <ImagePlus className="w-6 h-6 text-[var(--theme-accent-text)] mx-auto opacity-75" />
+                      <p className="text-xs font-bold text-[var(--ink-main)]">
+                        ပြေစာပုံ (Screenshot) သိမ်းဆည်းထားခြင်း မရှိပါ
+                      </p>
+                      <p className="text-[11px] text-[var(--ink-muted)]">
+                        No receipt image was attached to {detail.rechargeNo}.
+                      </p>
+                    </div>
+                  )}
+
+                  {detail.screenshotName && (
+                    <div className="text-[10px] text-[var(--ink-soft)] truncate">
+                      File: {detail.screenshotName}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedRechargeDetail(null)}
+                  className="w-full h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold hover:brightness-95 cursor-pointer"
+                >
+                  ပိတ်မည် (Close)
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Yan Yan Gaming Shop — Game Top-Up Store",
+  "description": "Fast, trusted MMK game diamond and pass top-up store for Mobile Legends, Honkai Star Rail, Blood Strike, Heartopia, and Sausage Man.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
