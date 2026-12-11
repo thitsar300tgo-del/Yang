@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
+  Ban,
   Bookmark,
   Check,
   ChevronRight,
@@ -22,13 +24,20 @@ import {
 } from 'lucide-react';
 import { formatMmk } from '../data/catalog';
 import type {
+  BannedUserRecord,
   GameItem,
   NavTab,
   OrdersSubView,
   SavedGameId,
   ShopSettings,
   UserAccount,
+  UserWarningRecord,
 } from '../types/store';
+import { formatAccountBannedMessage } from '../utils/ban';
+import {
+  getWarningLevelLabel,
+  getWarningShortBadge,
+} from '../utils/warning';
 import {
   buildTelHref,
   buildViberHref,
@@ -36,9 +45,12 @@ import {
   sanitizeExternalUrl,
 } from '../utils/supportContact';
 import { getVipColorPreset, type CustomerVipSummary } from '../utils/vip';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountViewProps {
   user: UserAccount | null;
+  banStatus?: BannedUserRecord | null;
+  warnings?: UserWarningRecord[];
   walletBalance: number;
   vipSummary: CustomerVipSummary;
   ordersCount: number;
@@ -60,6 +72,8 @@ interface AccountViewProps {
 
 export function AccountView({
   user,
+  banStatus = null,
+  warnings = [],
   walletBalance,
   vipSummary,
   ordersCount,
@@ -119,6 +133,84 @@ export function AccountView({
 
   return (
     <div className="space-y-4">
+      {user && banStatus?.isActive && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-red-50 border border-red-300 p-4 shadow-xs flex items-start gap-3 text-red-900"
+        >
+          <Ban className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 space-y-1">
+            <div className="text-xs font-extrabold text-red-700">
+              Account Banned / Suspended (အကောင့်ပိတ်သိမ်းထားပါသည်)
+            </div>
+            <p className="text-[11px] leading-relaxed text-red-800">
+              {formatAccountBannedMessage(banStatus.reason)}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {user && warnings.filter((w) => w && w.isActive).map((warn) => {
+        const isFinal = warn.warningLevel === 2;
+        return (
+          <div
+            key={warn.id}
+            role="alert"
+            className={`rounded-2xl border p-4 shadow-xs flex items-start gap-3 ${
+              isFinal
+                ? 'bg-red-50/90 border-red-300 text-red-900'
+                : 'bg-amber-50 border-amber-300 text-amber-950'
+            }`}
+          >
+            <AlertTriangle
+              className={`w-5 h-5 shrink-0 mt-0.5 ${
+                isFinal ? 'text-red-600' : 'text-amber-600'
+              }`}
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                    isFinal
+                      ? 'bg-red-600 text-white'
+                      : 'bg-amber-500 text-white'
+                  }`}
+                >
+                  {getWarningShortBadge(warn.warningLevel)}
+                </span>
+                {warn.createdAt && (
+                  <span className="font-mono-num text-[10px] opacity-75">
+                    {warn.createdAt}
+                  </span>
+                )}
+              </div>
+              <div
+                className={`text-xs font-extrabold ${
+                  isFinal ? 'text-red-800' : 'text-amber-900'
+                }`}
+              >
+                {getWarningLevelLabel(warn.warningLevel)}
+              </div>
+              <p className="text-[11px] leading-relaxed">
+                <span className="font-bold">အကြောင်းပြချက်: </span>
+                <span>{warn.reason}</span>
+              </p>
+              {warn.customMessage && (
+                <p className="text-[11px] leading-relaxed opacity-90">
+                  <span className="font-bold">Admin မှတ်ချက်: </span>
+                  <span>{warn.customMessage}</span>
+                </p>
+              )}
+              {isFinal && (
+                <p className="text-[10px] font-bold text-red-700 pt-0.5">
+                  နောက်တစ်ကြိမ် ထပ်မံချိုးဖောက်ပါက အကောင့်အပြီးပိတ်သိမ်း (Ban) ခံရမည် ဖြစ်ပါသည်။
+                </p>
+              )}
+            </div>
+          </div>
+        );
+      })}
+
       {/* User Profile / Auth Card */}
       {user ? (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--theme-card-shadow)] space-y-3.5">
@@ -631,6 +723,9 @@ export function AccountView({
           );
         })}
       </div>
+
+      {/* Clean Opt-In App Install Card (hidden when already installed) */}
+      <PWAInstallButton />
 
       {/* Logout Button */}
       {user && (

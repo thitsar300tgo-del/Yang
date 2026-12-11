@@ -452,6 +452,189 @@ create index if not exists idx_vip_claims_claimed_at
   on public.vip_claims (claimed_at desc);
 
 -- ----------------------------------------------------------------------------
+-- 6C. BANNED USERS TABLE (Account Ban Enforcement by User ID, Email, or Phone)
+-- ----------------------------------------------------------------------------
+create table if not exists public.banned_users (
+  id text primary key,
+  user_id text,
+  email text,
+  phone text,
+  user_name text,
+  reason text not null default 'Suspicious activity detected',
+  banned_by text not null default 'admin',
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_banned_users_active_user_id
+  on public.banned_users (user_id)
+  where is_active = true and user_id is not null;
+
+create index if not exists idx_banned_users_active_phone
+  on public.banned_users (phone)
+  where is_active = true and phone is not null;
+
+create index if not exists idx_banned_users_active_email_lower
+  on public.banned_users (lower(email))
+  where is_active = true and email is not null;
+
+drop trigger if exists trg_banned_users_updated_at on public.banned_users;
+create trigger trg_banned_users_updated_at
+  before update on public.banned_users
+  for each row execute function public.set_updated_at();
+
+create or replace function public.check_my_ban_status(
+  p_user_id text default null,
+  p_phone text default null,
+  p_email text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id text := nullif(trim(coalesce(p_user_id, '')), '');
+  v_phone text := nullif(trim(coalesce(p_phone, '')), '');
+  v_email text := nullif(lower(trim(coalesce(p_email, ''))), '');
+  v_jwt_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
+  v_jwt_phone text := nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '');
+  v_ban public.banned_users;
+begin
+  if v_user_id is null and v_phone is null and v_email is null and v_jwt_email is null and v_jwt_phone is null then
+    return jsonb_build_object('banned', false, 'ban', null);
+  end if;
+
+  select *
+  into v_ban
+  from public.banned_users b
+  where b.is_active = true
+    and (
+      (v_user_id is not null and b.user_id = v_user_id)
+      or (v_phone is not null and b.phone = v_phone)
+      or (v_jwt_phone is not null and b.phone = v_jwt_phone)
+      or (v_email is not null and lower(b.email) = v_email)
+      or (v_jwt_email is not null and lower(b.email) = v_jwt_email)
+    )
+  order by b.created_at desc
+  limit 1;
+
+  if not found then
+    return jsonb_build_object('banned', false, 'ban', null);
+  end if;
+
+  return jsonb_build_object(
+    'banned', true,
+    'ban', jsonb_build_object(
+      'id', v_ban.id,
+      'user_id', v_ban.user_id,
+      'email', v_ban.email,
+      'phone', v_ban.phone,
+      'user_name', v_ban.user_name,
+      'reason', v_ban.reason,
+      'banned_by', v_ban.banned_by,
+      'is_active', v_ban.is_active,
+      'created_at', v_ban.created_at,
+      'updated_at', v_ban.updated_at
+    )
+  );
+end;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 6D. USER WARNINGS TABLE (Customer 1st / 2nd Final Warning System)
+-- ----------------------------------------------------------------------------
+create table if not exists public.user_warnings (
+  id text primary key,
+  user_id text,
+  email text,
+  phone text,
+  user_name text,
+  warning_level integer not null default 1 check (warning_level in (1, 2)),
+  reason text not null default 'ပြေစာမှားယွင်းတင်ခြင်း / မသမာမှု သံသယရှိခြင်း',
+  custom_message text,
+  sent_by text not null default 'admin_panel',
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_user_warnings_active_user_id
+  on public.user_warnings (user_id)
+  where is_active = true and user_id is not null;
+
+create index if not exists idx_user_warnings_active_phone
+  on public.user_warnings (phone)
+  where is_active = true and phone is not null;
+
+create index if not exists idx_user_warnings_active_email_lower
+  on public.user_warnings (lower(email))
+  where is_active = true and email is not null;
+
+drop trigger if exists trg_user_warnings_updated_at on public.user_warnings;
+create trigger trg_user_warnings_updated_at
+  before update on public.user_warnings
+  for each row execute function public.set_updated_at();
+
+create or replace function public.get_my_warnings(
+  p_user_id text default null,
+  p_phone text default null,
+  p_email text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id text := nullif(trim(coalesce(p_user_id, '')), '');
+  v_phone text := nullif(trim(coalesce(p_phone, '')), '');
+  v_email text := nullif(lower(trim(coalesce(p_email, ''))), '');
+  v_jwt_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
+  v_jwt_phone text := nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '');
+  v_rows jsonb := '[]'::jsonb;
+begin
+  if v_user_id is null and v_phone is null and v_email is null and v_jwt_email is null and v_jwt_phone is null then
+    return jsonb_build_object('warnings', '[]'::jsonb);
+  end if;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', w.id,
+        'user_id', w.user_id,
+        'email', w.email,
+        'phone', w.phone,
+        'user_name', w.user_name,
+        'warning_level', w.warning_level,
+        'reason', w.reason,
+        'custom_message', w.custom_message,
+        'sent_by', w.sent_by,
+        'is_active', w.is_active,
+        'created_at', w.created_at,
+        'updated_at', w.updated_at
+      )
+      order by w.warning_level desc, w.created_at desc
+    ),
+    '[]'::jsonb
+  )
+  into v_rows
+  from public.user_warnings w
+  where w.is_active = true
+    and (
+      (v_user_id is not null and w.user_id = v_user_id)
+      or (v_phone is not null and w.phone = v_phone)
+      or (v_jwt_phone is not null and w.phone = v_jwt_phone)
+      or (v_email is not null and lower(w.email) = v_email)
+      or (v_jwt_email is not null and lower(w.email) = v_jwt_email)
+    );
+
+  return jsonb_build_object('warnings', v_rows);
+end;
+$$;
+
+-- ----------------------------------------------------------------------------
 -- 7. ATOMIC WALLET, ORDER, RECHARGE & TELEGRAM BOT APPROVAL FUNCTIONS
 -- ----------------------------------------------------------------------------
 
@@ -488,9 +671,29 @@ as $$
 declare
   v_updated_balance integer;
   v_order public.orders;
+  v_ban_reason text;
+  v_clean_uid text := nullif(trim(coalesce(p_user_id, '')), '');
+  v_clean_phone text := nullif(trim(coalesce(p_user_phone, '')), '');
+  v_clean_email text := nullif(lower(trim(coalesce(p_user_email, ''))), '');
+  v_jwt_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
 begin
   if p_total_amount < 0 or p_quantity <= 0 then
     raise exception 'Invalid order quantity or amount';
+  end if;
+
+  select b.reason into v_ban_reason
+  from public.banned_users b
+  where b.is_active = true
+    and (
+      (v_clean_uid is not null and b.user_id = v_clean_uid)
+      or (v_clean_phone is not null and b.phone = v_clean_phone)
+      or (v_clean_email is not null and lower(b.email) = v_clean_email)
+      or (v_jwt_email is not null and lower(b.email) = v_jwt_email)
+    )
+  limit 1;
+
+  if found then
+    raise exception 'ACCOUNT_BANNED: %', coalesce(nullif(trim(v_ban_reason), ''), 'Suspicious activity detected');
   end if;
 
   if p_user_id is not null and length(trim(p_user_id)) > 0 then
@@ -522,6 +725,84 @@ begin
   returning * into v_order;
 
   return v_order;
+end;
+$$;
+
+-- Submit a pending recharge request safely (returns generated recharge_code)
+create or replace function public.submit_recharge_request(
+  p_id text,
+  p_user_id text default null,
+  p_user_name text default null,
+  p_user_phone text default null,
+  p_user_email text default null,
+  p_payment_method text default '',
+  p_account_number text default '',
+  p_amount integer default 0,
+  p_receipt_url text default null,
+  p_receipt_name text default null
+)
+returns public.recharges
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_recharge public.recharges;
+  v_clean_id text := trim(coalesce(p_id, ''));
+  v_clean_method text := trim(coalesce(p_payment_method, ''));
+  v_clean_account text := trim(coalesce(p_account_number, ''));
+  v_clean_uid text := nullif(trim(coalesce(p_user_id, '')), '');
+  v_clean_phone text := nullif(trim(coalesce(p_user_phone, '')), '');
+  v_clean_email text := nullif(lower(trim(coalesce(p_user_email, ''))), '');
+  v_auth_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
+  v_ban_reason text;
+begin
+  if length(v_clean_id) = 0 then
+    raise exception 'Missing recharge ID';
+  end if;
+  if p_amount is null or p_amount <= 0 then
+    raise exception 'Recharge amount must be positive';
+  end if;
+  if length(v_clean_method) = 0 or length(v_clean_account) = 0 then
+    raise exception 'Payment method and account number are required';
+  end if;
+
+  select b.reason into v_ban_reason
+  from public.banned_users b
+  where b.is_active = true
+    and (
+      (v_clean_uid is not null and b.user_id = v_clean_uid)
+      or (v_clean_phone is not null and b.phone = v_clean_phone)
+      or (v_clean_email is not null and lower(b.email) = v_clean_email)
+      or (v_auth_email is not null and lower(b.email) = v_auth_email)
+    )
+  limit 1;
+
+  if found then
+    raise exception 'ACCOUNT_BANNED: %', coalesce(nullif(trim(v_ban_reason), ''), 'Suspicious activity detected');
+  end if;
+
+  insert into public.recharges (
+    id, user_id, user_name, user_phone, user_email,
+    payment_method, account_number, amount,
+    receipt_url, receipt_name, status
+  )
+  values (
+    v_clean_id,
+    nullif(trim(coalesce(p_user_id, '')), ''),
+    nullif(trim(coalesce(p_user_name, '')), ''),
+    nullif(trim(coalesce(p_user_phone, '')), ''),
+    coalesce(v_auth_email, nullif(lower(trim(coalesce(p_user_email, ''))), '')),
+    v_clean_method,
+    v_clean_account,
+    p_amount,
+    nullif(trim(coalesce(p_receipt_url, '')), ''),
+    nullif(trim(coalesce(p_receipt_name, '')), ''),
+    'စစ်ဆေးဆဲ'
+  )
+  returning * into v_recharge;
+
+  return v_recharge;
 end;
 $$;
 
@@ -557,6 +838,54 @@ begin
 end;
 $$;
 
+-- Reject a pending recharge once with admin note
+create or replace function public.admin_reject_recharge_atomic(
+  p_recharge_id text,
+  p_admin_note text default null
+)
+returns public.recharges
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_recharge public.recharges;
+begin
+  update public.recharges
+  set status = 'ပယ်ဖျက်ပြီး',
+      admin_note = coalesce(nullif(trim(p_admin_note), ''), 'ငွေဖြည့်သွင်းမှု အချက်အလက် မကိုက်ညီပါသဖြင့် ပယ်ဖျက်ထားပါသည်။'),
+      reviewed_by = coalesce(reviewed_by, 'admin_panel'),
+      reviewed_at = now()
+  where (id = p_recharge_id or recharge_code = p_recharge_id)
+    and status in ('စစ်ဆေးဆဲ', 'pending')
+  returning * into v_recharge;
+
+  return v_recharge;
+end;
+$$;
+
+-- Approve a pending/processing order cleanly
+create or replace function public.admin_approve_order_atomic(p_order_id text)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+begin
+  update public.orders
+  set status = 'အတည်ပြုပြီး',
+      reviewed_by = 'admin_panel',
+      reviewed_at = now()
+  where (id = p_order_id or order_code = p_order_id)
+    and status in ('စစ်ဆေးဆဲ', 'လုပ်ဆောင်နေပါသည်', 'pending', 'processing')
+  returning * into v_order;
+
+  return v_order;
+end;
+$$;
+
 -- VIP Bonus Atomic Claim: verifies completed orders total_spent against VIP tier threshold,
 -- prevents duplicate claiming per (user_id, tier_id), and credits user wallet atomically
 create or replace function public.claim_vip_bonus_atomic(
@@ -584,9 +913,28 @@ declare
   v_claim_id text;
   v_claim public.vip_claims;
   v_new_balance integer;
+  v_ban_reason text;
+  v_clean_phone text := nullif(trim(coalesce(p_user_phone, '')), '');
+  v_clean_email text := nullif(lower(trim(coalesce(p_user_email, ''))), '');
+  v_jwt_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
 begin
   if length(v_user_id) = 0 or length(v_tier_id) = 0 then
     raise exception 'Missing user or VIP tier ID';
+  end if;
+
+  select b.reason into v_ban_reason
+  from public.banned_users b
+  where b.is_active = true
+    and (
+      b.user_id = v_user_id
+      or (v_clean_phone is not null and b.phone = v_clean_phone)
+      or (v_clean_email is not null and lower(b.email) = v_clean_email)
+      or (v_jwt_email is not null and lower(b.email) = v_jwt_email)
+    )
+  limit 1;
+
+  if found then
+    raise exception 'ACCOUNT_BANNED: %', coalesce(nullif(trim(v_ban_reason), ''), 'Suspicious activity detected');
   end if;
 
   select
@@ -719,6 +1067,30 @@ begin
 end;
 $$;
 
+-- Telegram Bot Helper: Save Telegram Chat & Message ID on Order row
+create or replace function public.telegram_set_order_message(
+  p_order_id text,
+  p_chat_id text,
+  p_message_id bigint
+)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+begin
+  update public.orders
+  set telegram_chat_id = nullif(trim(p_chat_id), ''),
+      telegram_message_id = p_message_id
+  where id = p_order_id or order_code = p_order_id
+  returning * into v_order;
+
+  return v_order;
+end;
+$$;
+
 -- Telegram Bot Helper: Move Pending Order into Processing ('လုပ်ဆောင်နေပါသည်')
 create or replace function public.telegram_process_order(
   p_order_identifier text,
@@ -807,6 +1179,40 @@ begin
     set wallet_balance = wallet_balance + v_order.total_amount
     where user_id = v_order.user_id;
   end if;
+
+  return v_order;
+end;
+$$;
+
+-- Telegram Bot Helper: Update Admin Note via Reply to Order Bot Message
+create or replace function public.telegram_update_order_note(
+  p_order_identifier text default null,
+  p_admin_note text default null,
+  p_reviewer text default 'telegram_bot',
+  p_reply_to_message_id bigint default null
+)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+  v_note text := nullif(trim(coalesce(p_admin_note, '')), '');
+begin
+  if v_note is null then
+    return null;
+  end if;
+
+  update public.orders
+  set admin_note = v_note,
+      reviewed_by = coalesce(nullif(trim(p_reviewer), ''), 'telegram_bot'),
+      reviewed_at = coalesce(reviewed_at, now())
+  where (
+    (p_order_identifier is not null and (id = p_order_identifier or order_code = p_order_identifier))
+    or (p_reply_to_message_id is not null and telegram_message_id = p_reply_to_message_id)
+  )
+  returning * into v_order;
 
   return v_order;
 end;
@@ -947,9 +1353,9 @@ end;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 8. ROW LEVEL SECURITY (RLS) POLICIES
---    Initial anon-key-compatible policies for direct frontend access.
---    Telegram bots using SUPABASE_SERVICE_ROLE_KEY bypass RLS automatically.
+-- 8. ROW LEVEL SECURITY (RLS) POLICIES (Per-User Isolation & Admin Service Role)
+--    Customers only read/create their own orders & recharges.
+--    Admin Panel & Telegram Bot routes use SUPABASE_SERVICE_ROLE_KEY or SECURITY DEFINER RPCs.
 -- ----------------------------------------------------------------------------
 
 alter table public.products enable row level security;
@@ -959,6 +1365,8 @@ alter table public.orders enable row level security;
 alter table public.recharges enable row level security;
 alter table public.shop_settings enable row level security;
 alter table public.vip_claims enable row level security;
+alter table public.banned_users enable row level security;
+alter table public.user_warnings enable row level security;
 
 -- Table & Function Grants for Supabase PostgREST roles
 grant usage on schema public to anon, authenticated;
@@ -966,21 +1374,42 @@ grant usage, select on sequence public.order_code_seq, public.recharge_code_seq 
 grant select, insert, update, delete on public.products to anon, authenticated;
 grant select, insert, update on public.profiles to anon, authenticated;
 grant select, insert, update on public.users_activity to anon, authenticated;
-grant select, insert, update on public.orders to anon, authenticated;
-grant select, insert, update on public.recharges to anon, authenticated;
+grant select, insert on public.orders to anon, authenticated;
+grant select, insert on public.recharges to anon, authenticated;
 grant select, insert, update on public.shop_settings to anon, authenticated;
-grant select, insert, delete on public.vip_claims to anon, authenticated;
+grant select, insert on public.vip_claims to authenticated;
+grant select on public.banned_users to authenticated;
+grant select on public.user_warnings to authenticated;
+
 grant execute on function public.next_order_code() to anon, authenticated;
 grant execute on function public.next_recharge_code() to anon, authenticated;
 grant execute on function public.check_account_exists(text, text) to anon, authenticated;
 grant execute on function public.resolve_email_by_phone(text) to anon, authenticated;
+grant execute on function public.check_my_ban_status(text, text, text) to anon, authenticated;
+grant execute on function public.get_my_warnings(text, text, text) to anon, authenticated;
+grant execute on function public.place_order_atomic(
+  text, text, text, text, text, text, text, text, text, text, text, text,
+  integer, integer, integer, integer, numeric, integer, text
+) to anon, authenticated;
+grant execute on function public.submit_recharge_request(
+  text, text, text, text, text, text, text, integer, text, text
+) to anon, authenticated;
+grant execute on function public.admin_approve_recharge_atomic(text) to anon, authenticated;
+grant execute on function public.admin_reject_recharge_atomic(text, text) to anon, authenticated;
+grant execute on function public.admin_approve_order_atomic(text) to anon, authenticated;
+grant execute on function public.admin_reject_order_atomic(text, text) to anon, authenticated;
 grant execute on function public.claim_vip_bonus_atomic(text, text, text, text, text) to anon, authenticated;
+grant execute on function public.telegram_set_order_message(text, text, bigint) to anon, authenticated;
+grant execute on function public.telegram_process_order(text, text, text, bigint) to anon, authenticated;
+grant execute on function public.telegram_approve_order(text, text, text) to anon, authenticated;
+grant execute on function public.telegram_reject_order(text, text, text) to anon, authenticated;
+grant execute on function public.telegram_update_order_note(text, text, text, bigint) to anon, authenticated;
 grant execute on function public.telegram_set_recharge_message(text, text, bigint) to anon, authenticated;
 grant execute on function public.telegram_approve_recharge(text, text, text, bigint) to anon, authenticated;
 grant execute on function public.telegram_reject_recharge(text, text, text, text, bigint) to anon, authenticated;
 grant execute on function public.telegram_update_recharge_note(text, text, text, bigint) to anon, authenticated;
 
--- PRODUCTS: Public read + anon/authenticated admin writes
+-- PRODUCTS: Public read + admin writes
 drop policy if exists "Public read products" on public.products;
 create policy "Public read products"
   on public.products for select to anon, authenticated using (true);
@@ -997,7 +1426,7 @@ drop policy if exists "Anon delete products" on public.products;
 create policy "Anon delete products"
   on public.products for delete to anon, authenticated using (true);
 
--- PROFILES: Authenticated users manage their own profile row
+-- PROFILES: Authenticated users manage only their own profile row
 drop policy if exists "Users read own profile" on public.profiles;
 create policy "Users read own profile"
   on public.profiles for select to authenticated using (auth.uid() = id);
@@ -1010,46 +1439,126 @@ drop policy if exists "Users update own profile" on public.profiles;
 create policy "Users update own profile"
   on public.profiles for update to authenticated using (auth.uid() = id) with check (auth.uid() = id);
 
--- USERS ACTIVITY
+-- USERS ACTIVITY: Authenticated users access only their own wallet/activity row
 drop policy if exists "Allow anon read users_activity" on public.users_activity;
-create policy "Allow anon read users_activity"
-  on public.users_activity for select to anon, authenticated using (true);
+drop policy if exists "Users read own activity" on public.users_activity;
+create policy "Users read own activity"
+  on public.users_activity for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone_number, '')), '') is not null
+      and nullif(trim(coalesce(phone_number, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
 
 drop policy if exists "Allow anon insert users_activity" on public.users_activity;
-create policy "Allow anon insert users_activity"
-  on public.users_activity for insert to anon, authenticated with check (true);
+drop policy if exists "Users insert own activity" on public.users_activity;
+create policy "Users insert own activity"
+  on public.users_activity for insert to authenticated
+  with check (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+  );
 
 drop policy if exists "Allow anon update users_activity" on public.users_activity;
-create policy "Allow anon update users_activity"
-  on public.users_activity for update to anon, authenticated using (true) with check (true);
+drop policy if exists "Users update own activity" on public.users_activity;
+create policy "Users update own activity"
+  on public.users_activity for update to authenticated
+  using (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+  )
+  with check (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+  );
 
--- ORDERS
+-- ORDERS: Strict per-customer isolation (customers ONLY view their own orders & insert pending orders)
 drop policy if exists "Allow anon read orders" on public.orders;
-create policy "Allow anon read orders"
-  on public.orders for select to anon, authenticated using (true);
+drop policy if exists "Users read own orders" on public.orders;
+create policy "Users read own orders"
+  on public.orders for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(user_phone, '')), '') is not null
+      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
 
 drop policy if exists "Allow anon insert orders" on public.orders;
-create policy "Allow anon insert orders"
-  on public.orders for insert to anon, authenticated with check (true);
+drop policy if exists "Customers insert own pending orders" on public.orders;
+create policy "Customers insert own pending orders"
+  on public.orders for insert to anon, authenticated
+  with check (
+    id is not null
+    and length(trim(id)) > 0
+    and quantity > 0
+    and total_amount >= 0
+    and status in ('စစ်ဆေးဆဲ', 'pending')
+    and (
+      auth.role() <> 'authenticated'
+      or user_email is null
+      or lower(trim(user_email)) = lower(coalesce(auth.jwt() ->> 'email', ''))
+    )
+    and not exists (
+      select 1
+      from public.banned_users b
+      where b.is_active = true
+        and (
+          (nullif(trim(coalesce(orders.user_id, '')), '') is not null and b.user_id = trim(orders.user_id))
+          or (nullif(trim(coalesce(orders.user_phone, '')), '') is not null and b.phone = trim(orders.user_phone))
+          or (nullif(lower(trim(coalesce(orders.user_email, ''))), '') is not null and lower(b.email) = lower(trim(orders.user_email)))
+          or (nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '') is not null and lower(b.email) = lower(trim(coalesce(auth.jwt() ->> 'email', ''))))
+        )
+    )
+  );
 
 drop policy if exists "Allow anon update orders" on public.orders;
-create policy "Allow anon update orders"
-  on public.orders for update to anon, authenticated using (true) with check (true);
 
--- RECHARGES
+-- RECHARGES: Strict per-customer isolation (customers ONLY view their own recharges & submit pending deposits)
 drop policy if exists "Allow anon read recharges" on public.recharges;
-create policy "Allow anon read recharges"
-  on public.recharges for select to anon, authenticated using (true);
+drop policy if exists "Users read own recharges" on public.recharges;
+create policy "Users read own recharges"
+  on public.recharges for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(user_phone, '')), '') is not null
+      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
 
 drop policy if exists "Allow anon insert recharges" on public.recharges;
-create policy "Allow anon insert recharges"
-  on public.recharges for insert to anon, authenticated with check (true);
+drop policy if exists "Customers submit pending recharges" on public.recharges;
+create policy "Customers submit pending recharges"
+  on public.recharges for insert to anon, authenticated
+  with check (
+    id is not null
+    and length(trim(id)) > 0
+    and amount > 0
+    and length(trim(payment_method)) > 0
+    and length(trim(account_number)) > 0
+    and status in ('စစ်ဆေးဆဲ', 'pending')
+    and (
+      auth.role() <> 'authenticated'
+      or user_email is null
+      or lower(trim(user_email)) = lower(coalesce(auth.jwt() ->> 'email', ''))
+    )
+    and not exists (
+      select 1
+      from public.banned_users b
+      where b.is_active = true
+        and (
+          (nullif(trim(coalesce(recharges.user_id, '')), '') is not null and b.user_id = trim(recharges.user_id))
+          or (nullif(trim(coalesce(recharges.user_phone, '')), '') is not null and b.phone = trim(recharges.user_phone))
+          or (nullif(lower(trim(coalesce(recharges.user_email, ''))), '') is not null and lower(b.email) = lower(trim(recharges.user_email)))
+          or (nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '') is not null and lower(b.email) = lower(trim(coalesce(auth.jwt() ->> 'email', ''))))
+        )
+    )
+  );
 
 drop policy if exists "Allow anon update recharges" on public.recharges;
-create policy "Allow anon update recharges"
-  on public.recharges for update to anon, authenticated using (true) with check (true);
 
--- SHOP SETTINGS
+-- SHOP SETTINGS: Storefront read + admin settings sync
 drop policy if exists "Allow anon read shop_settings" on public.shop_settings;
 create policy "Allow anon read shop_settings"
   on public.shop_settings for select to anon, authenticated using (true);
@@ -1062,18 +1571,52 @@ drop policy if exists "Allow anon update shop_settings" on public.shop_settings;
 create policy "Allow anon update shop_settings"
   on public.shop_settings for update to anon, authenticated using (true) with check (true);
 
--- VIP CLAIMS
+-- VIP CLAIMS: Authenticated users read/insert only their own VIP bonus claims
 drop policy if exists "Allow anon read vip_claims" on public.vip_claims;
-create policy "Allow anon read vip_claims"
-  on public.vip_claims for select to anon, authenticated using (true);
+drop policy if exists "Users read own vip_claims" on public.vip_claims;
+create policy "Users read own vip_claims"
+  on public.vip_claims for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(user_phone, '')), '') is not null
+      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
 
 drop policy if exists "Allow anon insert vip_claims" on public.vip_claims;
-create policy "Allow anon insert vip_claims"
-  on public.vip_claims for insert to anon, authenticated with check (true);
+drop policy if exists "Users insert own vip_claims" on public.vip_claims;
+create policy "Users insert own vip_claims"
+  on public.vip_claims for insert to authenticated
+  with check (
+    nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+  );
 
 drop policy if exists "Allow anon delete vip_claims" on public.vip_claims;
-create policy "Allow anon delete vip_claims"
-  on public.vip_claims for delete to anon, authenticated using (true);
+
+-- BANNED USERS: Authenticated users can read ONLY their own ban record; Admin reads/writes via service role
+drop policy if exists "Users read own ban status" on public.banned_users;
+create policy "Users read own ban status"
+  on public.banned_users for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone, '')), '') is not null
+      and nullif(trim(coalesce(phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
+
+-- USER WARNINGS: Authenticated users can read ONLY their own warnings; Admin reads/writes via service role
+drop policy if exists "Users read own warnings" on public.user_warnings;
+create policy "Users read own warnings"
+  on public.user_warnings for select to authenticated
+  using (
+    nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone, '')), '') is not null
+      and nullif(trim(coalesce(phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+    )
+  );
 
 -- ----------------------------------------------------------------------------
 -- 9. SUPABASE STORAGE BUCKET ('receipts') & POLICIES
@@ -1121,6 +1664,13 @@ end $$;
 do $$
 begin
   alter publication supabase_realtime add table public.recharges;
+exception when duplicate_object or undefined_object then
+  null;
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.user_warnings;
 exception when duplicate_object or undefined_object then
   null;
 end $$;

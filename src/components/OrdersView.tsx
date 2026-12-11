@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Bell,
   Check,
   CheckCheck,
@@ -22,12 +23,18 @@ import type {
   OrderFilter,
   OrderRecord,
   OrdersSubView,
+  UserWarningRecord,
 } from '../types/store';
+import {
+  getWarningLevelLabel,
+  getWarningShortBadge,
+} from '../utils/warning';
 
 interface OrdersViewProps {
   subView: OrdersSubView;
   orders: OrderRecord[];
   messages: InboxMessage[];
+  warnings?: UserWarningRecord[];
   unreadCount: number;
   isRefreshing?: boolean;
   telegramNotice?: { tone: 'error' | 'warn'; message: string } | null;
@@ -51,6 +58,7 @@ export function OrdersView({
   subView,
   orders,
   messages,
+  warnings = [],
   unreadCount,
   isRefreshing = false,
   telegramNotice,
@@ -70,6 +78,9 @@ export function OrdersView({
 
   const safeOrders = Array.isArray(orders) ? orders : [];
   const safeMessages = Array.isArray(messages) ? messages : [];
+  const activeWarnings = Array.isArray(warnings)
+    ? warnings.filter((w) => w && w.isActive)
+    : [];
 
   const openOrderDetail = (order: OrderRecord) => {
     setCopiedField(null);
@@ -511,35 +522,116 @@ export function OrdersView({
 
           {messageTab === 'inbox' ? (
             <div className="space-y-2.5">
-              {safeMessages.map((msg) => (
-                <button
-                  key={msg.id}
-                  type="button"
-                  onClick={() => onMarkMessageRead(msg.id)}
-                  className={`w-full text-left p-3.5 rounded-2xl border transition-colors cursor-pointer bg-[var(--bg-surface)] ${
-                    msg.read
-                      ? 'border-[var(--border-soft)]'
-                      : 'border-[var(--theme-accent-text)] ring-1 ring-[var(--border-strong)]'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-xs font-bold text-[var(--ink-main)] leading-snug">
-                      {msg.title}
-                    </h3>
-                    {!msg.read && (
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-[10px] font-bold shrink-0">
-                        New
-                      </span>
-                    )}
+              {activeWarnings.map((warn) => {
+                const isFinal = warn.warningLevel === 2;
+                return (
+                  <div
+                    key={warn.id}
+                    role="alert"
+                    className={`rounded-2xl border p-3.5 shadow-xs flex items-start gap-2.5 ${
+                      isFinal
+                        ? 'bg-red-50 border-red-300 text-red-900'
+                        : 'bg-amber-50 border-amber-300 text-amber-950'
+                    }`}
+                  >
+                    <AlertTriangle
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        isFinal ? 'text-red-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                            isFinal
+                              ? 'bg-red-600 text-white'
+                              : 'bg-amber-500 text-white'
+                          }`}
+                        >
+                          {getWarningShortBadge(warn.warningLevel)}
+                        </span>
+                        {warn.createdAt && (
+                          <span className="font-mono-num text-[10px] opacity-75">
+                            {warn.createdAt}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs font-extrabold">
+                        {getWarningLevelLabel(warn.warningLevel)}
+                      </div>
+                      <p className="text-[11px] leading-relaxed">
+                        <span className="font-bold">အကြောင်းပြချက်: </span>
+                        <span>{warn.reason}</span>
+                      </p>
+                      {warn.customMessage && (
+                        <p className="text-[11px] leading-relaxed opacity-90">
+                          <span className="font-bold">Admin မှတ်ချက်: </span>
+                          <span>{warn.customMessage}</span>
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  <p className="mt-1 text-xs text-[var(--ink-muted)] leading-relaxed">
-                    {msg.body}
-                  </p>
-                  <div className="mt-2 font-mono-num text-[10px] text-[var(--ink-soft)]">
-                    {msg.createdAt}
-                  </div>
-                </button>
-              ))}
+                );
+              })}
+
+              {safeMessages.map((msg) => {
+                const isWarningMsg = msg.kind === 'warning';
+                const isFinalWarn = isWarningMsg && msg.warningLevel === 2;
+                return (
+                  <button
+                    key={msg.id}
+                    type="button"
+                    onClick={() => onMarkMessageRead(msg.id)}
+                    className={`w-full text-left p-3.5 rounded-2xl border transition-colors cursor-pointer ${
+                      isWarningMsg
+                        ? isFinalWarn
+                          ? 'bg-red-50/70 border-red-300'
+                          : 'bg-amber-50/70 border-amber-300'
+                        : msg.read
+                          ? 'bg-[var(--bg-surface)] border-[var(--border-soft)]'
+                          : 'bg-[var(--bg-surface)] border-[var(--theme-accent-text)] ring-1 ring-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        {isWarningMsg && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${
+                              isFinalWarn
+                                ? 'bg-red-600 text-white'
+                                : 'bg-amber-500 text-white'
+                            }`}
+                          >
+                            {getWarningShortBadge(msg.warningLevel ?? 1)}
+                          </span>
+                        )}
+                        <h3 className="text-xs font-bold text-[var(--ink-main)] leading-snug">
+                          {msg.title}
+                        </h3>
+                      </div>
+                      {!msg.read && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                            isWarningMsg
+                              ? isFinalWarn
+                                ? 'bg-red-600 text-white'
+                                : 'bg-amber-500 text-white'
+                              : 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)]'
+                          }`}
+                        >
+                          New
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-[var(--ink-muted)] leading-relaxed">
+                      {msg.body}
+                    </p>
+                    <div className="mt-2 font-mono-num text-[10px] text-[var(--ink-soft)]">
+                      {msg.createdAt}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           ) : (
             <div className="space-y-2.5">

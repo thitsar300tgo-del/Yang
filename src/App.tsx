@@ -4,6 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
+import { Ban } from 'lucide-react';
 import { AccountView } from './components/AccountView';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { AuthModal } from './components/AuthModal';
@@ -35,6 +36,7 @@ import type {
   ServerRegion,
   ToastItem,
 } from './types/store';
+import { formatAccountBannedMessage } from './utils/ban';
 import { applyStoreThemeToDocument } from './utils/storeTheme';
 
 export default function App() {
@@ -241,6 +243,23 @@ export default function App() {
       />
 
       <main className="max-w-[430px] md:max-w-5xl mx-auto px-3 md:px-6 pt-3 md:pt-5">
+        {store.user && store.banStatus?.isActive && (
+          <div
+            role="alert"
+            className="mb-3 rounded-2xl bg-red-50 border border-red-300 px-3.5 py-3 flex items-start gap-2.5 text-red-900 shadow-xs"
+          >
+            <Ban className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs font-extrabold text-red-700">
+                Account Banned due to Suspicious Activity
+              </div>
+              <p className="text-[11px] leading-relaxed text-red-800">
+                {formatAccountBannedMessage(store.banStatus.reason)}
+              </p>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'home' && selectedGame && (
           <GameDetailView
             game={selectedGame}
@@ -276,11 +295,12 @@ export default function App() {
             subView={ordersSubView}
             orders={safeOrders}
             messages={safeMessages}
+            warnings={store.userWarnings}
             unreadCount={store.unreadCount}
             isRefreshing={store.isSyncingCloud}
             telegramNotice={orderTelegramNotice}
             onDismissTelegramNotice={() => setOrderTelegramNotice(null)}
-            onRefresh={() => store.refreshCloudData(store.user?.userId)}
+            onRefresh={() => store.refreshCloudData(store.user)}
             onChangeSubView={setOrdersSubView}
             onMarkMessageRead={store.markMessageRead}
             onMarkAllRead={store.markAllMessagesRead}
@@ -293,6 +313,7 @@ export default function App() {
           <RechargeView
             key={rechargeHistoryOpen ? 'history' : 'form'}
             user={store.user}
+            banStatus={store.banStatus}
             walletBalance={store.walletBalance}
             recharges={safeRecharges}
             paymentAccounts={safePaymentAccounts}
@@ -332,6 +353,8 @@ export default function App() {
         {activeTab === 'account' && (
           <AccountView
             user={store.user}
+            banStatus={store.banStatus}
+            warnings={store.userWarnings}
             walletBalance={store.walletBalance}
             ordersCount={safeOrders.length}
             rechargesCount={safeRecharges.length}
@@ -363,6 +386,7 @@ export default function App() {
         pkg={purchaseTarget?.pkg || null}
         server={purchaseTarget?.server || 'Global'}
         user={store.user}
+        banStatus={store.banStatus}
         walletBalance={store.walletBalance}
         savedId={purchaseGame ? safeSavedIds[purchaseGame.id] : undefined}
         vipTier={store.vipSummary?.currentTier || null}
@@ -408,18 +432,23 @@ export default function App() {
       <AdminPanelModal
         isOpen={adminModalOpen}
         isSyncingCloud={store.isSyncingCloud}
-        recharges={safeRecharges}
-        orders={safeOrders}
+        recharges={store.adminRecharges}
+        orders={store.adminOrders}
         shopSettings={store.shopSettings}
         games={safeGames}
         paymentAccounts={safePaymentAccounts}
         promoSlides={safePromoSlides}
-        onClose={() => setAdminModalOpen(false)}
-        onRefreshCloud={() => store.refreshCloudData()}
+        onClose={() => {
+          store.lockAdminSession();
+          setAdminModalOpen(false);
+        }}
+        onRefreshCloud={store.refreshAdminSnapshot}
+        onUnlockAdmin={store.unlockAdminSession}
         onVerifyAdminPin={store.verifyAdminPin}
         onApproveRecharge={store.approveRecharge}
         onRejectRecharge={store.rejectRecharge}
         onApproveOrder={store.approveOrder}
+        onProcessOrder={store.processOrder}
         onRejectOrder={store.rejectOrder}
         onUpdateShopSettings={store.updateShopSettings}
         onUpdateAdminPin={store.updateAdminPin}
@@ -438,7 +467,7 @@ export default function App() {
         onDeletePromoSlide={store.deletePromoSlide}
         onResetPromoSlides={store.resetPromoSlides}
         vipLevels={safeVipLevels}
-        vipClaims={safeVipClaims}
+        vipClaims={store.adminVipClaims}
         onAddVipLevel={store.addVipLevel}
         onUpdateVipLevel={store.updateVipLevel}
         onDeleteVipLevel={store.deleteVipLevel}
@@ -448,6 +477,13 @@ export default function App() {
         spinWheelSettings={store.spinWheelSettings}
         onUpdateSpinWheelSettings={store.updateSpinWheelSettings}
         onResetSpinDailyLimits={store.resetSpinDailyLimits}
+        bannedUsers={store.adminBannedUsers}
+        onBanUser={store.banCustomerAccount}
+        onUnbanUser={store.unbanCustomerAccount}
+        userWarnings={store.adminUserWarnings}
+        onSendWarning={store.sendCustomerWarning}
+        onClearWarning={store.clearCustomerWarning}
+        onEscalateWarningToBan={store.escalateWarningToBan}
         onNotify={notify}
       />
 

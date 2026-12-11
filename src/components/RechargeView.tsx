@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   BookOpen,
   Check,
   CheckCircle2,
@@ -21,11 +22,18 @@ import {
 import { formatMmk } from '../data/catalog';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import type { TelegramNotifyResult } from '../lib/supabaseStore';
-import type { PaymentAccount, RechargeRecord, UserAccount } from '../types/store';
+import type {
+  BannedUserRecord,
+  PaymentAccount,
+  RechargeRecord,
+  UserAccount,
+} from '../types/store';
+import { formatAccountBannedMessage } from '../utils/ban';
 import { compressImageToBlob, compressImageToDataUrl } from '../utils/imageHelper';
 
 interface RechargeViewProps {
   user: UserAccount | null;
+  banStatus?: BannedUserRecord | null;
   walletBalance: number;
   recharges: RechargeRecord[];
   paymentAccounts: PaymentAccount[];
@@ -49,6 +57,7 @@ const PRESET_AMOUNTS = [5000, 10000, 20000, 50000, 100000];
 
 export function RechargeView({
   user,
+  banStatus = null,
   walletBalance,
   recharges,
   paymentAccounts,
@@ -154,6 +163,8 @@ export function RechargeView({
     }
   };
 
+  const isAccountBanned = Boolean(user && banStatus?.isActive);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -162,6 +173,13 @@ export function RechargeView({
     if (!user) {
       onNotify('ငွေဖြည့်သွင်းရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။', 'warn');
       onRequireLogin();
+      return;
+    }
+
+    if (isAccountBanned) {
+      const msg = formatAccountBannedMessage(banStatus?.reason);
+      setSubmitError(msg);
+      onNotify(msg, 'error');
       return;
     }
 
@@ -279,6 +297,23 @@ export function RechargeView({
           </button>
         </div>
       </div>
+
+      {isAccountBanned && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-red-50 border border-red-300 p-3.5 flex items-start gap-2.5 text-red-800 shadow-xs"
+        >
+          <Ban className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-xs font-extrabold text-red-700">
+              Account Banned — ငွေဖြည့်သွင်းမှု (Recharge) ပိတ်ပင်ထားပါသည်
+            </div>
+            <p className="text-[11px] leading-relaxed">
+              {formatAccountBannedMessage(banStatus?.reason)}
+            </p>
+          </div>
+        </div>
+      )}
 
       {showHistory ? (
         /* Recharge History View */
@@ -654,16 +689,22 @@ export function RechargeView({
 
               <button
                 type="submit"
-                disabled={!selectedAccount || isSubmitting}
-                className="w-full h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm hover:brightness-95 active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait transition-all cursor-pointer"
+                disabled={!selectedAccount || isSubmitting || isAccountBanned}
+                className="w-full h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm hover:brightness-95 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-all cursor-pointer"
               >
                 {isSubmitting ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
+                ) : isAccountBanned ? (
+                  <Ban className="w-4 h-4" />
                 ) : (
                   <Upload className="w-4 h-4" />
                 )}
                 <span>
-                  {isSubmitting ? 'Submitting...' : 'Submit Recharge Request'}
+                  {isAccountBanned
+                    ? 'Account Banned'
+                    : isSubmitting
+                      ? 'Submitting...'
+                      : 'Submit Recharge Request'}
                 </span>
               </button>
             </div>

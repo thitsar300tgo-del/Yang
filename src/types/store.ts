@@ -235,7 +235,14 @@ export interface InboxMessage {
   body: string;
   createdAt: string;
   read: boolean;
-  kind: 'order' | 'recharge' | 'system';
+  kind: 'order' | 'recharge' | 'warning' | 'system';
+  warningLevel?: UserWarningLevel;
+  entityType?: 'order' | 'recharge' | 'warning';
+  entityId?: string;
+  entityCode?: string;
+  entityStatus?: OrderStatus;
+  entityNote?: string;
+  userId?: string;
 }
 
 export interface AnnouncementItem {
@@ -262,6 +269,37 @@ export interface UserAccount {
   email: string;
   verifiedAt: string;
   lastLoginAt?: string;
+}
+
+export interface BannedUserRecord {
+  id: string;
+  userId?: string;
+  email?: string;
+  phone?: string;
+  userName?: string;
+  reason: string;
+  bannedBy?: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type UserWarningLevel = 1 | 2;
+
+export interface UserWarningRecord {
+  id: string;
+  userId?: string;
+  email?: string;
+  phone?: string;
+  userName?: string;
+  warningLevel: UserWarningLevel;
+  reason: string;
+  customMessage?: string;
+  sentBy?: string;
+  isActive: boolean;
+  createdAt: string;
+  createdAtIso?: string;
+  updatedAt?: string;
 }
 
 export interface ToastItem {

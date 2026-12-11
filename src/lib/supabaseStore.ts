@@ -1,4 +1,5 @@
 import type {
+  BannedUserRecord,
   GameItem,
   OrderRecord,
   OrderStatus,
@@ -11,15 +12,23 @@ import type {
   SpinWheelSettings,
   SupportContactSettings,
   UserAccount,
+  UserWarningLevel,
+  UserWarningRecord,
   VipClaimRecord,
   VipTier,
 } from '../types/store';
+import {
+  DEFAULT_BAN_REASON,
+  extractBannedReasonFromError,
+  formatAccountBannedMessage,
+} from '../utils/ban';
+import { DEFAULT_WARNING_REASON, normalizeWarningLevel } from '../utils/warning';
 import { hashSecret, sanitizeMediaUrl } from '../utils/crypto';
 import { compressImageToBlob } from '../utils/imageHelper';
 import { deriveUserIdFromPhone, normalizePhone } from '../utils/phone';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
-import { sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
+import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
 import {
   isSupabaseConfigured,
   supabase,
@@ -110,6 +119,34 @@ interface DbVipClaimRow {
   tier_name: string;
   bonus_amount: number;
   claimed_at: string;
+}
+
+interface DbBannedUserRow {
+  id: string;
+  user_id: string | null;
+  email: string | null;
+  phone: string | null;
+  user_name: string | null;
+  reason: string;
+  banned_by: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+interface DbUserWarningRow {
+  id: string;
+  user_id: string | null;
+  email: string | null;
+  phone: string | null;
+  user_name: string | null;
+  warning_level: number;
+  reason: string;
+  custom_message: string | null;
+  sent_by: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at?: string | null;
 }
 
 export function formatDbTimestamp(isoOrStr: string | null | undefined): string {
@@ -225,6 +262,39 @@ export function mapVipClaimRowToRecord(row: DbVipClaimRow): VipClaimRecord {
   };
 }
 
+export function mapBannedUserRowToRecord(row: DbBannedUserRow): BannedUserRecord {
+  return {
+    id: row.id,
+    userId: row.user_id || undefined,
+    email: row.email || undefined,
+    phone: row.phone || undefined,
+    userName: row.user_name || undefined,
+    reason: row.reason?.trim() || DEFAULT_BAN_REASON,
+    bannedBy: row.banned_by || undefined,
+    isActive: row.is_active !== false,
+    createdAt: formatDbTimestamp(row.created_at),
+    updatedAt: row.updated_at ? formatDbTimestamp(row.updated_at) : undefined,
+  };
+}
+
+export function mapUserWarningRowToRecord(row: DbUserWarningRow): UserWarningRecord {
+  return {
+    id: row.id,
+    userId: row.user_id || undefined,
+    email: row.email || undefined,
+    phone: row.phone || undefined,
+    userName: row.user_name || undefined,
+    warningLevel: normalizeWarningLevel(row.warning_level),
+    reason: row.reason?.trim() || DEFAULT_WARNING_REASON,
+    customMessage: row.custom_message?.trim() || undefined,
+    sentBy: row.sent_by || undefined,
+    isActive: row.is_active !== false,
+    createdAt: formatDbTimestamp(row.created_at),
+    createdAtIso: row.created_at || undefined,
+    updatedAt: row.updated_at ? formatDbTimestamp(row.updated_at) : undefined,
+  };
+}
+
 export interface CloudSnapshot {
   orders: OrderRecord[];
   recharges: RechargeRecord[];
@@ -233,66 +303,275 @@ export interface CloudSnapshot {
   paymentAccounts?: PaymentAccount[];
   promoSlides?: PromoSlide[];
   vipClaims?: VipClaimRecord[];
+  banStatus?: BannedUserRecord | null;
+  warnings?: UserWarningRecord[];
   userWalletBalance?: number;
   userSpinsUsedToday?: number;
 }
 
+function buildSafeOwnerOrFilter(user: {
+  userId?: string;
+  phone?: string;
+  email?: string;
+}): string | null {
+  const clauses: string[] = [];
+  const cleanUserId = typeof user.userId === 'string' ? user.userId.trim() : '';
+  if (cleanUserId && /^[a-zA-Z0-9_-]{2,120}$/.test(cleanUserId)) {
+    clauses.push(`user_id.eq.${cleanUserId}`);
+  }
+  const cleanPhone = normalizePhone(user.phone || '');
+  if (cleanPhone && /^[0-9+]{5,20}$/.test(cleanPhone)) {
+    clauses.push(`user_phone.eq.${cleanPhone}`);
+  }
+  const cleanEmail = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
+  if (
+    cleanEmail &&
+    /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanEmail)
+  ) {
+    clauses.push(`user_email.ilike.${cleanEmail}`);
+  }
+  return clauses.length > 0 ? clauses.join(',') : null;
+}
+
+function toFilterUserAccount(user: {
+  userId: string;
+  phone?: string;
+  email?: string;
+  name?: string;
+  verifiedAt?: string;
+}): UserAccount {
+  return {
+    userId: user.userId,
+    name: user.name || '',
+    phone: user.phone || '',
+    email: user.email || '',
+    verifiedAt: user.verifiedAt || '',
+  };
+}
+
+export async function checkCloudBanStatus(params?: {
+  userId?: string | null;
+  phone?: string | null;
+  email?: string | null;
+} | null): Promise<BannedUserRecord | null> {
+  if (!isSupabaseConfigured || !supabase) return null;
+  const cleanUid = params?.userId?.trim() || null;
+  const cleanPhone = params?.phone ? normalizePhone(params.phone) : null;
+  const cleanEmail = params?.email?.trim().toLowerCase() || null;
+
+  if (!cleanUid && !cleanPhone && !cleanEmail) return null;
+
+  try {
+    const rpcRes = await supabase.rpc('check_my_ban_status', {
+      p_user_id: cleanUid,
+      p_phone: cleanPhone,
+      p_email: cleanEmail,
+    });
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const payload = rpcRes.data as {
+        banned?: boolean;
+        ban?: DbBannedUserRow | null;
+      };
+      if (payload.banned && payload.ban) {
+        return mapBannedUserRowToRecord(payload.ban);
+      }
+      return null;
+    }
+  } catch {
+    // Fallback to table query if RPC is not migrated yet
+  }
+
+  try {
+    const clauses: string[] = [];
+    if (cleanUid && /^[a-zA-Z0-9_-]{2,120}$/.test(cleanUid)) {
+      clauses.push(`user_id.eq.${cleanUid}`);
+    }
+    if (cleanPhone && /^[0-9+]{5,20}$/.test(cleanPhone)) {
+      clauses.push(`phone.eq.${cleanPhone}`);
+    }
+    if (cleanEmail && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanEmail)) {
+      clauses.push(`email.ilike.${cleanEmail}`);
+    }
+    if (clauses.length === 0) return null;
+
+    const { data, error } = await supabase
+      .from('banned_users')
+      .select('*')
+      .eq('is_active', true)
+      .or(clauses.join(','))
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (!error && data) {
+      return mapBannedUserRowToRecord(data as DbBannedUserRow);
+    }
+  } catch {
+    // Non-fatal if banned_users table is not migrated yet
+  }
+  return null;
+}
+
+export async function fetchCloudMyWarnings(params?: {
+  userId?: string | null;
+  phone?: string | null;
+  email?: string | null;
+} | null): Promise<UserWarningRecord[]> {
+  if (!isSupabaseConfigured || !supabase) return [];
+  const cleanUid = params?.userId?.trim() || null;
+  const cleanPhone = params?.phone ? normalizePhone(params.phone) : null;
+  const cleanEmail = params?.email?.trim().toLowerCase() || null;
+
+  if (!cleanUid && !cleanPhone && !cleanEmail) return [];
+
+  try {
+    const rpcRes = await supabase.rpc('get_my_warnings', {
+      p_user_id: cleanUid,
+      p_phone: cleanPhone,
+      p_email: cleanEmail,
+    });
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const payload = rpcRes.data as { warnings?: DbUserWarningRow[] };
+      if (Array.isArray(payload.warnings)) {
+        return payload.warnings
+          .map(mapUserWarningRowToRecord)
+          .filter((w) => w.isActive);
+      }
+    }
+  } catch {
+    // Fallback to direct table query if RPC is not migrated yet
+  }
+
+  try {
+    const clauses: string[] = [];
+    if (cleanUid && /^[a-zA-Z0-9_-]{2,120}$/.test(cleanUid)) {
+      clauses.push(`user_id.eq.${cleanUid}`);
+    }
+    if (cleanPhone && /^[0-9+]{5,20}$/.test(cleanPhone)) {
+      clauses.push(`phone.eq.${cleanPhone}`);
+    }
+    if (cleanEmail && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanEmail)) {
+      clauses.push(`email.ilike.${cleanEmail}`);
+    }
+    if (clauses.length === 0) return [];
+
+    const { data, error } = await supabase
+      .from('user_warnings')
+      .select('*')
+      .eq('is_active', true)
+      .or(clauses.join(','))
+      .order('warning_level', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    if (!error && Array.isArray(data)) {
+      return (data as DbUserWarningRow[]).map(mapUserWarningRowToRecord);
+    }
+  } catch {
+    // Non-fatal if user_warnings table is not migrated yet
+  }
+  return [];
+}
+
 export async function fetchCloudSnapshot(
-  userId?: string,
+  user?: {
+    userId: string;
+    phone?: string;
+    email?: string;
+    name?: string;
+    verifiedAt?: string;
+  } | null,
 ): Promise<CloudSnapshot | null> {
   if (!isSupabaseConfigured || !supabase) return null;
 
-  const [ordersRes, rechargesRes, settingsRes, userRes, vipClaimsRes] = await Promise.all([
-    supabase
-      .from('orders')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(200),
-    supabase
-      .from('recharges')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(200),
+  const ownerOrFilter = user?.userId ? buildSafeOwnerOrFilter(user) : null;
+  const hasAuthenticatedCustomer = Boolean(user?.userId && ownerOrFilter);
+  const filterAccount = user?.userId ? toFilterUserAccount(user) : null;
+
+  const [ordersRes, rechargesRes, settingsRes, userRes, vipClaimsRes, banStatus, warnings] = await Promise.all([
+    hasAuthenticatedCustomer && ownerOrFilter
+      ? supabase
+          .from('orders')
+          .select('*')
+          .or(ownerOrFilter)
+          .order('created_at', { ascending: false })
+          .limit(200)
+      : Promise.resolve({ data: [] as DbOrderRow[], error: null }),
+    hasAuthenticatedCustomer && ownerOrFilter
+      ? supabase
+          .from('recharges')
+          .select('*')
+          .or(ownerOrFilter)
+          .order('created_at', { ascending: false })
+          .limit(200)
+      : Promise.resolve({ data: [] as DbRechargeRow[], error: null }),
     supabase
       .from('shop_settings')
       .select('*')
       .eq('id', 'default')
       .maybeSingle(),
-    userId
+    hasAuthenticatedCustomer && user?.userId
       ? Promise.resolve(
           supabase
             .from('users_activity')
             .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
-            .eq('user_id', userId)
+            .eq('user_id', user.userId)
             .maybeSingle(),
         ).catch(() => ({ data: null, error: null }))
       : Promise.resolve({ data: null, error: null }),
-    Promise.resolve(
-      supabase
-        .from('vip_claims')
-        .select('*')
-        .order('claimed_at', { ascending: false })
-        .limit(200),
-    ).catch(() => ({ data: null, error: null })),
+    hasAuthenticatedCustomer && ownerOrFilter
+      ? Promise.resolve(
+          supabase
+            .from('vip_claims')
+            .select('*')
+            .or(ownerOrFilter)
+            .order('claimed_at', { ascending: false })
+            .limit(100),
+        ).catch(() => ({ data: null, error: null }))
+      : Promise.resolve({ data: [] as DbVipClaimRow[], error: null }),
+    hasAuthenticatedCustomer && user
+      ? checkCloudBanStatus({
+          userId: user.userId,
+          phone: user.phone,
+          email: user.email,
+        }).catch(() => null)
+      : Promise.resolve(null),
+    hasAuthenticatedCustomer && user
+      ? fetchCloudMyWarnings({
+          userId: user.userId,
+          phone: user.phone,
+          email: user.email,
+        }).catch(() => [] as UserWarningRecord[])
+      : Promise.resolve([] as UserWarningRecord[]),
   ]);
 
   if (ordersRes.error || rechargesRes.error) {
     throw ordersRes.error || rechargesRes.error;
   }
 
-  const orders = ((ordersRes.data || []) as DbOrderRow[]).map(mapOrderRowToRecord);
-  const recharges = ((rechargesRes.data || []) as DbRechargeRow[]).map(
+  const mappedOrders = ((ordersRes.data || []) as DbOrderRow[]).map(mapOrderRowToRecord);
+  const mappedRecharges = ((rechargesRes.data || []) as DbRechargeRow[]).map(
     mapRechargeRowToRecord,
   );
+
+  // Defense-in-depth client isolation on top of DB filtering & RLS
+  const orders = filterAccount
+    ? mappedOrders.filter((ord) => belongsToUser(ord, filterAccount))
+    : [];
+  const recharges = filterAccount
+    ? mappedRecharges.filter((rec) => belongsToUser(rec, filterAccount))
+    : [];
 
   let shopSettings: Partial<ShopSettings> | undefined;
   let games: GameItem[] | undefined;
   let paymentAccounts: PaymentAccount[] | undefined;
   let promoSlides: PromoSlide[] | undefined;
-  let vipClaims: VipClaimRecord[] | undefined;
+  let vipClaims: VipClaimRecord[] = [];
 
-  if (!vipClaimsRes.error && Array.isArray(vipClaimsRes.data)) {
-    vipClaims = (vipClaimsRes.data as DbVipClaimRow[]).map(mapVipClaimRowToRecord);
+  if (filterAccount && !vipClaimsRes.error && Array.isArray(vipClaimsRes.data)) {
+    vipClaims = (vipClaimsRes.data as DbVipClaimRow[])
+      .map(mapVipClaimRowToRecord)
+      .filter((claim) => belongsToUser(claim, filterAccount));
   }
 
   if (settingsRes.data) {
@@ -319,11 +598,14 @@ export async function fetchCloudSnapshot(
     }
 
     if (
-      vipClaims === undefined &&
+      filterAccount &&
+      vipClaims.length === 0 &&
       rawSupportObj &&
       Array.isArray(rawSupportObj.vipClaimsFallback)
     ) {
-      vipClaims = sanitizeVipClaims(rawSupportObj.vipClaimsFallback);
+      vipClaims = sanitizeVipClaims(rawSupportObj.vipClaimsFallback).filter((claim) =>
+        belongsToUser(claim, filterAccount),
+      );
     }
 
     let spinWheel: SpinWheelSettings | undefined;
@@ -383,7 +665,8 @@ export async function fetchCloudSnapshot(
   }
 
   let userSpinsUsedToday: number | undefined;
-  if (userId && settingsRes.data) {
+  const uid = user?.userId;
+  if (uid && settingsRes.data) {
     const s = settingsRes.data as DbShopSettingsRow;
     const supportObj =
       s.support_contact &&
@@ -405,7 +688,7 @@ export async function fetchCloudSnapshot(
       typeof usage.counts === 'object' &&
       !Array.isArray(usage.counts)
     ) {
-      const entry = (usage.counts as Record<string, unknown>)[userId] as
+      const entry = (usage.counts as Record<string, unknown>)[uid] as
         | { count?: unknown; lastAt?: unknown }
         | undefined;
       if (entry && typeof entry === 'object') {
@@ -435,6 +718,8 @@ export async function fetchCloudSnapshot(
     paymentAccounts,
     promoSlides,
     vipClaims,
+    banStatus,
+    warnings,
     userWalletBalance,
     userSpinsUsedToday,
   };
@@ -702,6 +987,16 @@ export async function completeSignUpAccount(params: {
   const userId = deriveUserIdFromPhone(normalizedPhone);
   const nowIso = new Date().toISOString();
 
+  const activeBan = await checkCloudBanStatus({
+    userId,
+    phone: normalizedPhone,
+    email: cleanEmail,
+  });
+  if (activeBan) {
+    await supabase.auth.signOut().catch(() => {});
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
   // Set real Supabase Auth password + user_metadata so Sign In via signInWithPassword works
   const { error: updateAuthErr } = await supabase.auth.updateUser({
     password: params.password,
@@ -901,6 +1196,16 @@ export async function signInWithPhonePassword(params: {
     resolved.email.split('@')[0];
 
   const userId = deriveUserIdFromPhone(normalizedPhone);
+  const activeBan = await checkCloudBanStatus({
+    userId,
+    phone: normalizedPhone,
+    email: resolved.email,
+  });
+  if (activeBan) {
+    await supabase.auth.signOut().catch(() => {});
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
   const nowIso = new Date().toISOString();
   let walletBalance: number | undefined;
 
@@ -1075,6 +1380,11 @@ export async function createCloudOrder(params: {
     throw new Error('Supabase is not configured');
   }
 
+  const activeBan = await checkCloudBanStatus(params.user);
+  if (activeBan) {
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
   let strategy = cachedOrderRpcStrategy || 'full19';
 
   if (strategy === 'full19') {
@@ -1110,6 +1420,11 @@ export async function createCloudOrder(params: {
         discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
         vipLevelName: mapped.vipLevelName ?? params.vipLevelName,
       };
+    }
+
+    const bannedReason = extractBannedReasonFromError(rpcRes.error?.message);
+    if (bannedReason) {
+      throw new Error(formatAccountBannedMessage(bannedReason));
     }
 
     if (rpcRes.error?.message?.toLowerCase().includes('insufficient wallet balance')) {
@@ -1152,6 +1467,11 @@ export async function createCloudOrder(params: {
         discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
         vipLevelName: mapped.vipLevelName ?? params.vipLevelName,
       };
+    }
+
+    const bannedReasonLegacy = extractBannedReasonFromError(rpcRes.error?.message);
+    if (bannedReasonLegacy) {
+      throw new Error(formatAccountBannedMessage(bannedReasonLegacy));
     }
 
     if (rpcRes.error?.message?.toLowerCase().includes('insufficient wallet balance')) {
@@ -1214,6 +1534,25 @@ export async function createCloudOrder(params: {
     cachedOrderInsertCols = 'full';
   }
 
+  if (insertErr && (insertErr.code === '42501' || insertErr.message?.toLowerCase().includes('row-level security'))) {
+    // Retry insert without .select() in case customer SELECT RLS rejects unauthenticated/sessionless readback
+    const { error: insertOnlyErr } = await supabase
+      .from('orders')
+      .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert);
+    if (!insertOnlyErr) {
+      const nowIso = new Date().toISOString();
+      inserted = {
+        ...fullInsert,
+        order_code: `#${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'NEW'}`,
+        admin_note: null,
+        created_at: nowIso,
+      };
+      insertErr = null;
+    } else {
+      insertErr = insertOnlyErr;
+    }
+  }
+
   if (insertErr) {
     const detail = [insertErr.message, insertErr.details, insertErr.hint]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
@@ -1257,6 +1596,8 @@ export async function createCloudOrder(params: {
   };
 }
 
+let cachedRechargeRpcMissing = false;
+
 export async function createCloudRecharge(params: {
   id: string;
   user: UserAccount | null;
@@ -1271,7 +1612,15 @@ export async function createCloudRecharge(params: {
     throw new Error('Supabase is not configured');
   }
 
+  const activeBan = await checkCloudBanStatus(params.user);
+  if (activeBan) {
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
   let receiptUrl: string | null = null;
+  const resolvedReceiptName =
+    params.receiptName || params.receiptFile?.name || null;
+
   if (params.precompressedBlob || params.receiptFile) {
     const blobToUpload =
       params.precompressedBlob ||
@@ -1279,37 +1628,111 @@ export async function createCloudRecharge(params: {
     if (blobToUpload) {
       const uploaded = await uploadReceiptToStorage(blobToUpload, {
         folder: 'slips',
-        fileName: params.receiptName || params.receiptFile?.name || 'receipt.jpg',
+        fileName: resolvedReceiptName || 'receipt.jpg',
       });
       receiptUrl = uploaded.publicUrl;
     }
   }
 
+  // 1. Primary path: SECURITY DEFINER RPC submit_recharge_request (bypasses RLS insert+select edge cases safely)
+  if (!cachedRechargeRpcMissing) {
+    const rpcRes = await supabase.rpc('submit_recharge_request', {
+      p_id: params.id,
+      p_user_id: params.user?.userId || null,
+      p_user_name: params.user?.name || null,
+      p_user_phone: params.user?.phone || null,
+      p_user_email: params.user?.email || null,
+      p_payment_method: params.provider,
+      p_account_number: params.accountNumber,
+      p_amount: Math.round(params.amountMmk),
+      p_receipt_url: receiptUrl,
+      p_receipt_name: resolvedReceiptName,
+    });
+
+    if (!rpcRes.error && rpcRes.data) {
+      return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
+    }
+
+    const bannedReason = extractBannedReasonFromError(rpcRes.error?.message);
+    if (bannedReason) {
+      throw new Error(formatAccountBannedMessage(bannedReason));
+    }
+
+    if (rpcRes.error && !isRpcSignatureOrMissingError(rpcRes.error.message)) {
+      const detail = [rpcRes.error.message, rpcRes.error.details, rpcRes.error.hint]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join(' · ');
+      throw new Error(`Database Error (recharges): ${detail || 'Submit failed'}`);
+    }
+
+    if (rpcRes.error && isRpcSignatureOrMissingError(rpcRes.error.message)) {
+      cachedRechargeRpcMissing = true;
+    }
+  }
+
+  // 2. Fallback direct insert (and insert without .select() if SELECT RLS denies readback)
+  const insertPayload = {
+    id: params.id,
+    user_id: params.user?.userId || null,
+    user_name: params.user?.name || null,
+    user_phone: params.user?.phone || null,
+    user_email: params.user?.email || null,
+    payment_method: params.provider,
+    account_number: params.accountNumber,
+    amount: Math.round(params.amountMmk),
+    receipt_url: receiptUrl,
+    receipt_name: resolvedReceiptName,
+    status: 'စစ်ဆေးဆဲ',
+  };
+
   const { data: inserted, error } = await supabase
     .from('recharges')
-    .insert({
-      id: params.id,
-      user_id: params.user?.userId || null,
-      user_name: params.user?.name || null,
-      user_phone: params.user?.phone || null,
-      user_email: params.user?.email || null,
-      payment_method: params.provider,
-      account_number: params.accountNumber,
-      amount: params.amountMmk,
-      receipt_url: receiptUrl,
-      receipt_name: params.receiptName || params.receiptFile?.name || null,
-      status: 'စစ်ဆေးဆဲ',
-    })
+    .insert(insertPayload)
     .select()
     .single();
 
-  if (error) {
-    const detail = [error.message, error.details, error.hint]
+  if (!error && inserted) {
+    return mapRechargeRowToRecord(inserted as DbRechargeRow);
+  }
+
+  if (
+    error &&
+    (error.code === '42501' || error.message?.toLowerCase().includes('row-level security'))
+  ) {
+    const { error: insertOnlyErr } = await supabase
+      .from('recharges')
+      .insert(insertPayload);
+
+    if (!insertOnlyErr) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: params.id,
+        rechargeNo: `RC-${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'NEW'}`,
+        userId: params.user?.userId,
+        userName: params.user?.name,
+        userPhone: params.user?.phone,
+        userEmail: params.user?.email,
+        amountMmk: Math.round(params.amountMmk),
+        provider: params.provider,
+        accountNumber: params.accountNumber,
+        screenshotPreview: sanitizeMediaUrl(receiptUrl || undefined),
+        screenshotName: resolvedReceiptName || undefined,
+        status: 'စစ်ဆေးဆဲ',
+        createdAt: formatDbTimestamp(nowIso),
+        createdAtIso: nowIso,
+      };
+    }
+
+    const detail = [insertOnlyErr.message, insertOnlyErr.details, insertOnlyErr.hint]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       .join(' · ');
-    throw new Error(`Database Error (recharges): ${detail || 'Insert failed'}`);
+    throw new Error(`Database Error (recharges): ${detail || 'RLS policy blocked insert'}`);
   }
-  return mapRechargeRowToRecord(inserted as DbRechargeRow);
+
+  const detail = [error?.message, error?.details, error?.hint]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(' · ');
+  throw new Error(`Database Error (recharges): ${detail || 'Insert failed'}`);
 }
 
 export interface TelegramRechargePayload {
@@ -1554,6 +1977,15 @@ export async function rejectCloudRecharge(
 ): Promise<RechargeRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
 
+  const rpcRes = await supabase.rpc('admin_reject_recharge_atomic', {
+    p_recharge_id: rechargeId,
+    p_admin_note: adminNote,
+  });
+
+  if (!rpcRes.error && rpcRes.data) {
+    return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
+  }
+
   const { data: updated, error } = await supabase
     .from('recharges')
     .update({
@@ -1561,7 +1993,7 @@ export async function rejectCloudRecharge(
       admin_note: adminNote,
     })
     .eq('id', rechargeId)
-    .eq('status', 'စစ်ဆေးဆဲ')
+    .in('status', ['စစ်ဆေးဆဲ', 'pending'])
     .select()
     .maybeSingle();
 
@@ -1573,6 +2005,14 @@ export async function approveCloudOrder(
   orderId: string,
 ): Promise<OrderRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+
+  const rpcRes = await supabase.rpc('admin_approve_order_atomic', {
+    p_order_id: orderId,
+  });
+
+  if (!rpcRes.error && rpcRes.data) {
+    return mapOrderRowToRecord(rpcRes.data as DbOrderRow);
+  }
 
   const { data: updated, error } = await supabase
     .from('orders')
@@ -1728,6 +2168,10 @@ export async function claimCloudVipBonus(params: {
   }
 
   const errMsg = rpcRes.error?.message || '';
+  const bannedReason = extractBannedReasonFromError(errMsg);
+  if (bannedReason) {
+    throw new Error(formatAccountBannedMessage(bannedReason));
+  }
   const errLower = errMsg.toLowerCase();
   if (errLower.includes('already claimed')) {
     throw new Error('ဒီ VIP Level Bonus ကို ရယူပြီးသား ဖြစ်ပါသည်။');
@@ -1903,4 +2347,173 @@ export async function playCloudSpinWheel(params: {
     };
   }
   return data;
+}
+
+export interface AdminCloudSnapshotResponse {
+  ok: boolean;
+  serviceRoleConfigured?: boolean;
+  orders: OrderRecord[];
+  recharges: RechargeRecord[];
+  vipClaims: VipClaimRecord[];
+  bannedUsers: BannedUserRecord[];
+  userWarnings: UserWarningRecord[];
+  error?: string;
+}
+
+export async function fetchAdminCloudSnapshot(
+  adminPin: string,
+): Promise<AdminCloudSnapshotResponse> {
+  try {
+    const res = await fetch('/api/admin/snapshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminPin }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      serviceRoleConfigured?: boolean;
+      orders?: DbOrderRow[];
+      recharges?: DbRechargeRow[];
+      vipClaims?: DbVipClaimRow[];
+      bannedUsers?: DbBannedUserRow[];
+      userWarnings?: DbUserWarningRow[];
+      error?: string;
+    };
+
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        serviceRoleConfigured: data.serviceRoleConfigured,
+        orders: [],
+        recharges: [],
+        vipClaims: [],
+        bannedUsers: [],
+        userWarnings: [],
+        error: data.error || `Admin snapshot error (HTTP ${res.status})`,
+      };
+    }
+
+    return {
+      ok: true,
+      serviceRoleConfigured: data.serviceRoleConfigured,
+      orders: Array.isArray(data.orders) ? data.orders.map(mapOrderRowToRecord) : [],
+      recharges: Array.isArray(data.recharges)
+        ? data.recharges.map(mapRechargeRowToRecord)
+        : [],
+      vipClaims: Array.isArray(data.vipClaims)
+        ? data.vipClaims.map(mapVipClaimRowToRecord)
+        : [],
+      bannedUsers: Array.isArray(data.bannedUsers)
+        ? data.bannedUsers.map(mapBannedUserRowToRecord)
+        : [],
+      userWarnings: Array.isArray(data.userWarnings)
+        ? data.userWarnings.map(mapUserWarningRowToRecord)
+        : [],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      orders: [],
+      recharges: [],
+      vipClaims: [],
+      bannedUsers: [],
+      userWarnings: [],
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Failed to connect to admin snapshot endpoint',
+    };
+  }
+}
+
+export type AdminActionKind =
+  | 'approve_recharge'
+  | 'reject_recharge'
+  | 'approve_order'
+  | 'process_order'
+  | 'reject_order'
+  | 'reset_vip_claim'
+  | 'reset_all_vip_claims'
+  | 'ban_user'
+  | 'unban_user'
+  | 'send_warning'
+  | 'clear_warning';
+
+export async function performAdminCloudAction(params: {
+  adminPin: string;
+  action: AdminActionKind;
+  id?: string;
+  reason?: string;
+  userId?: string;
+  email?: string;
+  phone?: string;
+  userName?: string;
+  warningLevel?: UserWarningLevel;
+  customMessage?: string;
+}): Promise<{
+  ok: boolean;
+  order?: OrderRecord;
+  recharge?: RechargeRecord;
+  bannedUser?: BannedUserRecord;
+  userWarning?: UserWarningRecord;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        adminPin: params.adminPin,
+        action: params.action,
+        id: params.id,
+        reason: params.reason,
+        userId: params.userId,
+        email: params.email,
+        phone: params.phone,
+        userName: params.userName,
+        warningLevel: params.warningLevel,
+        customMessage: params.customMessage,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      row?: Record<string, unknown>;
+      error?: string;
+    };
+
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || `Admin action error (HTTP ${res.status})`,
+      };
+    }
+
+    const row = data.row;
+    const isRecharge =
+      params.action === 'approve_recharge' || params.action === 'reject_recharge';
+    const isOrder =
+      params.action === 'approve_order' ||
+      params.action === 'process_order' ||
+      params.action === 'reject_order';
+    const isBan =
+      params.action === 'ban_user' || params.action === 'unban_user';
+    const isWarning =
+      params.action === 'send_warning' || params.action === 'clear_warning';
+
+    return {
+      ok: true,
+      recharge: isRecharge && row ? mapRechargeRowToRecord(row as unknown as DbRechargeRow) : undefined,
+      order: isOrder && row ? mapOrderRowToRecord(row as unknown as DbOrderRow) : undefined,
+      bannedUser: isBan && row ? mapBannedUserRowToRecord(row as unknown as DbBannedUserRow) : undefined,
+      userWarning: isWarning && row ? mapUserWarningRowToRecord(row as unknown as DbUserWarningRow) : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Failed to connect to admin action endpoint',
+    };
+  }
 }

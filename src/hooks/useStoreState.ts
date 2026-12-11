@@ -14,9 +14,11 @@ import {
   createCloudOrder,
   createCloudRecharge,
   deriveUserIdFromPhone,
+  fetchAdminCloudSnapshot,
   fetchCloudSnapshot,
   notifyTelegramOrder,
   notifyTelegramRecharge,
+  performAdminCloudAction,
   playCloudSpinWheel,
   rejectCloudOrder,
   rejectCloudRecharge,
@@ -25,7 +27,13 @@ import {
   syncShopSettingsToCloud,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
+import {
+  syncInboxMessagesWithRecords,
+  upsertOrderInboxMessage,
+  upsertRechargeInboxMessage,
+} from '../utils/inboxMessages';
 import type {
+  BannedUserRecord,
   GameItem,
   GamePackage,
   InboxMessage,
@@ -39,10 +47,25 @@ import type {
   SpinWheelSegment,
   SpinWheelSettings,
   UserAccount,
+  UserWarningLevel,
+  UserWarningRecord,
   VipClaimRecord,
   VipTier,
 } from '../types/store';
+import {
+  DEFAULT_BAN_REASON,
+  findActiveBanInList,
+  formatAccountBannedMessage,
+  matchesBannedRecord,
+} from '../utils/ban';
+import {
+  DEFAULT_WARNING_REASON,
+  filterActiveWarningsForUser,
+  matchesWarningRecord,
+  normalizeWarningLevel,
+} from '../utils/warning';
 import { hashSecret, verifySecret } from '../utils/crypto';
+import { normalizePhone } from '../utils/phone';
 import {
   DEFAULT_SPIN_WHEEL_SETTINGS,
   computeSpinEligibility,
@@ -78,6 +101,8 @@ const STORAGE_KEYS = {
   promoSlides: 'yanyan_promo_slides_v1',
   vipClaims: 'yanyan_vip_claims_v1',
   spinUsage: 'yanyan_spin_usage_v1',
+  bannedUsers: 'yanyan_banned_users_v1',
+  userWarnings: 'yanyan_user_warnings_v1',
   legacyAdminPin: 'yanyan_admin_pin_v1',
 };
 
@@ -230,20 +255,37 @@ export function useStoreState() {
     };
   });
   const [walletBalance, setWalletBalance] = useState<number>(() =>
-    readNumberStorage(STORAGE_KEYS.wallet, 0),
+    user ? readNumberStorage(STORAGE_KEYS.wallet, 0) : 0,
   );
   const [savedIds, setSavedIds] = useState<Record<string, SavedGameId>>(() =>
     readRecordStorage<SavedGameId>(STORAGE_KEYS.savedIds, {}),
   );
-  const [orders, setOrders] = useState<OrderRecord[]>(() =>
-    readArrayStorage<OrderRecord>(STORAGE_KEYS.orders, []),
-  );
-  const [recharges, setRecharges] = useState<RechargeRecord[]>(() =>
-    readArrayStorage<RechargeRecord>(STORAGE_KEYS.recharges, []),
-  );
-  const [messages, setMessages] = useState<InboxMessage[]>(() =>
-    readArrayStorage<InboxMessage>(STORAGE_KEYS.messages, INITIAL_INBOX_MESSAGES),
-  );
+  const [orders, setOrders] = useState<OrderRecord[]>(() => {
+    if (!user) return [];
+    return readArrayStorage<OrderRecord>(STORAGE_KEYS.orders, []).filter((ord) =>
+      belongsToUser(ord, user),
+    );
+  });
+  const [recharges, setRecharges] = useState<RechargeRecord[]>(() => {
+    if (!user) return [];
+    return readArrayStorage<RechargeRecord>(STORAGE_KEYS.recharges, []).filter((rec) =>
+      belongsToUser(rec, user),
+    );
+  });
+  const [messages, setMessages] = useState<InboxMessage[]>(() => {
+    const stored = readArrayStorage<InboxMessage>(
+      STORAGE_KEYS.messages,
+      INITIAL_INBOX_MESSAGES,
+    );
+    return stored.filter((msg) => {
+      if (!msg) return false;
+      if (msg.kind === 'system') {
+        return !msg.userId || (user ? msg.userId === user.userId : false);
+      }
+      if (!user) return false;
+      return !msg.userId || msg.userId === user.userId;
+    });
+  });
   const [orderCounter, setOrderCounter] = useState<number>(() =>
     readNumberStorage(STORAGE_KEYS.orderCounter, 0),
   );
@@ -277,8 +319,44 @@ export function useStoreState() {
   const [promoSlides, setPromoSlides] = useState<PromoSlide[]>(() =>
     readArrayStorage<PromoSlide>(STORAGE_KEYS.promoSlides, PROMO_SLIDES),
   );
-  const [vipClaims, setVipClaims] = useState<VipClaimRecord[]>(() =>
-    readArrayStorage<VipClaimRecord>(STORAGE_KEYS.vipClaims, []),
+  const [vipClaims, setVipClaims] = useState<VipClaimRecord[]>(() => {
+    if (!user) return [];
+    return readArrayStorage<VipClaimRecord>(STORAGE_KEYS.vipClaims, []).filter((claim) =>
+      belongsToUser(claim, user),
+    );
+  });
+  const [adminOrders, setAdminOrders] = useState<OrderRecord[]>([]);
+  const [adminRecharges, setAdminRecharges] = useState<RechargeRecord[]>([]);
+  const [adminVipClaims, setAdminVipClaims] = useState<VipClaimRecord[]>([]);
+  const [adminBannedUsers, setAdminBannedUsers] = useState<BannedUserRecord[]>(() =>
+    isSupabaseConfigured
+      ? []
+      : readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []).filter(
+          (b) => b && b.isActive,
+        ),
+  );
+  const [banStatus, setBanStatus] = useState<BannedUserRecord | null>(() =>
+    !isSupabaseConfigured && user
+      ? findActiveBanInList(
+          readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []),
+          user,
+        )
+      : null,
+  );
+  const [adminUserWarnings, setAdminUserWarnings] = useState<UserWarningRecord[]>(() =>
+    isSupabaseConfigured
+      ? []
+      : readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []).filter(
+          (w) => w && w.isActive,
+        ),
+  );
+  const [userWarnings, setUserWarnings] = useState<UserWarningRecord[]>(() =>
+    !isSupabaseConfigured && user
+      ? filterActiveWarningsForUser(
+          readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []),
+          user,
+        )
+      : [],
   );
   const [spinUsageState, setSpinUsageState] = useState<{
     dateKey: string;
@@ -294,12 +372,31 @@ export function useStoreState() {
   );
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
 
+  const effectiveBanStatus = useMemo(() => {
+    if (!user) return null;
+    if (isSupabaseConfigured) return banStatus;
+    return banStatus || findActiveBanInList(adminBannedUsers, user);
+  }, [adminBannedUsers, banStatus, user]);
+
+  const effectiveUserWarnings = useMemo(() => {
+    if (!user) return [];
+    if (isSupabaseConfigured) return userWarnings.filter((w) => w.isActive);
+    return filterActiveWarningsForUser(adminUserWarnings, user);
+  }, [adminUserWarnings, user, userWarnings]);
+
+  const adminPinRef = useRef<string | null>(null);
+
   const latestRef = useRef({
     shopSettings,
     games,
     paymentAccounts,
     promoSlides,
     user,
+    orders,
+    recharges,
+    adminOrders,
+    adminRecharges,
+    banStatus: effectiveBanStatus,
   });
   latestRef.current = {
     shopSettings,
@@ -307,6 +404,11 @@ export function useStoreState() {
     paymentAccounts,
     promoSlides,
     user,
+    orders,
+    recharges,
+    adminOrders,
+    adminRecharges,
+    banStatus: effectiveBanStatus,
   };
 
   const recentlyLocalOrderIdsRef = useRef<Set<string>>(new Set());
@@ -391,7 +493,7 @@ export function useStoreState() {
 
   const refreshCloudData = useCallback(
     async (
-      explicitUserId?: string,
+      explicitUser?: UserAccount | string | null,
       options?: { silent?: boolean; force?: boolean },
     ): Promise<boolean> => {
       if (!isSupabaseConfigured) return false;
@@ -406,12 +508,50 @@ export function useStoreState() {
 
       const task = (async () => {
         try {
-          const uid = explicitUserId ?? latestRef.current.user?.userId;
-          const snapshot = await fetchCloudSnapshot(uid);
+          let targetUser: UserAccount | null = null;
+          if (explicitUser === null) {
+            targetUser = null;
+          } else if (typeof explicitUser === 'string') {
+            const current = latestRef.current.user;
+            targetUser =
+              current && current.userId === explicitUser
+                ? current
+                : {
+                    userId: explicitUser,
+                    name: '',
+                    phone: '',
+                    email: '',
+                    verifiedAt: '',
+                  };
+          } else if (explicitUser && typeof explicitUser === 'object') {
+            targetUser = explicitUser;
+          } else {
+            targetUser = latestRef.current.user;
+          }
+
+          const snapshot = await fetchCloudSnapshot(targetUser);
           if (!snapshot) return false;
 
-          setOrders(Array.isArray(snapshot.orders) ? snapshot.orders : []);
-          setRecharges(Array.isArray(snapshot.recharges) ? snapshot.recharges : []);
+          const nextOrders = Array.isArray(snapshot.orders) ? snapshot.orders : [];
+          const nextRecharges = Array.isArray(snapshot.recharges)
+            ? snapshot.recharges
+            : [];
+          const nextWarnings = Array.isArray(snapshot.warnings)
+            ? snapshot.warnings.filter((w) => w && w.isActive)
+            : [];
+
+          setOrders(nextOrders);
+          setRecharges(nextRecharges);
+          setUserWarnings(nextWarnings);
+          setMessages((prev) =>
+            syncInboxMessagesWithRecords({
+              existingMessages: prev,
+              orders: nextOrders,
+              recharges: nextRecharges,
+              warnings: nextWarnings,
+              user: targetUser,
+            }),
+          );
 
           if (snapshot.shopSettings) {
             setShopSettings((prev) => ({
@@ -440,13 +580,16 @@ export function useStoreState() {
           }
           if (Array.isArray(snapshot.promoSlides)) setPromoSlides(snapshot.promoSlides);
           if (Array.isArray(snapshot.vipClaims)) setVipClaims(snapshot.vipClaims);
+          setBanStatus(snapshot.banStatus || null);
           if (
+            targetUser &&
             typeof snapshot.userWalletBalance === 'number' &&
             Number.isFinite(snapshot.userWalletBalance) &&
             recentlyLocalOrderIdsRef.current.size === 0
           ) {
             setWalletBalance(snapshot.userWalletBalance);
           }
+          const uid = targetUser?.userId;
           if (uid && typeof snapshot.userSpinsUsedToday === 'number') {
             const todayKey = getMyanmarDateKey();
             const count = Math.max(0, snapshot.userSpinsUsedToday);
@@ -577,6 +720,20 @@ export function useStoreState() {
               scheduleRealtimeRefresh(350);
             },
           )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'banned_users' },
+            () => {
+              scheduleRealtimeRefresh(350);
+            },
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'user_warnings' },
+            () => {
+              scheduleRealtimeRefresh(350);
+            },
+          )
           .subscribe()
       : null;
 
@@ -616,26 +773,148 @@ export function useStoreState() {
     [],
   );
 
-  const loginUser = useCallback((account: UserAccount, cloudWalletBalance?: number) => {
-    setUser(account);
-    if (typeof cloudWalletBalance === 'number') {
-      setWalletBalance(cloudWalletBalance);
+  const refreshAdminSnapshot = useCallback(async (): Promise<boolean> => {
+    const pin = adminPinRef.current;
+    if (!pin) return false;
+    if (!isSupabaseConfigured) {
+      setAdminOrders(latestRef.current.orders);
+      setAdminRecharges(latestRef.current.recharges);
+      setAdminBannedUsers(
+        readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []).filter(
+          (b) => b && b.isActive,
+        ),
+      );
+      setAdminUserWarnings(
+        readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []).filter(
+          (w) => w && w.isActive,
+        ),
+      );
+      return true;
     }
-    const welcomeMsg: InboxMessage = {
-      id: `msg-login-${Date.now()}`,
-      title: `မင်္ဂလာပါ ${account.name}`,
-      body: `Gmail (${account.email}) ဖြင့် အကောင့်အတည်ပြု ဝင်ရောက်ပြီးပါပြီ။ Recharge ပြုလုပ်ပြီး ဂိမ်းပစ္စည်းများ ဝယ်ယူနိုင်ပါပြီ။`,
-      createdAt: formatNow(),
-      read: false,
-      kind: 'system',
-    };
-    setMessages((prev) => [welcomeMsg, ...prev]);
+
+    setIsSyncingCloud(true);
+    try {
+      const res = await fetchAdminCloudSnapshot(pin);
+      if (res.ok) {
+        setAdminOrders(res.orders);
+        setAdminRecharges(res.recharges);
+        setAdminVipClaims(res.vipClaims);
+        setAdminBannedUsers(res.bannedUsers || []);
+        setAdminUserWarnings(res.userWarnings || []);
+        return true;
+      }
+      return false;
+    } finally {
+      setIsSyncingCloud(false);
+    }
   }, []);
 
-  const logoutUser = useCallback(() => {
-    setUser(null);
+  const unlockAdminSession = useCallback(
+    async (pin: string): Promise<boolean> => {
+      const clean = pin.trim();
+      adminPinRef.current = clean;
+      const ok = await refreshAdminSnapshot();
+      if (!ok && isSupabaseConfigured) {
+        // Non-blocking fallback so local catalog/settings admin view remains usable if offline
+        setAdminOrders(latestRef.current.orders);
+        setAdminRecharges(latestRef.current.recharges);
+      }
+      return true;
+    },
+    [refreshAdminSnapshot],
+  );
+
+  const lockAdminSession = useCallback(() => {
+    adminPinRef.current = null;
+    setAdminOrders([]);
+    setAdminRecharges([]);
+    setAdminVipClaims([]);
     if (isSupabaseConfigured) {
-      setWalletBalance(0);
+      setAdminBannedUsers([]);
+      setAdminUserWarnings([]);
+    }
+  }, []);
+
+  const loginUser = useCallback(
+    (account: UserAccount, cloudWalletBalance?: number) => {
+      const prevUserId = latestRef.current.user?.userId;
+      const welcomeMsg: InboxMessage = {
+        id: `msg-login-${Date.now()}`,
+        title: `မင်္ဂလာပါ ${account.name}`,
+        body: `Gmail (${account.email}) ဖြင့် အကောင့်အတည်ပြု ဝင်ရောက်ပြီးပါပြီ။ Recharge ပြုလုပ်ပြီး ဂိမ်းပစ္စည်းများ ဝယ်ယူနိုင်ပါပြီ။`,
+        createdAt: formatNow(),
+        read: false,
+        kind: 'system',
+        userId: account.userId,
+      };
+
+      if (prevUserId && prevUserId !== account.userId) {
+        setOrders([]);
+        setRecharges([]);
+        setVipClaims([]);
+        setWalletBalance(typeof cloudWalletBalance === 'number' ? cloudWalletBalance : 0);
+        setMessages([welcomeMsg, ...INITIAL_INBOX_MESSAGES]);
+      } else {
+        if (typeof cloudWalletBalance === 'number') {
+          setWalletBalance(cloudWalletBalance);
+        }
+        setMessages((prev) => [welcomeMsg, ...prev]);
+      }
+
+      latestRef.current.user = account;
+      setUser(account);
+      if (isSupabaseConfigured) {
+        void refreshCloudData(account, { silent: true, force: true });
+      } else {
+        const localWarnings = filterActiveWarningsForUser(
+          readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []),
+          account,
+        );
+        setUserWarnings(localWarnings);
+        if (localWarnings.length > 0) {
+          setMessages((prev) =>
+            syncInboxMessagesWithRecords({
+              existingMessages: prev,
+              orders: prevUserId && prevUserId !== account.userId ? [] : latestRef.current.orders,
+              recharges: prevUserId && prevUserId !== account.userId ? [] : latestRef.current.recharges,
+              warnings: localWarnings,
+              user: account,
+            }),
+          );
+        }
+      }
+    },
+    [refreshCloudData],
+  );
+
+  const logoutUser = useCallback(() => {
+    latestRef.current.user = null;
+    adminPinRef.current = null;
+    setUser(null);
+    setOrders([]);
+    setRecharges([]);
+    setVipClaims([]);
+    setAdminOrders([]);
+    setAdminRecharges([]);
+    setAdminVipClaims([]);
+    if (isSupabaseConfigured) {
+      setAdminBannedUsers([]);
+      setAdminUserWarnings([]);
+    }
+    setBanStatus(null);
+    setUserWarnings([]);
+    setMessages(INITIAL_INBOX_MESSAGES);
+    setWalletBalance(0);
+    try {
+      window.localStorage.removeItem(STORAGE_KEYS.orders);
+      window.localStorage.removeItem(STORAGE_KEYS.recharges);
+      window.localStorage.removeItem(STORAGE_KEYS.vipClaims);
+      window.localStorage.removeItem(STORAGE_KEYS.wallet);
+      window.localStorage.removeItem(STORAGE_KEYS.messages);
+    } catch {
+      // Ignore storage removal errors
+    }
+    if (isSupabaseConfigured) {
       void supabase?.auth.signOut().catch(() => {});
     }
   }, []);
@@ -692,6 +971,10 @@ export function useStoreState() {
       gameServerId?: string;
       onTelegramResult?: (result: TelegramNotifyResult) => void;
     }): Promise<OrderRecord | null> => {
+      if (latestRef.current.banStatus?.isActive) {
+        throw new Error(formatAccountBannedMessage(latestRef.current.banStatus.reason));
+      }
+
       const originalPriceMmk = params.unitPriceMmk * params.quantity;
       const discountCalc = calculateVipDiscount(originalPriceMmk, currentVipTierRef.current);
       const totalPriceMmk = discountCalc.finalAmountMmk;
@@ -810,17 +1093,7 @@ export function useStoreState() {
             ? prev.map((o) => (o.id === id ? created : o))
             : [created, ...prev],
         );
-        setMessages((prev) => [
-          {
-            id: `msg-ord-${Date.now()}`,
-            title: `Order ${created.orderNo} လက်ခံရရှိပါပြီ`,
-            body: `${params.gameTitle} (${params.packageName} x${params.quantity}) · ID: ${params.gameUserId}${params.gameServerId ? ` (${params.gameServerId})` : ''}${discountCalc.discountAmountMmk > 0 ? ` · ${discountCalc.vipLevelName} (-${discountCalc.discountPercent}% VIP Discount)` : ''} ကို Admin အတည်ပြုရန် စောင့်ဆိုင်းနေပါသည်။`,
-            createdAt: created.createdAt || createdAtFallback,
-            read: false,
-            kind: 'order',
-          },
-          ...prev,
-        ]);
+        setMessages((prev) => upsertOrderInboxMessage(prev, created));
 
         dispatchOrderTelegramInBackground(created);
         return created;
@@ -860,17 +1133,7 @@ export function useStoreState() {
       setOrderCounter(nextCounter);
       setWalletBalance((prev) => Math.max(0, prev - totalPriceMmk));
       setOrders((prev) => [newOrder, ...prev]);
-      setMessages((prev) => [
-        {
-          id: `msg-ord-${Date.now()}`,
-          title: `Order ${orderNo} လက်ခံရရှိပါပြီ`,
-          body: `${params.gameTitle} (${params.packageName} x${params.quantity}) · ID: ${params.gameUserId}${params.gameServerId ? ` (${params.gameServerId})` : ''}${discountCalc.discountAmountMmk > 0 ? ` · ${discountCalc.vipLevelName} (-${discountCalc.discountPercent}% VIP Discount)` : ''} ကို Admin အတည်ပြုရန် စောင့်ဆိုင်းနေပါသည်။`,
-          createdAt: createdAtFallback,
-          read: false,
-          kind: 'order',
-        },
-        ...prev,
-      ]);
+      setMessages((prev) => upsertOrderInboxMessage(prev, newOrder));
 
       dispatchOrderTelegramInBackground(newOrder);
       return newOrder;
@@ -878,90 +1141,132 @@ export function useStoreState() {
     [orderCounter, walletBalance],
   );
 
-  const approveOrder = useCallback(
-    async (orderId: string) => {
-      const target = orders.find((o) => o.id === orderId);
-      if (
-        !target ||
-        (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
-      ) {
+  const approveOrder = useCallback(async (orderId: string) => {
+    const target =
+      latestRef.current.adminOrders.find((o) => o.id === orderId) ||
+      latestRef.current.orders.find((o) => o.id === orderId);
+    if (
+      !target ||
+      (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
+    ) {
+      return;
+    }
+
+    let updatedRecord: OrderRecord = { ...target, status: 'အတည်ပြုပြီး' };
+    if (isSupabaseConfigured) {
+      let updated: OrderRecord | null = null;
+      if (adminPinRef.current) {
+        const apiRes = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'approve_order',
+          id: orderId,
+        });
+        if (apiRes.ok && apiRes.order) {
+          updated = apiRes.order;
+        }
+      }
+      if (!updated) {
+        updated = await approveCloudOrder(orderId).catch(() => null);
+      }
+      if (!updated) return;
+      updatedRecord = updated;
+    }
+
+    setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
+
+    const currentUser = latestRef.current.user;
+    if (!currentUser ? !updatedRecord.userId : belongsToUser(updatedRecord, currentUser)) {
+      setMessages((msgs) => upsertOrderInboxMessage(msgs, updatedRecord));
+    }
+  }, []);
+
+  const processOrder = useCallback(async (orderId: string) => {
+    const target =
+      latestRef.current.adminOrders.find((o) => o.id === orderId) ||
+      latestRef.current.orders.find((o) => o.id === orderId);
+    if (!target || target.status !== 'စစ်ဆေးဆဲ') {
+      return;
+    }
+
+    let updatedRecord: OrderRecord = { ...target, status: 'လုပ်ဆောင်နေပါသည်' };
+    if (isSupabaseConfigured) {
+      if (adminPinRef.current) {
+        const apiRes = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'process_order',
+          id: orderId,
+        });
+        if (!apiRes.ok || !apiRes.order) return;
+        updatedRecord = apiRes.order;
+      } else {
         return;
       }
+    }
 
-      if (isSupabaseConfigured) {
-        const updated = await approveCloudOrder(orderId).catch(() => null);
-        if (!updated) return;
+    setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
+
+    const currentUser = latestRef.current.user;
+    if (!currentUser ? !updatedRecord.userId : belongsToUser(updatedRecord, currentUser)) {
+      setMessages((msgs) => upsertOrderInboxMessage(msgs, updatedRecord));
+    }
+  }, []);
+
+  const rejectOrder = useCallback(async (orderId: string, reason?: string) => {
+    const target =
+      latestRef.current.adminOrders.find((o) => o.id === orderId) ||
+      latestRef.current.orders.find((o) => o.id === orderId);
+    if (
+      !target ||
+      (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
+    ) {
+      return;
+    }
+
+    const trimmedReason = reason?.trim() || '';
+    const defaultReason = 'Order ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။';
+    const savedNote = trimmedReason || defaultReason;
+
+    let updatedRecord: OrderRecord = {
+      ...target,
+      status: 'ပယ်ဖျက်ပြီး',
+      adminNote: savedNote,
+    };
+
+    if (isSupabaseConfigured) {
+      let updated: OrderRecord | null = null;
+      if (adminPinRef.current) {
+        const apiRes = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'reject_order',
+          id: orderId,
+          reason: savedNote,
+        });
+        if (apiRes.ok && apiRes.order) {
+          updated = apiRes.order;
+        }
       }
-
-      setOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderId ? { ...o, status: 'အတည်ပြုပြီး' } : o,
-        ),
-      );
-      setMessages((msgs) => [
-        {
-          id: `msg-ord-ok-${Date.now()}`,
-          title: `Order ${target.orderNo} အတည်ပြုပြီးပါပြီ`,
-          body: `${target.gameTitle} (${target.packageName} x${target.quantity}) ကို ID: ${target.gameUserId}${target.gameServerId ? ` (${target.gameServerId})` : ''} သို့ ပေးပို့အတည်ပြုပြီးပါပြီ။`,
-          createdAt: formatNow(),
-          read: false,
-          kind: 'order',
-        },
-        ...msgs,
-      ]);
-    },
-    [orders],
-  );
-
-  const rejectOrder = useCallback(
-    async (orderId: string, reason?: string) => {
-      const target = orders.find((o) => o.id === orderId);
-      if (
-        !target ||
-        (target.status !== 'စစ်ဆေးဆဲ' && target.status !== 'လုပ်ဆောင်နေပါသည်')
-      ) {
-        return;
+      if (!updated) {
+        updated = await rejectCloudOrder(orderId, savedNote).catch(() => null);
       }
+      if (!updated) return;
+      updatedRecord = updated;
+    }
 
-      const trimmedReason = reason?.trim() || '';
-      const defaultReason = 'Order ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။';
-      const savedNote = trimmedReason || defaultReason;
-      const now = formatNow();
+    setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
 
-      if (isSupabaseConfigured) {
-        const updated = await rejectCloudOrder(orderId, savedNote).catch(() => null);
-        if (!updated) return;
-      }
+    const currentUser = latestRef.current.user;
+    const isCurrentCustomer = currentUser
+      ? belongsToUser(updatedRecord, currentUser)
+      : !updatedRecord.userId;
 
-      setOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderId
-            ? { ...o, status: 'ပယ်ဖျက်ပြီး', adminNote: savedNote }
-            : o,
-        ),
-      );
-
-      const currentUserId = latestRef.current.user?.userId;
-      if (!target.userId || !currentUserId || target.userId === currentUserId) {
-        setWalletBalance((bal) => bal + target.totalPriceMmk);
-      }
-
-      setMessages((msgs) => [
-        {
-          id: `msg-ord-rej-${Date.now()}`,
-          title: `Order ${target.orderNo} ပယ်ဖျက်ပြီး ငွေပြန်အမ်းပြီးပါပြီ`,
-          body: trimmedReason
-            ? `${target.gameTitle} (${target.packageName}) — အကြောင်းပြချက်: ${trimmedReason} · ${target.totalPriceMmk.toLocaleString('en-US')} MMK ကို Wallet ထဲသို့ ပြန်လည်ထည့်သွင်းပေးပြီးပါပြီ။`
-            : `${target.gameTitle} (${target.packageName}) — ${defaultReason} (${target.totalPriceMmk.toLocaleString('en-US')} MMK ကို Wallet ထဲသို့ ပြန်လည်ထည့်သွင်းပေးပြီးပါပြီ။)`,
-          createdAt: now,
-          read: false,
-          kind: 'order',
-        },
-        ...msgs,
-      ]);
-    },
-    [orders],
-  );
+    if (isCurrentCustomer) {
+      setWalletBalance((bal) => bal + updatedRecord.totalPriceMmk);
+      setMessages((msgs) => upsertOrderInboxMessage(msgs, updatedRecord));
+    }
+  }, []);
 
   const submitRecharge = useCallback(
     async (params: {
@@ -974,6 +1279,10 @@ export function useStoreState() {
       screenshotName?: string;
       onTelegramResult?: (result: TelegramNotifyResult) => void;
     }): Promise<RechargeRecord> => {
+      if (latestRef.current.banStatus?.isActive) {
+        throw new Error(formatAccountBannedMessage(latestRef.current.banStatus.reason));
+      }
+
       const id = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const currentUser = latestRef.current.user;
 
@@ -999,17 +1308,7 @@ export function useStoreState() {
         }
 
         setRecharges((prev) => [created, ...prev]);
-        setMessages((prev) => [
-          {
-            id: `msg-rec-${Date.now()}`,
-            title: `Recharge ${created.rechargeNo} လက်ခံရရှိပါပြီ`,
-            body: `${params.provider} မှ ${params.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှုကို Admin စစ်ဆေးနေပါသည်။`,
-            createdAt: created.createdAt || formatNow(),
-            read: false,
-            kind: 'recharge',
-          },
-          ...prev,
-        ]);
+        setMessages((prev) => upsertRechargeInboxMessage(prev, created));
 
         // Send Telegram notification in background without blocking UI completion
         void notifyTelegramRecharge({
@@ -1064,104 +1363,119 @@ export function useStoreState() {
 
       setRechargeCounter(nextCounter);
       setRecharges((prev) => [newRecharge, ...prev]);
-      setMessages((prev) => [
-        {
-          id: `msg-rec-${Date.now()}`,
-          title: `Recharge ${rechargeNo} လက်ခံရရှိပါပြီ`,
-          body: `${params.provider} မှ ${params.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှုကို Admin စစ်ဆေးနေပါသည်။`,
-          createdAt,
-          read: false,
-          kind: 'recharge',
-        },
-        ...prev,
-      ]);
+      setMessages((prev) => upsertRechargeInboxMessage(prev, newRecharge));
 
       return newRecharge;
     },
     [rechargeCounter],
   );
 
-  const approveRecharge = useCallback(
-    async (rechargeId: string) => {
-      const target = recharges.find((r) => r.id === rechargeId);
-      if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
+  const approveRecharge = useCallback(async (rechargeId: string) => {
+    const target =
+      latestRef.current.adminRecharges.find((r) => r.id === rechargeId) ||
+      latestRef.current.recharges.find((r) => r.id === rechargeId);
+    if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
 
-      let reviewedAtIso = new Date().toISOString();
-      if (isSupabaseConfigured) {
-        const updated = await approveCloudRecharge(rechargeId).catch(() => null);
-        if (!updated) return;
-        if (updated.reviewedAtIso) {
-          reviewedAtIso = updated.reviewedAtIso;
+    let reviewedAtIso = new Date().toISOString();
+    let updatedRecord: RechargeRecord = {
+      ...target,
+      status: 'အတည်ပြုပြီး',
+      reviewedAtIso,
+    };
+
+    if (isSupabaseConfigured) {
+      let updated: RechargeRecord | null = null;
+      if (adminPinRef.current) {
+        const apiRes = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'approve_recharge',
+          id: rechargeId,
+        });
+        if (apiRes.ok && apiRes.recharge) {
+          updated = apiRes.recharge;
         }
       }
-
-      setRecharges((prev) =>
-        prev.map((r) =>
-          r.id === rechargeId
-            ? { ...r, status: 'အတည်ပြုပြီး', reviewedAtIso }
-            : r,
-        ),
-      );
-
-      const currentUserId = latestRef.current.user?.userId;
-      if (!target.userId || !currentUserId || target.userId === currentUserId) {
-        setWalletBalance((bal) => bal + target.amountMmk);
+      if (!updated) {
+        updated = await approveCloudRecharge(rechargeId).catch(() => null);
       }
-
-      setMessages((msgs) => [
-        {
-          id: `msg-rec-ok-${Date.now()}`,
-          title: `Recharge ${target.rechargeNo} အတည်ပြုပြီးပါပြီ`,
-          body: `သင့် Wallet ထဲသို့ ${target.amountMmk.toLocaleString('en-US')} MMK ထည့်သွင်းပြီးပါပြီ။`,
-          createdAt: formatNow(),
-          read: false,
-          kind: 'recharge',
-        },
-        ...msgs,
-      ]);
-    },
-    [recharges],
-  );
-
-  const rejectRecharge = useCallback(
-    async (rechargeId: string, reason?: string) => {
-      const target = recharges.find((r) => r.id === rechargeId);
-      if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
-
-      const trimmedReason = reason?.trim() || '';
-      const defaultReason =
-        'ငွေဖြည့်သွင်းမှု အချက်အလက် မကိုက်ညီပါသဖြင့် ပယ်ဖျက်ထားပါသည်။';
-      const savedNote = trimmedReason || defaultReason;
-      const now = formatNow();
-
-      if (isSupabaseConfigured) {
-        const updated = await rejectCloudRecharge(rechargeId, savedNote).catch(() => null);
-        if (!updated) return;
+      if (!updated) return;
+      if (updated.reviewedAtIso) {
+        reviewedAtIso = updated.reviewedAtIso;
       }
+      updatedRecord = { ...updated, reviewedAtIso };
+    }
 
-      setRecharges((prev) =>
-        prev.map((r) =>
-          r.id === rechargeId
-            ? { ...r, status: 'ပယ်ဖျက်ပြီး', adminNote: savedNote }
-            : r,
-        ),
-      );
-      setMessages((msgs) => [
-        {
-          id: `msg-rec-rej-${Date.now()}`,
-          title: `Recharge ${target.rechargeNo} ငြင်းပယ်ခံရပါသည်`,
-          body: trimmedReason
-            ? `${target.provider} မှ ${target.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှု — အကြောင်းပြချက်: ${trimmedReason}`
-            : `${target.provider} မှ ${target.amountMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းမှု — ${defaultReason}`,
-          createdAt: now,
-          read: false,
-          kind: 'recharge',
-        },
-        ...msgs,
-      ]);
-    },
-    [recharges],
-  );
+    setAdminRecharges((prev) =>
+      prev.map((r) => (r.id === rechargeId ? updatedRecord : r)),
+    );
+    setRecharges((prev) =>
+      prev.map((r) => (r.id === rechargeId ? updatedRecord : r)),
+    );
+
+    const currentUser = latestRef.current.user;
+    const isCurrentCustomer = currentUser
+      ? belongsToUser(updatedRecord, currentUser)
+      : !updatedRecord.userId;
+
+    if (isCurrentCustomer) {
+      setWalletBalance((bal) => bal + updatedRecord.amountMmk);
+      setMessages((msgs) => upsertRechargeInboxMessage(msgs, updatedRecord));
+    }
+  }, []);
+
+  const rejectRecharge = useCallback(async (rechargeId: string, reason?: string) => {
+    const target =
+      latestRef.current.adminRecharges.find((r) => r.id === rechargeId) ||
+      latestRef.current.recharges.find((r) => r.id === rechargeId);
+    if (!target || target.status !== 'စစ်ဆေးဆဲ') return;
+
+    const trimmedReason = reason?.trim() || '';
+    const defaultReason =
+      'ငွေဖြည့်သွင်းမှု အချက်အလက် မကိုက်ညီပါသဖြင့် ပယ်ဖျက်ထားပါသည်။';
+    const savedNote = trimmedReason || defaultReason;
+
+    let updatedRecord: RechargeRecord = {
+      ...target,
+      status: 'ပယ်ဖျက်ပြီး',
+      adminNote: savedNote,
+    };
+
+    if (isSupabaseConfigured) {
+      let updated: RechargeRecord | null = null;
+      if (adminPinRef.current) {
+        const apiRes = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'reject_recharge',
+          id: rechargeId,
+          reason: savedNote,
+        });
+        if (apiRes.ok && apiRes.recharge) {
+          updated = apiRes.recharge;
+        }
+      }
+      if (!updated) {
+        updated = await rejectCloudRecharge(rechargeId, savedNote).catch(() => null);
+      }
+      if (!updated) return;
+      updatedRecord = updated;
+    }
+
+    setAdminRecharges((prev) =>
+      prev.map((r) => (r.id === rechargeId ? updatedRecord : r)),
+    );
+    setRecharges((prev) =>
+      prev.map((r) => (r.id === rechargeId ? updatedRecord : r)),
+    );
+
+    const currentUser = latestRef.current.user;
+    const isCurrentCustomer = currentUser
+      ? belongsToUser(updatedRecord, currentUser)
+      : !updatedRecord.userId;
+
+    if (isCurrentCustomer) {
+      setMessages((msgs) => upsertRechargeInboxMessage(msgs, updatedRecord));
+    }
+  }, []);
 
   const updateShopSettings = useCallback(
     (patch: Partial<ShopSettings>) => {
@@ -1545,6 +1859,13 @@ export function useStoreState() {
           error: 'VIP Bonus ရယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
         };
       }
+      if (latestRef.current.banStatus?.isActive) {
+        return {
+          ok: false,
+          bonusAmountMmk: 0,
+          error: formatAccountBannedMessage(latestRef.current.banStatus.reason),
+        };
+      }
 
       const tier = vipLevels.find(
         (t) => t.id === tierId && t.enabled !== false,
@@ -1654,14 +1975,29 @@ export function useStoreState() {
 
   const resetVipClaim = useCallback(async (claimId: string) => {
     setVipClaims((prev) => prev.filter((item) => item.id !== claimId));
+    setAdminVipClaims((prev) => prev.filter((item) => item.id !== claimId));
     if (isSupabaseConfigured) {
+      if (adminPinRef.current) {
+        await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'reset_vip_claim',
+          id: claimId,
+        }).catch(() => {});
+      }
       await resetCloudVipClaim(claimId).catch(() => {});
     }
   }, []);
 
   const resetAllVipClaims = useCallback(async () => {
     setVipClaims([]);
+    setAdminVipClaims([]);
     if (isSupabaseConfigured) {
+      if (adminPinRef.current) {
+        await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'reset_all_vip_claims',
+        }).catch(() => {});
+      }
       await resetAllCloudVipClaims().catch(() => {});
     }
   }, []);
@@ -1765,6 +2101,14 @@ export function useStoreState() {
         ok: false,
         bonusAmountMmk: 0,
         error: 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။',
+      };
+    }
+
+    if (latestRef.current.banStatus?.isActive) {
+      return {
+        ok: false,
+        bonusAmountMmk: 0,
+        error: formatAccountBannedMessage(latestRef.current.banStatus.reason),
       };
     }
 
@@ -1881,6 +2225,286 @@ export function useStoreState() {
     [],
   );
 
+  const banCustomerAccount = useCallback(
+    async (params: {
+      userId?: string;
+      email?: string;
+      phone?: string;
+      userName?: string;
+      reason?: string;
+    }): Promise<{ ok: boolean; record?: BannedUserRecord; error?: string }> => {
+      const cleanUserId = params.userId?.trim() || undefined;
+      const cleanEmail = params.email?.trim().toLowerCase() || undefined;
+      const cleanPhone = params.phone?.trim()
+        ? normalizePhone(params.phone.trim())
+        : undefined;
+      const cleanUserName = params.userName?.trim() || undefined;
+      const cleanReason = params.reason?.trim() || DEFAULT_BAN_REASON;
+
+      if (!cleanUserId && !cleanEmail && !cleanPhone) {
+        return {
+          ok: false,
+          error: 'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'ban_user',
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+          userName: cleanUserName,
+          reason: cleanReason,
+        });
+        if (!res.ok || !res.bannedUser) {
+          return { ok: false, error: res.error || 'Account ban failed' };
+        }
+        const record = res.bannedUser;
+        setAdminBannedUsers((prev) => [
+          record,
+          ...prev.filter((item) => item.id !== record.id),
+        ]);
+        if (latestRef.current.user && matchesBannedRecord(record, latestRef.current.user)) {
+          setBanStatus(record);
+        }
+        return { ok: true, record };
+      }
+
+      const now = formatNow();
+      const existing = adminBannedUsers.find(
+        (b) =>
+          b.isActive &&
+          ((cleanUserId && b.userId === cleanUserId) ||
+            (cleanPhone && b.phone === cleanPhone) ||
+            (cleanEmail && b.email?.toLowerCase() === cleanEmail)),
+      );
+      const record: BannedUserRecord = existing
+        ? {
+            ...existing,
+            userId: cleanUserId || existing.userId,
+            email: cleanEmail || existing.email,
+            phone: cleanPhone || existing.phone,
+            userName: cleanUserName || existing.userName,
+            reason: cleanReason,
+            updatedAt: now,
+          }
+        : {
+            id: `ban-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            userId: cleanUserId,
+            email: cleanEmail,
+            phone: cleanPhone,
+            userName: cleanUserName,
+            reason: cleanReason,
+            bannedBy: 'admin_panel',
+            isActive: true,
+            createdAt: now,
+          };
+
+      setAdminBannedUsers((prev) => {
+        const next = [record, ...prev.filter((item) => item.id !== record.id)];
+        writeStorage(STORAGE_KEYS.bannedUsers, next);
+        return next;
+      });
+      if (latestRef.current.user && matchesBannedRecord(record, latestRef.current.user)) {
+        setBanStatus(record);
+      }
+      return { ok: true, record };
+    },
+    [adminBannedUsers],
+  );
+
+  const unbanCustomerAccount = useCallback(
+    async (banId: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!banId) return { ok: false, error: 'Missing ban ID' };
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'unban_user',
+          id: banId,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'Failed to unban account' };
+        }
+        setAdminBannedUsers((prev) => prev.filter((item) => item.id !== banId));
+      } else {
+        setAdminBannedUsers((prev) => {
+          const next = prev.filter((item) => item.id !== banId);
+          writeStorage(STORAGE_KEYS.bannedUsers, next);
+          return next;
+        });
+      }
+      setBanStatus((curr) => (curr?.id === banId ? null : curr));
+      return { ok: true };
+    },
+    [],
+  );
+
+  const sendCustomerWarning = useCallback(
+    async (params: {
+      userId?: string;
+      email?: string;
+      phone?: string;
+      userName?: string;
+      warningLevel: UserWarningLevel;
+      reason?: string;
+      customMessage?: string;
+    }): Promise<{ ok: boolean; record?: UserWarningRecord; error?: string }> => {
+      const cleanUserId = params.userId?.trim() || undefined;
+      const cleanEmail = params.email?.trim().toLowerCase() || undefined;
+      const cleanPhone = params.phone?.trim()
+        ? normalizePhone(params.phone.trim())
+        : undefined;
+      const cleanUserName = params.userName?.trim() || undefined;
+      const warningLevel = normalizeWarningLevel(params.warningLevel);
+      const cleanReason = params.reason?.trim() || DEFAULT_WARNING_REASON;
+      const cleanCustomMessage = params.customMessage?.trim() || undefined;
+
+      if (!cleanUserId && !cleanEmail && !cleanPhone) {
+        return {
+          ok: false,
+          error: 'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        };
+      }
+
+      let record: UserWarningRecord;
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'send_warning',
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+          userName: cleanUserName,
+          warningLevel,
+          reason: cleanReason,
+          customMessage: cleanCustomMessage,
+        });
+        if (!res.ok || !res.userWarning) {
+          return { ok: false, error: res.error || 'Failed to send warning' };
+        }
+        record = res.userWarning;
+        setAdminUserWarnings((prev) => [
+          record,
+          ...prev.filter((item) => item.id !== record.id),
+        ]);
+      } else {
+        const nowIso = new Date().toISOString();
+        record = {
+          id: `warn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+          userName: cleanUserName,
+          warningLevel,
+          reason: cleanReason,
+          customMessage: cleanCustomMessage,
+          sentBy: 'admin_panel',
+          isActive: true,
+          createdAt: formatNow(),
+          createdAtIso: nowIso,
+        };
+        setAdminUserWarnings((prev) => {
+          const next = [record, ...prev.filter((item) => item.id !== record.id)];
+          writeStorage(STORAGE_KEYS.userWarnings, next);
+          return next;
+        });
+      }
+
+      const currentUser = latestRef.current.user;
+      if (currentUser && matchesWarningRecord(record, currentUser)) {
+        setUserWarnings((prev) => [
+          record,
+          ...prev.filter((item) => item.id !== record.id),
+        ]);
+        setMessages((prev) =>
+          syncInboxMessagesWithRecords({
+            existingMessages: prev,
+            orders: latestRef.current.orders,
+            recharges: latestRef.current.recharges,
+            warnings: [record, ...effectiveUserWarnings.filter((w) => w.id !== record.id)],
+            user: currentUser,
+          }),
+        );
+      }
+      return { ok: true, record };
+    },
+    [effectiveUserWarnings],
+  );
+
+  const clearCustomerWarning = useCallback(
+    async (warningId: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!warningId) return { ok: false, error: 'Missing warning ID' };
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'clear_warning',
+          id: warningId,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'Failed to clear warning' };
+        }
+        setAdminUserWarnings((prev) => prev.filter((item) => item.id !== warningId));
+      } else {
+        setAdminUserWarnings((prev) => {
+          const next = prev.filter((item) => item.id !== warningId);
+          writeStorage(STORAGE_KEYS.userWarnings, next);
+          return next;
+        });
+      }
+
+      const nextActiveForUser = effectiveUserWarnings.filter((w) => w.id !== warningId);
+      setUserWarnings((prev) => prev.filter((item) => item.id !== warningId));
+      if (latestRef.current.user) {
+        setMessages((prev) =>
+          syncInboxMessagesWithRecords({
+            existingMessages: prev,
+            orders: latestRef.current.orders,
+            recharges: latestRef.current.recharges,
+            warnings: nextActiveForUser,
+            user: latestRef.current.user,
+          }),
+        );
+      }
+      return { ok: true };
+    },
+    [effectiveUserWarnings],
+  );
+
+  const escalateWarningToBan = useCallback(
+    async (
+      warning: UserWarningRecord,
+      customBanReason?: string,
+    ): Promise<{ ok: boolean; record?: BannedUserRecord; error?: string }> => {
+      const reason =
+        customBanReason?.trim() ||
+        warning.customMessage?.trim() ||
+        warning.reason?.trim() ||
+        DEFAULT_BAN_REASON;
+      return banCustomerAccount({
+        userId: warning.userId,
+        email: warning.email,
+        phone: warning.phone,
+        userName: warning.userName,
+        reason,
+      });
+    },
+    [banCustomerAccount],
+  );
+
   const markMessageRead = useCallback((messageId: string) => {
     setMessages((prev) =>
       prev.map((m) => (m.id === messageId ? { ...m, read: true } : m)),
@@ -1891,19 +2515,54 @@ export function useStoreState() {
     setMessages((prev) => prev.map((m) => ({ ...m, read: true })));
   }, []);
 
-  const unreadCount = (Array.isArray(messages) ? messages : []).filter((m) => m && !m.read).length;
+  const isolatedOrders = useMemo(() => {
+    if (!user) return isSupabaseConfigured ? [] : orders.filter((o) => !o.userId);
+    return orders.filter((o) => belongsToUser(o, user));
+  }, [orders, user]);
+
+  const isolatedRecharges = useMemo(() => {
+    if (!user) return isSupabaseConfigured ? [] : recharges.filter((r) => !r.userId);
+    return recharges.filter((r) => belongsToUser(r, user));
+  }, [recharges, user]);
+
+  const isolatedVipClaims = useMemo(() => {
+    if (!user) return [];
+    return vipClaims.filter((c) => belongsToUser(c, user));
+  }, [vipClaims, user]);
+
+  const isolatedMessages = useMemo(() => {
+    return (Array.isArray(messages) ? messages : []).filter((m) => {
+      if (!m) return false;
+      if (m.kind === 'system') {
+        return !m.userId || (user ? m.userId === user.userId : false);
+      }
+      if (!user) {
+        return !isSupabaseConfigured && !m.userId;
+      }
+      return !m.userId || m.userId === user.userId;
+    });
+  }, [messages, user]);
+
+  const unreadCount = isolatedMessages.filter((m) => !m.read).length;
 
   return {
     user,
+    banStatus: effectiveBanStatus,
+    userWarnings: effectiveUserWarnings,
     walletBalance,
     savedIds,
-    orders,
-    recharges,
-    messages,
+    orders: isolatedOrders,
+    recharges: isolatedRecharges,
+    messages: isolatedMessages,
     unreadCount,
     shopSettings,
     vipLevels,
-    vipClaims,
+    vipClaims: isolatedVipClaims,
+    adminOrders,
+    adminRecharges,
+    adminVipClaims,
+    adminBannedUsers,
+    adminUserWarnings,
     vipSummary,
     spinWheelSettings,
     spinsUsedToday,
@@ -1913,12 +2572,16 @@ export function useStoreState() {
     promoSlides,
     isSyncingCloud,
     refreshCloudData,
+    unlockAdminSession,
+    refreshAdminSnapshot,
+    lockAdminSession,
     loginUser,
     logoutUser,
     saveGameId,
     removeSavedGameId,
     placeOrder,
     approveOrder,
+    processOrder,
     rejectOrder,
     submitRecharge,
     approveRecharge,
@@ -1951,6 +2614,11 @@ export function useStoreState() {
     claimVipBonus,
     resetVipClaim,
     resetAllVipClaims,
+    banCustomerAccount,
+    unbanCustomerAccount,
+    sendCustomerWarning,
+    clearCustomerWarning,
+    escalateWarningToBan,
     markMessageRead,
     markAllMessagesRead,
   };

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -27,6 +29,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Store,
@@ -48,6 +51,7 @@ import {
   uploadReceiptToStorage,
 } from '../lib/supabaseClient';
 import type {
+  BannedUserRecord,
   CustomSupportChannel,
   GameItem,
   GamePackage,
@@ -60,10 +64,23 @@ import type {
   SpinDepositRule,
   SpinWheelSegment,
   SpinWheelSettings,
+  UserWarningLevel,
+  UserWarningRecord,
   VipBadgeColor,
   VipClaimRecord,
   VipTier,
 } from '../types/store';
+import {
+  DEFAULT_BAN_REASON,
+  matchesBannedRecord,
+} from '../utils/ban';
+import {
+  DEFAULT_WARNING_REASON,
+  QUICK_WARNING_REASONS,
+  getWarningLevelLabel,
+  getWarningShortBadge,
+  matchesWarningRecord,
+} from '../utils/warning';
 import { compressImageToDataUrl, compressLogoToDataUrl } from '../utils/imageHelper';
 import {
   DEFAULT_SPIN_DEPOSIT_RULES,
@@ -95,10 +112,12 @@ interface AdminPanelModalProps {
   promoSlides: PromoSlide[];
   onClose: () => void;
   onRefreshCloud?: () => Promise<boolean>;
+  onUnlockAdmin?: (pin: string) => Promise<boolean> | void;
   onVerifyAdminPin: (candidate: string) => Promise<boolean>;
   onApproveRecharge: (rechargeId: string) => Promise<void> | void;
   onRejectRecharge: (rechargeId: string, reason?: string) => Promise<void> | void;
   onApproveOrder: (orderId: string) => Promise<void> | void;
+  onProcessOrder?: (orderId: string) => Promise<void> | void;
   onRejectOrder: (orderId: string, reason?: string) => Promise<void> | void;
   onUpdateShopSettings: (patch: Partial<ShopSettings>) => void;
   onUpdateAdminPin: (newPin: string) => Promise<void> | void;
@@ -171,6 +190,30 @@ interface AdminPanelModalProps {
   spinWheelSettings: SpinWheelSettings;
   onUpdateSpinWheelSettings: (patch: Partial<SpinWheelSettings>) => void;
   onResetSpinDailyLimits: () => void;
+  bannedUsers?: BannedUserRecord[];
+  onBanUser?: (params: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    reason?: string;
+  }) => Promise<{ ok: boolean; record?: BannedUserRecord; error?: string }>;
+  onUnbanUser?: (banId: string) => Promise<{ ok: boolean; error?: string }>;
+  userWarnings?: UserWarningRecord[];
+  onSendWarning?: (params: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    warningLevel: UserWarningLevel;
+    reason?: string;
+    customMessage?: string;
+  }) => Promise<{ ok: boolean; record?: UserWarningRecord; error?: string }>;
+  onClearWarning?: (warningId: string) => Promise<{ ok: boolean; error?: string }>;
+  onEscalateWarningToBan?: (
+    warning: UserWarningRecord,
+    customBanReason?: string,
+  ) => Promise<{ ok: boolean; record?: BannedUserRecord; error?: string }>;
   onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
@@ -182,6 +225,8 @@ type AdminTab =
   | 'spinwheel'
   | 'payments'
   | 'promos'
+  | 'warnings'
+  | 'banned'
   | 'shop';
 
 const DEFAULT_PROMO_IMAGE = '/src/assets/images/promo_gaming_events_1796725310668.jpg';
@@ -275,10 +320,12 @@ export function AdminPanelModal({
   promoSlides,
   onClose,
   onRefreshCloud,
+  onUnlockAdmin,
   onVerifyAdminPin,
   onApproveRecharge,
   onRejectRecharge,
   onApproveOrder,
+  onProcessOrder,
   onRejectOrder,
   onUpdateShopSettings,
   onUpdateAdminPin,
@@ -307,6 +354,13 @@ export function AdminPanelModal({
   spinWheelSettings,
   onUpdateSpinWheelSettings,
   onResetSpinDailyLimits,
+  bannedUsers = [],
+  onBanUser,
+  onUnbanUser,
+  userWarnings = [],
+  onSendWarning,
+  onClearWarning,
+  onEscalateWarningToBan,
   onNotify,
 }: AdminPanelModalProps) {
   const [pinInput, setPinInput] = useState('');
@@ -360,6 +414,59 @@ export function AdminPanelModal({
     () => (Array.isArray(vipClaims) ? vipClaims : []),
     [vipClaims],
   );
+  const safeBannedUsers = useMemo(
+    () =>
+      Array.isArray(bannedUsers)
+        ? bannedUsers.filter((item) => Boolean(item) && item.isActive)
+        : [],
+    [bannedUsers],
+  );
+
+  // Banned Accounts Editor & Quick-Ban Modal State
+  const [banEmailInput, setBanEmailInput] = useState('');
+  const [banPhoneInput, setBanPhoneInput] = useState('');
+  const [banUserIdInput, setBanUserIdInput] = useState('');
+  const [banUserNameInput, setBanUserNameInput] = useState('');
+  const [banReasonInput, setBanReasonInput] = useState(DEFAULT_BAN_REASON);
+  const [isSubmittingBan, setIsSubmittingBan] = useState(false);
+  const [unbanningId, setUnbanningId] = useState<string | null>(null);
+  const [banModalTarget, setBanModalTarget] = useState<{
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    sourceLabel: string;
+  } | null>(null);
+  const [banModalReasonInput, setBanModalReasonInput] = useState(DEFAULT_BAN_REASON);
+
+  // Customer Warnings Editor & Quick-Warn Modal State
+  const safeUserWarnings = useMemo(
+    () =>
+      Array.isArray(userWarnings)
+        ? userWarnings.filter((item) => Boolean(item) && item.isActive)
+        : [],
+    [userWarnings],
+  );
+  const [warnEmailInput, setWarnEmailInput] = useState('');
+  const [warnPhoneInput, setWarnPhoneInput] = useState('');
+  const [warnUserIdInput, setWarnUserIdInput] = useState('');
+  const [warnUserNameInput, setWarnUserNameInput] = useState('');
+  const [warnLevelInput, setWarnLevelInput] = useState<UserWarningLevel>(1);
+  const [warnReasonInput, setWarnReasonInput] = useState<string>(DEFAULT_WARNING_REASON);
+  const [warnCustomMessageInput, setWarnCustomMessageInput] = useState('');
+  const [isSubmittingWarning, setIsSubmittingWarning] = useState(false);
+  const [clearingWarningId, setClearingWarningId] = useState<string | null>(null);
+  const [escalatingWarningId, setEscalatingWarningId] = useState<string | null>(null);
+  const [warnModalTarget, setWarnModalTarget] = useState<{
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    sourceLabel: string;
+  } | null>(null);
+  const [warnModalLevelInput, setWarnModalLevelInput] = useState<UserWarningLevel>(1);
+  const [warnModalReasonInput, setWarnModalReasonInput] = useState<string>(DEFAULT_WARNING_REASON);
+  const [warnModalCustomMessageInput, setWarnModalCustomMessageInput] = useState('');
 
   // Shop Info Form State
   const [shopNameInput, setShopNameInput] = useState(shopSettings?.shopName || '');
@@ -675,7 +782,264 @@ export function AdminPanelModal({
     setAddSpinSegOpen(false);
     setAddSpinRuleOpen(false);
     setEditingSpinRuleId(null);
+    setBanModalTarget(null);
+    setBanModalReasonInput(DEFAULT_BAN_REASON);
+    setWarnModalTarget(null);
+    setWarnModalLevelInput(1);
+    setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+    setWarnModalCustomMessageInput('');
     onClose();
+  };
+
+  const findCustomerActiveBan = (target: {
+    userId?: string;
+    phone?: string;
+    email?: string;
+  }): BannedUserRecord | undefined =>
+    safeBannedUsers.find((b) =>
+      matchesBannedRecord(b, {
+        userId: target.userId || '',
+        phone: target.phone || '',
+        email: target.email || '',
+      }),
+    );
+
+  const findCustomerHighestWarning = (target: {
+    userId?: string;
+    phone?: string;
+    email?: string;
+  }): UserWarningRecord | undefined => {
+    const matched = safeUserWarnings.filter((w) =>
+      matchesWarningRecord(w, {
+        userId: target.userId || '',
+        phone: target.phone || '',
+        email: target.email || '',
+      }),
+    );
+    if (matched.length === 0) return undefined;
+    return matched.find((w) => w.warningLevel === 2) || matched[0];
+  };
+
+  const handleSubmitBanForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onBanUser || isSubmittingBan) return;
+    const email = banEmailInput.trim();
+    const phone = banPhoneInput.trim();
+    const userId = banUserIdInput.trim();
+    const userName = banUserNameInput.trim();
+    const reason = banReasonInput.trim() || DEFAULT_BAN_REASON;
+
+    if (!email && !phone && !userId) {
+      onNotify(
+        'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        'warn',
+      );
+      return;
+    }
+
+    setIsSubmittingBan(true);
+    try {
+      const res = await onBanUser({
+        email: email || undefined,
+        phone: phone || undefined,
+        userId: userId || undefined,
+        userName: userName || undefined,
+        reason,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Account ban failed.', 'error');
+        return;
+      }
+      setBanEmailInput('');
+      setBanPhoneInput('');
+      setBanUserIdInput('');
+      setBanUserNameInput('');
+      setBanReasonInput(DEFAULT_BAN_REASON);
+      onNotify(
+        'သက်ဆိုင်ရာ Customer Account ကို Ban လုပ်ပြီးပါပြီ။',
+        'success',
+      );
+    } finally {
+      setIsSubmittingBan(false);
+    }
+  };
+
+  const handleConfirmQuickBan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!banModalTarget || !onBanUser || isSubmittingBan) return;
+    setIsSubmittingBan(true);
+    try {
+      const res = await onBanUser({
+        userId: banModalTarget.userId,
+        email: banModalTarget.email,
+        phone: banModalTarget.phone,
+        userName: banModalTarget.userName,
+        reason: banModalReasonInput.trim() || DEFAULT_BAN_REASON,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Account ban failed.', 'error');
+        return;
+      }
+      setBanModalTarget(null);
+      setBanModalReasonInput(DEFAULT_BAN_REASON);
+      onNotify(
+        `${banModalTarget.sourceLabel} မှ Customer Account ကို Ban လုပ်ပြီးပါပြီ။`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingBan(false);
+    }
+  };
+
+  const handleUnbanAccount = async (ban: BannedUserRecord) => {
+    if (!onUnbanUser || unbanningId) return;
+    setUnbanningId(ban.id);
+    try {
+      const res = await onUnbanUser(ban.id);
+      if (!res.ok) {
+        onNotify(res.error || 'Failed to unban account.', 'error');
+        return;
+      }
+      onNotify('Account ban ကို ပြန်လည်ဖယ်ရှား (Unban) ပြီးပါပြီ။', 'success');
+    } finally {
+      setUnbanningId(null);
+    }
+  };
+
+  const handleSubmitWarningForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSendWarning || isSubmittingWarning) return;
+    const email = warnEmailInput.trim();
+    const phone = warnPhoneInput.trim();
+    const userId = warnUserIdInput.trim();
+    const userName = warnUserNameInput.trim();
+    const reason = warnReasonInput.trim() || DEFAULT_WARNING_REASON;
+    const customMessage = warnCustomMessageInput.trim();
+
+    if (!email && !phone && !userId) {
+      onNotify(
+        'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        'warn',
+      );
+      return;
+    }
+
+    setIsSubmittingWarning(true);
+    try {
+      const res = await onSendWarning({
+        email: email || undefined,
+        phone: phone || undefined,
+        userId: userId || undefined,
+        userName: userName || undefined,
+        warningLevel: warnLevelInput,
+        reason,
+        customMessage: customMessage || undefined,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Failed to send warning.', 'error');
+        return;
+      }
+      setWarnEmailInput('');
+      setWarnPhoneInput('');
+      setWarnUserIdInput('');
+      setWarnUserNameInput('');
+      setWarnReasonInput(DEFAULT_WARNING_REASON);
+      setWarnCustomMessageInput('');
+      onNotify(
+        `${getWarningShortBadge(warnLevelInput)} သတိပေးစာကို ပေးပို့ပြီးပါပြီ။`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingWarning(false);
+    }
+  };
+
+  const handleConfirmQuickWarning = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!warnModalTarget || !onSendWarning || isSubmittingWarning) return;
+    setIsSubmittingWarning(true);
+    try {
+      const res = await onSendWarning({
+        userId: warnModalTarget.userId,
+        email: warnModalTarget.email,
+        phone: warnModalTarget.phone,
+        userName: warnModalTarget.userName,
+        warningLevel: warnModalLevelInput,
+        reason: warnModalReasonInput.trim() || DEFAULT_WARNING_REASON,
+        customMessage: warnModalCustomMessageInput.trim() || undefined,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Failed to send warning.', 'error');
+        return;
+      }
+      const badge = getWarningShortBadge(warnModalLevelInput);
+      const src = warnModalTarget.sourceLabel;
+      setWarnModalTarget(null);
+      setWarnModalLevelInput(1);
+      setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+      setWarnModalCustomMessageInput('');
+      onNotify(`${src} မှ Customer ထံ ${badge} ပေးပို့ပြီးပါပြီ။`, 'success');
+    } finally {
+      setIsSubmittingWarning(false);
+    }
+  };
+
+  const handleClearWarning = async (warning: UserWarningRecord) => {
+    if (!onClearWarning || clearingWarningId) return;
+    setClearingWarningId(warning.id);
+    try {
+      const res = await onClearWarning(warning.id);
+      if (!res.ok) {
+        onNotify(res.error || 'Failed to clear warning.', 'error');
+        return;
+      }
+      onNotify('သတိပေးချက်ကို ဖယ်ရှား (Cleared) ပြီးပါပြီ။', 'success');
+    } finally {
+      setClearingWarningId(null);
+    }
+  };
+
+  const handleEscalateWarningToBan = async (warning: UserWarningRecord) => {
+    if (escalatingWarningId) return;
+    if (onEscalateWarningToBan) {
+      setEscalatingWarningId(warning.id);
+      try {
+        const res = await onEscalateWarningToBan(warning);
+        if (!res.ok) {
+          onNotify(res.error || 'Failed to escalate warning to ban.', 'error');
+          return;
+        }
+        onNotify(
+          'သတိပေးခံထားရသော Customer ကို Ban List ထဲသို့ ထည့်သွင်းပြီးပါပြီ။',
+          'success',
+        );
+      } finally {
+        setEscalatingWarningId(null);
+      }
+      return;
+    }
+    if (onBanUser) {
+      setEscalatingWarningId(warning.id);
+      try {
+        const res = await onBanUser({
+          userId: warning.userId,
+          email: warning.email,
+          phone: warning.phone,
+          userName: warning.userName,
+          reason: warning.customMessage || warning.reason || DEFAULT_BAN_REASON,
+        });
+        if (!res.ok) {
+          onNotify(res.error || 'Failed to ban user.', 'error');
+          return;
+        }
+        onNotify(
+          'သတိပေးခံထားရသော Customer ကို Ban List ထဲသို့ ထည့်သွင်းပြီးပါပြီ။',
+          'success',
+        );
+      } finally {
+        setEscalatingWarningId(null);
+      }
+    }
   };
 
   const handleConfirmReject = async (e: React.FormEvent) => {
@@ -709,13 +1073,18 @@ export function AdminPanelModal({
     e.preventDefault();
     if (isCheckingPin) return;
     setIsCheckingPin(true);
+    const candidatePin = pinInput.trim();
     try {
-      const ok = await onVerifyAdminPin(pinInput.trim());
+      const ok = await onVerifyAdminPin(candidatePin);
       if (ok) {
         setUnlocked(true);
         setPinInput('');
         resetPinChangeForm();
-        void onRefreshCloud?.();
+        if (onUnlockAdmin) {
+          void onUnlockAdmin(candidatePin);
+        } else {
+          void onRefreshCloud?.();
+        }
       } else {
         setPinInput('');
         setUnlocked(false);
@@ -774,6 +1143,9 @@ export function AdminPanelModal({
       }
 
       await onUpdateAdminPin(cleanNew);
+      if (onUnlockAdmin) {
+        void onUnlockAdmin(cleanNew);
+      }
       setCurrentPinInput('');
       setNewPinInput('');
       setConfirmPinInput('');
@@ -1692,8 +2064,8 @@ export function AdminPanelModal({
         ) : (
           /* Unlocked Admin Workspace */
           <div className="p-4 overflow-y-auto space-y-3.5">
-            {/* 8-Tab Workspace Navigation */}
-            <div className="grid grid-cols-4 gap-1 p-1 bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl">
+            {/* 9-Tab Workspace Navigation */}
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl">
               <button
                 type="button"
                 onClick={() => setActiveTab('recharges')}
@@ -1787,6 +2159,32 @@ export function AdminPanelModal({
 
               <button
                 type="button"
+                onClick={() => setActiveTab('warnings')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'warnings'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-amber-700 hover:bg-amber-50'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Warnings ({safeUserWarnings.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('banned')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'banned'
+                    ? 'bg-red-600 text-white shadow-xs'
+                    : 'text-red-700 hover:bg-red-50'
+                }`}
+              >
+                <Ban className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Banned ({safeBannedUsers.length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('shop')}
                 className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                   activeTab === 'shop'
@@ -1811,6 +2209,23 @@ export function AdminPanelModal({
                     const isConfirmed = item.status === 'အတည်ပြုပြီး';
                     const isRejected = item.status === 'ပယ်ဖျက်ပြီး';
                     const isPending = !isConfirmed && !isRejected;
+                    const hasBanIdentifier = Boolean(
+                      item.userId || item.userPhone || item.userEmail,
+                    );
+                    const existingBan = hasBanIdentifier
+                      ? findCustomerActiveBan({
+                          userId: item.userId,
+                          phone: item.userPhone,
+                          email: item.userEmail,
+                        })
+                      : undefined;
+                    const existingWarning = hasBanIdentifier
+                      ? findCustomerHighestWarning({
+                          userId: item.userId,
+                          phone: item.userPhone,
+                          email: item.userEmail,
+                        })
+                      : undefined;
 
                     return (
                       <div
@@ -1848,6 +2263,7 @@ export function AdminPanelModal({
                                 {item.createdAt}
                                 {item.userName ? ` · ${item.userName}` : ''}
                                 {item.userPhone ? ` (${item.userPhone})` : ''}
+                                {item.userEmail ? ` · ${item.userEmail}` : ''}
                               </div>
                             </div>
                           </div>
@@ -1879,9 +2295,9 @@ export function AdminPanelModal({
                           </div>
                         )}
 
-                        {isPending && (
-                          <div className="pt-2 border-t border-[#f3e4c3] flex items-center justify-end gap-2">
-                            {item.screenshotPreview && (
+                        {(isPending || (hasBanIdentifier && (onBanUser || onSendWarning))) && (
+                          <div className="pt-2 border-t border-[#f3e4c3] flex flex-wrap items-center justify-end gap-2">
+                            {isPending && item.screenshotPreview && (
                               <button
                                 type="button"
                                 onClick={() => setPreviewSlipUrl(item.screenshotPreview || null)}
@@ -1890,29 +2306,95 @@ export function AdminPanelModal({
                                 View Slip
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRejectReasonInput('');
-                                setRejectTarget({ type: 'recharge', item });
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
-                            >
-                              Reject
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await onApproveRecharge(item.id);
-                                onNotify(
-                                  `${item.rechargeNo} (${formatMmk(item.amountMmk)}) ကို အတည်ပြုပြီး Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။`,
-                                  'success',
-                                );
-                              }}
-                              className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#f59e0b] to-[#d97706] text-white text-[11px] font-bold hover:brightness-105 cursor-pointer"
-                            >
-                              Verify &amp; Credit
-                            </button>
+                            {hasBanIdentifier && onSendWarning && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextLevel: UserWarningLevel =
+                                    existingWarning?.warningLevel === 1 ? 2 : 1;
+                                  setWarnModalLevelInput(nextLevel);
+                                  setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+                                  setWarnModalCustomMessageInput('');
+                                  setWarnModalTarget({
+                                    userId: item.userId,
+                                    email: item.userEmail,
+                                    phone: item.userPhone,
+                                    userName: item.userName,
+                                    sourceLabel: item.rechargeNo,
+                                  });
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                  existingWarning
+                                    ? 'bg-amber-100 border-amber-300 text-amber-900 hover:bg-amber-200/70'
+                                    : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                                }`}
+                              >
+                                <AlertTriangle className="w-3 h-3" />
+                                <span>
+                                  {existingWarning
+                                    ? `Warn (${getWarningShortBadge(existingWarning.warningLevel)})`
+                                    : 'Warn'}
+                                </span>
+                              </button>
+                            )}
+                            {hasBanIdentifier && onBanUser && (
+                              existingBan ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveTab('banned')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold cursor-pointer"
+                                  title={`Banned: ${existingBan.reason}`}
+                                >
+                                  <Ban className="w-3 h-3" />
+                                  <span>Account Banned</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBanModalReasonInput(DEFAULT_BAN_REASON);
+                                    setBanModalTarget({
+                                      userId: item.userId,
+                                      email: item.userEmail,
+                                      phone: item.userPhone,
+                                      userName: item.userName,
+                                      sourceLabel: item.rechargeNo,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                >
+                                  <Ban className="w-3 h-3" />
+                                  <span>Ban Account</span>
+                                </button>
+                              )
+                            )}
+                            {isPending && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRejectReasonInput('');
+                                    setRejectTarget({ type: 'recharge', item });
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                >
+                                  Reject
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await onApproveRecharge(item.id);
+                                    onNotify(
+                                      `${item.rechargeNo} (${formatMmk(item.amountMmk)}) ကို အတည်ပြုပြီး Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။`,
+                                      'success',
+                                    );
+                                  }}
+                                  className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#f59e0b] to-[#d97706] text-white text-[11px] font-bold hover:brightness-105 cursor-pointer"
+                                >
+                                  Verify &amp; Credit
+                                </button>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1935,6 +2417,23 @@ export function AdminPanelModal({
                     const isProcessing = order.status === 'လုပ်ဆောင်နေပါသည်';
                     const isRejected = order.status === 'ပယ်ဖျက်ပြီး';
                     const isActionable = !isConfirmed && !isRejected;
+                    const hasBanIdentifier = Boolean(
+                      order.userId || order.userPhone || order.userEmail,
+                    );
+                    const existingBan = hasBanIdentifier
+                      ? findCustomerActiveBan({
+                          userId: order.userId,
+                          phone: order.userPhone,
+                          email: order.userEmail,
+                        })
+                      : undefined;
+                    const existingWarning = hasBanIdentifier
+                      ? findCustomerHighestWarning({
+                          userId: order.userId,
+                          phone: order.userPhone,
+                          email: order.userEmail,
+                        })
+                      : undefined;
 
                     return (
                       <div
@@ -1967,6 +2466,7 @@ export function AdminPanelModal({
                               {order.createdAt}
                               {order.userName ? ` · ${order.userName}` : ''}
                               {order.userPhone ? ` (${order.userPhone})` : ''}
+                              {order.userEmail ? ` · ${order.userEmail}` : ''}
                             </div>
                           </div>
 
@@ -2001,31 +2501,116 @@ export function AdminPanelModal({
                           </div>
                         )}
 
-                        {isActionable && (
-                          <div className="pt-2 border-t border-[#f3e4c3] flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRejectReasonInput('');
-                                setRejectTarget({ type: 'order', item: order });
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
-                            >
-                              Reject &amp; Refund
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await onApproveOrder(order.id);
-                                onNotify(
-                                  `Order ${order.orderNo} ကို အတည်ပြုပြီးပါပြီ။`,
-                                  'success',
-                                );
-                              }}
-                              className="px-3.5 py-1.5 rounded-lg bg-[#15803d] text-white text-[11px] font-bold hover:bg-[#166534] cursor-pointer"
-                            >
-                              Approve Order
-                            </button>
+                        {(isActionable || (hasBanIdentifier && (onBanUser || onSendWarning))) && (
+                          <div className="pt-2 border-t border-[#f3e4c3] flex flex-wrap items-center justify-end gap-2">
+                            {hasBanIdentifier && (onBanUser || onSendWarning) && (
+                              <div className="flex flex-wrap items-center gap-1.5 mr-auto">
+                                {onSendWarning && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextLevel: UserWarningLevel =
+                                        existingWarning?.warningLevel === 1 ? 2 : 1;
+                                      setWarnModalLevelInput(nextLevel);
+                                      setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+                                      setWarnModalCustomMessageInput('');
+                                      setWarnModalTarget({
+                                        userId: order.userId,
+                                        email: order.userEmail,
+                                        phone: order.userPhone,
+                                        userName: order.userName,
+                                        sourceLabel: order.orderNo,
+                                      });
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                      existingWarning
+                                        ? 'bg-amber-100 border-amber-300 text-amber-900 hover:bg-amber-200/70'
+                                        : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                                    }`}
+                                  >
+                                    <AlertTriangle className="w-3 h-3" />
+                                    <span>
+                                      {existingWarning
+                                        ? `Warn (${getWarningShortBadge(existingWarning.warningLevel)})`
+                                        : 'Warn'}
+                                    </span>
+                                  </button>
+                                )}
+                                {onBanUser && (
+                                  existingBan ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveTab('banned')}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold cursor-pointer"
+                                      title={`Banned: ${existingBan.reason}`}
+                                    >
+                                      <Ban className="w-3 h-3" />
+                                      <span>Account Banned</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setBanModalReasonInput(DEFAULT_BAN_REASON);
+                                        setBanModalTarget({
+                                          userId: order.userId,
+                                          email: order.userEmail,
+                                          phone: order.userPhone,
+                                          userName: order.userName,
+                                          sourceLabel: order.orderNo,
+                                        });
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                    >
+                                      <Ban className="w-3 h-3" />
+                                      <span>Ban Account</span>
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            )}
+                            {isActionable && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRejectReasonInput('');
+                                    setRejectTarget({ type: 'order', item: order });
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                >
+                                  Reject &amp; Refund
+                                </button>
+                                {onProcessOrder && order.status === 'စစ်ဆေးဆဲ' && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await onProcessOrder(order.id);
+                                      onNotify(
+                                        `Order ${order.orderNo} ကို လုပ်ဆောင်နေပါသည် အဖြစ် ပြောင်းလဲပြီးပါပြီ။`,
+                                        'info',
+                                      );
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold hover:bg-sky-100 cursor-pointer"
+                                  >
+                                    Processing
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await onApproveOrder(order.id);
+                                    onNotify(
+                                      `Order ${order.orderNo} ကို အတည်ပြုပြီးပါပြီ။`,
+                                      'success',
+                                    );
+                                  }}
+                                  className="px-3.5 py-1.5 rounded-lg bg-[#15803d] text-white text-[11px] font-bold hover:bg-[#166534] cursor-pointer"
+                                >
+                                  Approve Order
+                                </button>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>
@@ -5762,6 +6347,531 @@ export function AdminPanelModal({
               </div>
             )}
 
+            {/* TAB 9A: CUSTOMER WARNINGS (1st & 2nd Final Warning) */}
+            {activeTab === 'warnings' && (
+              <div className="space-y-3.5">
+                <form
+                  onSubmit={handleSubmitWarningForm}
+                  className="bg-white border border-amber-200 rounded-2xl p-4 space-y-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center shrink-0">
+                      <AlertTriangle className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-extrabold text-[#292012]">
+                        Send Warning (သတိပေးစာပို့ရန်)
+                      </h3>
+                      <p className="text-[11px] text-[#786446]">
+                        Customer ၏ Inbox နှင့် Account စာမျက်နှာတွင် 1st Warning သို့မဟုတ် 2nd Final Warning သတိပေး Alert ပြသပေးပါမည်။
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Email
+                      </label>
+                      <input
+                        type="email"
+                        value={warnEmailInput}
+                        onChange={(e) => setWarnEmailInput(e.target.value)}
+                        placeholder="customer@example.com"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Phone Number
+                      </label>
+                      <input
+                        type="text"
+                        value={warnPhoneInput}
+                        onChange={(e) => setWarnPhoneInput(e.target.value)}
+                        placeholder="09xxxxxxxxx"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        User ID
+                      </label>
+                      <input
+                        type="text"
+                        value={warnUserIdInput}
+                        onChange={(e) => setWarnUserIdInput(e.target.value)}
+                        placeholder="user-09xxxxxxxxx or UID"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Customer Name (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={warnUserNameInput}
+                        onChange={(e) => setWarnUserNameInput(e.target.value)}
+                        placeholder="Customer display name"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Warning Level Selector */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#786446]">
+                      Warning Level (သတိပေးချက် အဆင့်)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setWarnLevelInput(1)}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          warnLevelInput === 1
+                            ? 'bg-amber-500 text-white border-amber-600 shadow-xs'
+                            : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-amber-400'
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">
+                          ပထမအကြိမ် သတိပေးချက် (1st Warning)
+                        </div>
+                        <div
+                          className={`text-[10px] mt-0.5 ${
+                            warnLevelInput === 1 ? 'text-amber-50' : 'text-[#786446]'
+                          }`}
+                        >
+                          ပထမဆုံးအကြိမ် သတိပေးအကြောင်းကြားစာ
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setWarnLevelInput(2)}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          warnLevelInput === 2
+                            ? 'bg-red-600 text-white border-red-700 shadow-xs'
+                            : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-red-400'
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">
+                          ဒုတိယအကြိမ် သတိပေးချက် (2nd Warning - Final Warning)
+                        </div>
+                        <div
+                          className={`text-[10px] mt-0.5 ${
+                            warnLevelInput === 2 ? 'text-red-50' : 'text-[#786446]'
+                          }`}
+                        >
+                          နောက်ဆုံးသတိပေးချက် · ထပ်မံချိုးဖောက်ပါက Ban ခံရပါမည်
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick Warning Reasons */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#786446]">
+                      Quick Warning Reasons (အမြန်ရွေးရန်)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {QUICK_WARNING_REASONS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setWarnReasonInput(preset)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                            warnReasonInput.trim() === preset
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-[#fffaf0] text-[#786446] border-[#e8cfa0] hover:border-amber-400'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                      Warning Reason (သတိပေးရသည့် အကြောင်းပြချက်)
+                    </label>
+                    <input
+                      type="text"
+                      value={warnReasonInput}
+                      onChange={(e) => setWarnReasonInput(e.target.value)}
+                      placeholder={DEFAULT_WARNING_REASON}
+                      className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                      Custom Message (စိတ်ကြိုက် သတိပေးစာ · Optional)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={warnCustomMessageInput}
+                      onChange={(e) => setWarnCustomMessageInput(e.target.value)}
+                      placeholder="Customer ထံ ထပ်ဆောင်းပေးပို့လိုသည့် စာသား ရေးသားနိုင်ပါသည်..."
+                      className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500 resize-none"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmittingWarning || !onSendWarning}
+                    className={`w-full h-11 rounded-xl text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                      warnLevelInput === 2
+                        ? 'bg-red-600 hover:bg-red-700'
+                        : 'bg-amber-600 hover:bg-amber-700'
+                    }`}
+                  >
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>
+                      {isSubmittingWarning
+                        ? 'Sending Warning...'
+                        : `Send ${getWarningShortBadge(warnLevelInput)} (သတိပေးစာပို့မည်)`}
+                    </span>
+                  </button>
+                </form>
+
+                {/* Active Warned Users List */}
+                <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-[#292012]">
+                      Warned Customers ({safeUserWarnings.length})
+                    </h4>
+                    <span className="text-[10px] text-[#786446] font-mono-num">
+                      Table: user_warnings
+                    </span>
+                  </div>
+
+                  {safeUserWarnings.length === 0 ? (
+                    <div className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-5 text-center text-xs text-[#786446]">
+                      လက်ရှိ သတိပေးစာပို့ထားသော Customer မရှိသေးပါ။
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {safeUserWarnings.map((warn) => {
+                        const isFinal = warn.warningLevel === 2;
+                        const alreadyBanned = Boolean(
+                          findCustomerActiveBan({
+                            userId: warn.userId,
+                            phone: warn.phone,
+                            email: warn.email,
+                          }),
+                        );
+                        return (
+                          <div
+                            key={warn.id}
+                            className={`rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                              isFinal
+                                ? 'bg-red-50/50 border-red-200'
+                                : 'bg-amber-50/60 border-amber-200'
+                            }`}
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-white text-[10px] font-bold ${
+                                    isFinal ? 'bg-red-600' : 'bg-amber-600'
+                                  }`}
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  <span>{getWarningShortBadge(warn.warningLevel)}</span>
+                                </span>
+                                {warn.userName && (
+                                  <span className="text-xs font-bold text-[#292012]">
+                                    {warn.userName}
+                                  </span>
+                                )}
+                                {warn.phone && (
+                                  <span className="font-mono-num text-[11px] font-bold text-[#786446]">
+                                    {warn.phone}
+                                  </span>
+                                )}
+                                {warn.email && (
+                                  <span className="font-mono-num text-[11px] text-[#786446]">
+                                    {warn.email}
+                                  </span>
+                                )}
+                              </div>
+
+                              {warn.userId && (
+                                <div className="font-mono-num text-[10px] text-[#9c8665] truncate">
+                                  UID: {warn.userId}
+                                </div>
+                              )}
+
+                              <div className="text-[11px] text-[#292012]">
+                                <span className="font-bold">Reason: </span>
+                                <span>{warn.reason}</span>
+                              </div>
+
+                              {warn.customMessage && (
+                                <div className="text-[11px] text-[#786446]">
+                                  <span className="font-bold">Message: </span>
+                                  <span>{warn.customMessage}</span>
+                                </div>
+                              )}
+
+                              <div className="font-mono-num text-[10px] text-[#9c8665]">
+                                {warn.createdAt}
+                                {warn.sentBy ? ` · by ${warn.sentBy}` : ''}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {onClearWarning && (
+                                <button
+                                  type="button"
+                                  disabled={clearingWarningId === warn.id}
+                                  onClick={() => handleClearWarning(warn)}
+                                  className="px-3 py-2 rounded-xl bg-white border border-emerald-300 text-emerald-700 text-[11px] font-bold hover:bg-emerald-50 cursor-pointer disabled:opacity-60"
+                                >
+                                  {clearingWarningId === warn.id
+                                    ? 'Clearing...'
+                                    : 'Clear Warning'}
+                                </button>
+                              )}
+                              {(onEscalateWarningToBan || onBanUser) && (
+                                alreadyBanned ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveTab('banned')}
+                                    className="px-3 py-2 rounded-xl bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Banned
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={escalatingWarningId === warn.id}
+                                    onClick={() => handleEscalateWarningToBan(warn)}
+                                    className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                                  >
+                                    <Ban className="w-3 h-3" />
+                                    <span>
+                                      {escalatingWarningId === warn.id
+                                        ? 'Banning...'
+                                        : 'Escalate to Ban'}
+                                    </span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 9: BANNED ACCOUNTS */}
+            {activeTab === 'banned' && (
+              <div className="space-y-3.5">
+                <form
+                  onSubmit={handleSubmitBanForm}
+                  className="bg-white border border-red-200 rounded-2xl p-4 space-y-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
+                      <ShieldAlert className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-extrabold text-[#292012]">
+                        Ban Suspicious Account (အကောင့်ပိတ်သိမ်းရန်)
+                      </h3>
+                      <p className="text-[11px] text-[#786446]">
+                        Email, Phone, သို့မဟုတ် User ID ထည့်သွင်းပြီး Reason ဖြင့် Ban လုပ်ပါ။ Ban ခံရသူသည် Order တင်ခြင်းနှင့် Recharge တင်ခြင်း မပြုလုပ်နိုင်တော့ပါ။
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Email
+                      </label>
+                      <input
+                        type="email"
+                        value={banEmailInput}
+                        onChange={(e) => setBanEmailInput(e.target.value)}
+                        placeholder="customer@example.com"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-red-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Phone Number
+                      </label>
+                      <input
+                        type="text"
+                        value={banPhoneInput}
+                        onChange={(e) => setBanPhoneInput(e.target.value)}
+                        placeholder="09xxxxxxxxx"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-red-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        User ID
+                      </label>
+                      <input
+                        type="text"
+                        value={banUserIdInput}
+                        onChange={(e) => setBanUserIdInput(e.target.value)}
+                        placeholder="user-09xxxxxxxxx or UID"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-red-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Customer Name (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={banUserNameInput}
+                        onChange={(e) => setBanUserNameInput(e.target.value)}
+                        placeholder="Customer display name"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-red-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#786446]">
+                      Quick Ban Reasons
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'Suspicious activity detected',
+                        'Fake payment receipt (ပြေစာအတု)',
+                        'Multiple unauthorized orders',
+                        'Abuse / Fraudulent recharge attempt',
+                      ].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setBanReasonInput(preset)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                            banReasonInput.trim() === preset
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-[#fffaf0] text-[#786446] border-[#e8cfa0] hover:border-red-300'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                      Ban Reason (Customer မြင်ရပါမည်)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={banReasonInput}
+                      onChange={(e) => setBanReasonInput(e.target.value)}
+                      placeholder="Suspicious activity detected"
+                      className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-red-500 resize-none"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmittingBan || !onBanUser}
+                    className="w-full h-11 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                  >
+                    <Ban className="w-4 h-4" />
+                    <span>{isSubmittingBan ? 'Banning...' : 'Ban Account'}</span>
+                  </button>
+                </form>
+
+                {/* Active Banned Accounts List */}
+                <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-[#292012]">
+                      Banned Accounts ({safeBannedUsers.length})
+                    </h4>
+                    <span className="text-[10px] text-[#786446] font-mono-num">
+                      Table: banned_users
+                    </span>
+                  </div>
+
+                  {safeBannedUsers.length === 0 ? (
+                    <div className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-5 text-center text-xs text-[#786446]">
+                      လက်ရှိ Ban ထားသော Customer Account မရှိသေးပါ။
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {safeBannedUsers.map((ban) => (
+                        <div
+                          key={ban.id}
+                          className="rounded-xl bg-red-50/50 border border-red-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-600 text-white text-[10px] font-bold">
+                                <Ban className="w-3 h-3" />
+                                <span>BANNED</span>
+                              </span>
+                              {ban.userName && (
+                                <span className="text-xs font-bold text-[#292012]">
+                                  {ban.userName}
+                                </span>
+                              )}
+                              {ban.phone && (
+                                <span className="font-mono-num text-[11px] font-bold text-[#786446]">
+                                  {ban.phone}
+                                </span>
+                              )}
+                              {ban.email && (
+                                <span className="font-mono-num text-[11px] text-[#786446]">
+                                  {ban.email}
+                                </span>
+                              )}
+                            </div>
+
+                            {ban.userId && (
+                              <div className="font-mono-num text-[10px] text-[#9c8665] truncate">
+                                UID: {ban.userId}
+                              </div>
+                            )}
+
+                            <div className="text-[11px] text-red-800">
+                              <span className="font-bold">Reason: </span>
+                              <span>{ban.reason}</span>
+                            </div>
+
+                            <div className="font-mono-num text-[10px] text-[#9c8665]">
+                              {ban.createdAt}
+                              {ban.bannedBy ? ` · by ${ban.bannedBy}` : ''}
+                            </div>
+                          </div>
+
+                          {onUnbanUser && (
+                            <button
+                              type="button"
+                              disabled={unbanningId === ban.id}
+                              onClick={() => handleUnbanAccount(ban)}
+                              className="px-3 py-2 rounded-xl bg-white border border-emerald-300 text-emerald-700 text-[11px] font-bold hover:bg-emerald-50 cursor-pointer shrink-0 disabled:opacity-60"
+                            >
+                              {unbanningId === ban.id ? 'Unbanning...' : 'Unban Account'}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Reject / Refund Reason Modal */}
             {rejectTarget && (() => {
               const isOrder = rejectTarget.type === 'order';
@@ -5889,6 +6999,285 @@ export function AdminPanelModal({
                 </div>
               );
             })()}
+
+            {/* Quick Send Warning Modal (from Recharge/Order row) */}
+            {warnModalTarget && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="quick-warn-modal-title"
+                onClick={() => {
+                  setWarnModalTarget(null);
+                  setWarnModalLevelInput(1);
+                  setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+                  setWarnModalCustomMessageInput('');
+                }}
+                className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+              >
+                <form
+                  onSubmit={handleConfirmQuickWarning}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-amber-200 shadow-2xl overflow-hidden"
+                >
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-amber-100 bg-white">
+                    <div className="min-w-0">
+                      <h3
+                        id="quick-warn-modal-title"
+                        className="text-sm font-bold text-amber-800 truncate flex items-center gap-1.5"
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>Send Warning ({warnModalTarget.sourceLabel})</span>
+                      </h3>
+                      <p className="text-[11px] text-[#786446] truncate font-mono-num">
+                        {[
+                          warnModalTarget.userName,
+                          warnModalTarget.phone,
+                          warnModalTarget.email,
+                          warnModalTarget.userId,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWarnModalTarget(null);
+                        setWarnModalLevelInput(1);
+                        setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+                        setWarnModalCustomMessageInput('');
+                      }}
+                      aria-label="Close warning modal"
+                      className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setWarnModalLevelInput(1)}
+                        className={`p-2 rounded-xl border text-left cursor-pointer ${
+                          warnModalLevelInput === 1
+                            ? 'bg-amber-500 text-white border-amber-600'
+                            : 'bg-white text-[#292012] border-[#e8cfa0]'
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">1st Warning</div>
+                        <div className="text-[10px] opacity-90">ပထမအကြိမ် သတိပေးချက်</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setWarnModalLevelInput(2)}
+                        className={`p-2 rounded-xl border text-left cursor-pointer ${
+                          warnModalLevelInput === 2
+                            ? 'bg-red-600 text-white border-red-700'
+                            : 'bg-white text-[#292012] border-[#e8cfa0]'
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">2nd Warning (Final)</div>
+                        <div className="text-[10px] opacity-90">နောက်ဆုံးအကြိမ် သတိပေးချက်</div>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {QUICK_WARNING_REASONS.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setWarnModalReasonInput(tag)}
+                          className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                            warnModalReasonInput.trim() === tag
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-white text-[#786446] border-[#e8cfa0] hover:border-amber-400'
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="admin-quick-warn-reason"
+                        className="block text-[11px] font-bold text-[#786446] mb-1"
+                      >
+                        Warning Reason
+                      </label>
+                      <input
+                        id="admin-quick-warn-reason"
+                        type="text"
+                        value={warnModalReasonInput}
+                        onChange={(e) => setWarnModalReasonInput(e.target.value)}
+                        placeholder={DEFAULT_WARNING_REASON}
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="admin-quick-warn-message"
+                        className="block text-[11px] font-bold text-[#786446] mb-1"
+                      >
+                        Custom Message (Optional)
+                      </label>
+                      <textarea
+                        id="admin-quick-warn-message"
+                        rows={2}
+                        value={warnModalCustomMessageInput}
+                        onChange={(e) => setWarnModalCustomMessageInput(e.target.value)}
+                        placeholder="စိတ်ကြိုက် သတိပေးစာ ထည့်သွင်းနိုင်ပါသည်..."
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-amber-500 resize-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWarnModalTarget(null);
+                          setWarnModalLevelInput(1);
+                          setWarnModalReasonInput(DEFAULT_WARNING_REASON);
+                          setWarnModalCustomMessageInput('');
+                        }}
+                        className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingWarning}
+                        className={`flex-1 h-11 rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-60 ${
+                          warnModalLevelInput === 2
+                            ? 'bg-red-600 hover:bg-red-700'
+                            : 'bg-amber-600 hover:bg-amber-700'
+                        }`}
+                      >
+                        {isSubmittingWarning
+                          ? 'Sending...'
+                          : `Send ${getWarningShortBadge(warnModalLevelInput)}`}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* Quick Ban Account Confirmation Modal */}
+            {banModalTarget && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="quick-ban-modal-title"
+                onClick={() => {
+                  setBanModalTarget(null);
+                  setBanModalReasonInput(DEFAULT_BAN_REASON);
+                }}
+                className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+              >
+                <form
+                  onSubmit={handleConfirmQuickBan}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-red-200 shadow-2xl overflow-hidden"
+                >
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-red-100 bg-white">
+                    <div className="min-w-0">
+                      <h3
+                        id="quick-ban-modal-title"
+                        className="text-sm font-bold text-red-700 truncate flex items-center gap-1.5"
+                      >
+                        <Ban className="w-4 h-4 shrink-0" />
+                        <span>Ban Customer ({banModalTarget.sourceLabel})</span>
+                      </h3>
+                      <p className="text-[11px] text-[#786446] truncate font-mono-num">
+                        {[
+                          banModalTarget.userName,
+                          banModalTarget.phone,
+                          banModalTarget.email,
+                          banModalTarget.userId,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBanModalTarget(null);
+                        setBanModalReasonInput(DEFAULT_BAN_REASON);
+                      }}
+                      aria-label="Close ban modal"
+                      className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 space-y-3">
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'Suspicious activity detected',
+                        'Fake payment receipt (ပြေစာအတု)',
+                        'Fraudulent recharge / order abuse',
+                      ].map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setBanModalReasonInput(tag)}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                            banModalReasonInput.trim() === tag
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-white text-[#786446] border-[#e8cfa0] hover:border-red-300'
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="admin-quick-ban-reason"
+                        className="block text-[11px] font-bold text-[#786446] mb-1"
+                      >
+                        Ban Reason (Customer မြင်ရပါမည်)
+                      </label>
+                      <textarea
+                        id="admin-quick-ban-reason"
+                        rows={3}
+                        autoFocus
+                        value={banModalReasonInput}
+                        onChange={(e) => setBanModalReasonInput(e.target.value)}
+                        placeholder={DEFAULT_BAN_REASON}
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-red-500 resize-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBanModalTarget(null);
+                          setBanModalReasonInput(DEFAULT_BAN_REASON);
+                        }}
+                        className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingBan}
+                        className="flex-1 h-11 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                      >
+                        {isSubmittingBan ? 'Banning...' : 'Confirm Ban Account'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            )}
 
             {/* Slip Preview Lightbox */}
             {previewSlipUrl && (

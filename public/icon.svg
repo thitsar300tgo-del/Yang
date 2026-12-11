@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" />
+      <stop offset="55%" stop-color="#d97706" />
+      <stop offset="100%" stop-color="#b45309" />
+    </linearGradient>
+    <linearGradient id="gemTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#fef3c7" />
+    </linearGradient>
+    <linearGradient id="gemMid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#fef3c7" stroke-opacity="0.35" stroke-width="6" />
+  <!-- Top crown spark -->
+  <path d="M256 90 L269 124 L303 137 L269 150 L256 184 L243 150 L209 137 L243 124 Z" fill="#fffbeb" />
+  <!-- Main faceted gaming diamond -->
+  <polygon points="156,196 356,196 410,262 256,422 102,262" fill="url(#gemTop)" />
+  <polygon points="156,196 356,196 314,262 198,262" fill="#fffbeb" />
+  <polygon points="156,196 198,262 102,262" fill="#fde68a" />
+  <polygon points="356,196 410,262 314,262" fill="#fcd34d" />
+  <polygon points="198,262 314,262 256,422" fill="url(#gemMid)" />
+  <polygon points="102,262 198,262 256,422" fill="#fbbf24" />
+  <polygon points="314,262 410,262 256,422" fill="#d97706" />
+</svg>

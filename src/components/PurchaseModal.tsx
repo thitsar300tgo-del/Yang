@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   BookmarkCheck,
   Check,
   Crown,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { formatMmk } from '../data/catalog';
 import type {
+  BannedUserRecord,
   GameItem,
   GamePackage,
   SavedGameId,
@@ -20,6 +22,7 @@ import type {
   UserAccount,
   VipTier,
 } from '../types/store';
+import { formatAccountBannedMessage } from '../utils/ban';
 import { calculateVipDiscount, getVipColorPreset } from '../utils/vip';
 
 interface PurchaseModalProps {
@@ -28,6 +31,7 @@ interface PurchaseModalProps {
   pkg: GamePackage | null;
   server: ServerRegion;
   user: UserAccount | null;
+  banStatus?: BannedUserRecord | null;
   walletBalance: number;
   vipTier?: VipTier | null;
   nextVipTier?: VipTier | null;
@@ -52,6 +56,7 @@ export function PurchaseModal({
   pkg,
   server,
   user,
+  banStatus = null,
   walletBalance,
   vipTier,
   nextVipTier,
@@ -106,12 +111,18 @@ export function PurchaseModal({
     onNotify('Game ID ကို Save မှတ်သားပြီးပါပြီ။', 'success');
   };
 
+  const isAccountBanned = Boolean(user && banStatus?.isActive);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
     if (!user) {
       onNotify('ဝယ်ယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။', 'warn');
       onRequireLogin();
+      return;
+    }
+    if (isAccountBanned) {
+      onNotify(formatAccountBannedMessage(banStatus?.reason), 'error');
       return;
     }
     if (!gameUserId.trim()) {
@@ -181,6 +192,23 @@ export function PurchaseModal({
 
         {/* Scrollable Body */}
         <form onSubmit={handleSubmit} className="p-4 space-y-3.5 overflow-y-auto">
+          {isAccountBanned && (
+            <div
+              role="alert"
+              className="rounded-xl bg-red-50 border border-red-300 p-3 flex items-start gap-2.5 text-red-800"
+            >
+              <Ban className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs font-extrabold text-red-700">
+                  Account Banned — ဝယ်ယူမှု ခွင့်မပြုပါ
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  {formatAccountBannedMessage(banStatus?.reason)}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Selected Pack Summary */}
           <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -435,18 +463,22 @@ export function PurchaseModal({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
-              className="flex-1 h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm hover:brightness-95 active:scale-[0.98] disabled:opacity-70 disabled:cursor-wait transition-all cursor-pointer"
+              disabled={isSubmitting || isAccountBanned}
+              className="flex-1 h-11 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm hover:brightness-95 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               {isSubmitting ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
+              ) : isAccountBanned ? (
+                <Ban className="w-4 h-4" />
               ) : (
                 <Check className="w-4 h-4" />
               )}
               <span>
-                {isSubmitting
-                  ? 'Processing Order...'
-                  : `Pay ${formatMmk(totalMmk)} & Buy Now`}
+                {isAccountBanned
+                  ? 'Account Banned'
+                  : isSubmitting
+                    ? 'Processing Order...'
+                    : `Pay ${formatMmk(totalMmk)} & Buy Now`}
               </span>
             </button>
           </div>
