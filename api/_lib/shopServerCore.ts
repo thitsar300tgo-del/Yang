@@ -8,16 +8,16 @@ import {
   getRecordMyanmarDateKey,
   resolveSpinWheelSettings,
   selectSpinWheelWinner,
-} from '../../src/utils/spinWheel.js';
+} from '../../src/utils/spinWheel';
 import { normalizePhone } from '../../src/utils/phone';
 import {
   DEFAULT_BAN_REASON,
   formatAccountBannedMessage,
-} from '../../src/utils/ban.js';
+} from '../../src/utils/ban';
 import {
   DEFAULT_WARNING_REASON,
   normalizeWarningLevel,
-} from '../../src/utils/warning.js';
+} from '../../src/utils/warning';
 
 export const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
 export const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID?.trim() || '';
