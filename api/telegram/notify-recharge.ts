@@ -1,4 +1,4 @@
-import { handleNotifyRecharge } from '../_lib/shopServerCore';
+import { handleNotifyRecharge } from '../_lib/shopServerCore.js';
 import {
   readJsonBody,
   sendJson,
