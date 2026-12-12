@@ -6,9 +6,9 @@ import type {
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
-} from '../types/store';
-import { belongsToUser } from './vip';
-import { getWarningShortBadge } from './warning';
+} from '../types/store.js';
+import { belongsToUser } from './vip.js';
+import { getWarningShortBadge } from './warning.js';
 
 const DEFAULT_ORDER_REJECT_NOTE =
   'Order ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။';
@@ -36,7 +36,9 @@ function titleMentionsCode(title: string | undefined, code: string | undefined):
 
 function inferStatusFromTitle(title: string | undefined): OrderStatus | undefined {
   if (!title) return undefined;
-  if (title.includes('အတည်ပြုပြီး')) return 'အတည်ပြုပြီး';
+  if (title.includes('ပြီးစီးပါပြီ') || title.includes('အတည်ပြုပြီး')) {
+    return 'အတည်ပြုပြီး';
+  }
   if (title.includes('လုပ်ဆောင်နေပါသည်')) return 'လုပ်ဆောင်နေပါသည်';
   if (title.includes('ပယ်ဖျက်') || title.includes('ငြင်းပယ်')) return 'ပယ်ဖျက်ပြီး';
   if (title.includes('လက်ခံရရှိ') || title.includes('စောင့်ဆိုင်း')) return 'စစ်ဆေးဆဲ';
@@ -58,10 +60,10 @@ export function buildOrderInboxContent(order: OrderRecord): {
       : '';
   const cleanNote = (order.adminNote || '').trim();
 
-  if (order.status === 'အတည်ပြုပြီး') {
+  if (order.status === 'အတည်ပြုပြီး' || order.status === 'ပြီးစီးပါပြီ') {
     return {
-      title: `Order ${order.orderNo} အတည်ပြုပြီးပါပြီ`,
-      body: `${order.gameTitle} (${order.packageName} × ${order.quantity}) ကို ID: ${playerDisplay} သို့ ပေးပို့အတည်ပြုပြီးပါပြီ။${cleanNote ? ` · မှတ်ချက်: ${cleanNote}` : ''}`,
+      title: `Order ${order.orderNo} ပြီးစီးပါပြီ`,
+      body: `${order.gameTitle} (${order.packageName} × ${order.quantity}) ကို ID: ${playerDisplay} သို့ ပေးပို့ပြီးစီးပါပြီ။${cleanNote ? ` · မှတ်ချက်: ${cleanNote}` : ''}`,
       status: 'အတည်ပြုပြီး',
       note: cleanNote,
     };
@@ -106,10 +108,10 @@ export function buildRechargeInboxContent(recharge: RechargeRecord): {
   const amountStr = (Number(recharge.amountMmk) || 0).toLocaleString('en-US');
   const cleanNote = (recharge.adminNote || '').trim();
 
-  if (recharge.status === 'အတည်ပြုပြီး') {
+  if (recharge.status === 'အတည်ပြုပြီး' || recharge.status === 'ပြီးစီးပါပြီ') {
     return {
-      title: `Recharge ${recharge.rechargeNo} အတည်ပြုပြီးပါပြီ`,
-      body: `သင့် ငွေဖြည့်သွင်းမှု အောင်မြင်စွာ အတည်ပြုပြီးပါပြီ။ (${recharge.provider} မှ +${amountStr} MMK ကို Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။)${cleanNote ? ` · မှတ်ချက်: ${cleanNote}` : ''}`,
+      title: `Recharge ${recharge.rechargeNo} ပြီးစီးပါပြီ`,
+      body: `သင့် ငွေဖြည့်သွင်းမှု အောင်မြင်စွာ ပြီးစီးပါပြီ။ (${recharge.provider} မှ +${amountStr} MMK ကို Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။)${cleanNote ? ` · မှတ်ချက်: ${cleanNote}` : ''}`,
       status: 'အတည်ပြုပြီး',
       note: cleanNote,
     };
@@ -387,11 +389,14 @@ export function syncInboxMessagesWithRecords(params: {
     ? warnings.filter((w) => w && w.isActive)
     : [];
 
-  // Keep system messages (scoped to current user or global welcome messages) + matching entity messages
+  // Keep global welcome messages + system/entity messages strictly scoped to the active user
   let next = safeExisting.filter((msg) => {
     if (!msg) return false;
     if (msg.kind === 'system') {
-      return !msg.userId || (user ? msg.userId === user.userId : false);
+      return (
+        msg.id.startsWith('msg-welcome') ||
+        (user ? msg.userId === user.userId : false)
+      );
     }
     if (!user) return false;
     if (msg.kind === 'order') {
@@ -403,7 +408,7 @@ export function syncInboxMessagesWithRecords(params: {
     if (msg.kind === 'warning') {
       return activeWarnings.some((w) => matchesWarningMessage(msg, w));
     }
-    return true;
+    return msg.userId === user.userId;
   });
 
   // Process oldest-to-newest so newly created entities prepend cleanly at the top

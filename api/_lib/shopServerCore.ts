@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type { SpinWheelSettings } from '../../src/types/store';
+import type { SpinWheelSettings } from '../../src/types/store.js';
 import {
   DEFAULT_SPIN_WHEEL_SETTINGS,
   computeSpinEligibility,
@@ -8,16 +8,16 @@ import {
   getRecordMyanmarDateKey,
   resolveSpinWheelSettings,
   selectSpinWheelWinner,
-} from '../../src/utils/spinWheel';
-import { normalizePhone } from '../../src/utils/phone';
+} from '../../src/utils/spinWheel.js';
+import { deriveUserIdFromPhone, normalizePhone } from '../../src/utils/phone.js';
 import {
   DEFAULT_BAN_REASON,
   formatAccountBannedMessage,
-} from '../../src/utils/ban';
+} from '../../src/utils/ban.js';
 import {
   DEFAULT_WARNING_REASON,
   normalizeWarningLevel,
-} from '../../src/utils/warning';
+} from '../../src/utils/warning.js';
 
 export const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
 export const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID?.trim() || '';
@@ -181,6 +181,10 @@ export const supabaseAdmin: SupabaseClient = createClient(SUPABASE_URL, SUPABASE
 
 const promptMessageToRechargeId = new Map<number, string>();
 const promptMessageToOrderId = new Map<number, string>();
+const promptMessageToDeductTarget = new Map<
+  number,
+  { kind: 'order' | 'recharge'; id: string }
+>();
 const recentRechargePayloads = new Map<string, DbRechargeRow>();
 const recentOrderPayloads = new Map<string, DbOrderRow>();
 const spinPlayLocks = new Set<string>();
@@ -199,12 +203,25 @@ function escapeHtml(raw: string | number | null | undefined): string {
 function isSafeReceiptUrl(rawUrl: string | null | undefined): rawUrl is string {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
-    const parsed = new URL(rawUrl);
-    const supabaseHost = new URL(SUPABASE_URL).hostname;
-    return parsed.protocol === 'https:' && parsed.hostname === supabaseHost;
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    const supabaseHost = new URL(SUPABASE_URL).hostname.toLowerCase();
+    return (
+      host === supabaseHost ||
+      host.endsWith('.supabase.co') ||
+      host.endsWith('.supabase.in')
+    );
   } catch {
     return false;
   }
+}
+
+function truncatePlainText(raw: string | null | undefined, maxLen: number): string {
+  if (!raw) return '';
+  const clean = String(raw).trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(1, maxLen - 3))}...`;
 }
 
 function formatReviewerName(user: TelegramUser | undefined): string {
@@ -343,60 +360,70 @@ async function findActiveBanOnServer(params: {
 function buildRechargeMessageHtml(row: DbRechargeRow): string {
   const statusUpper = (row.status || '').trim();
   const isApproved =
-    statusUpper === 'အတည်ပြုပြီး' || statusUpper.toLowerCase() === 'approved';
+    statusUpper === 'အတည်ပြုပြီး' ||
+    statusUpper === 'ပြီးစီးပါပြီ' ||
+    statusUpper.toLowerCase() === 'approved' ||
+    statusUpper.toLowerCase() === 'completed';
   const isRejected =
     statusUpper === 'ပယ်ဖျက်ပြီး' ||
     statusUpper.toLowerCase() === 'rejected' ||
     statusUpper.toLowerCase() === 'cancelled';
 
   const headerLine = isApproved
-    ? `✅ <b>RECHARGE APPROVED — ${escapeHtml(row.recharge_code)}</b>`
+    ? `✅ <b>RECHARGE COMPLETED (ပြီးစီးပါပြီ) — ${escapeHtml(row.recharge_code)}</b>`
     : isRejected
       ? `❌ <b>RECHARGE REJECTED — ${escapeHtml(row.recharge_code)}</b>`
       : `💰 <b>NEW RECHARGE REQUEST — ${escapeHtml(row.recharge_code)}</b>`;
 
   const statusLabel = isApproved
-    ? '✅ အတည်ပြုပြီး (Wallet ထဲ ထည့်သွင်းပြီး)'
+    ? '✅ ပြီးစီးပါပြီ (Wallet ထဲ ထည့်သွင်းပြီး)'
     : isRejected
       ? '❌ ပယ်ဖျက်ပြီး (ငြင်းပယ်ထားသည်)'
       : '⏳ စစ်ဆေးဆဲ (Admin အတည်ပြုရန် စောင့်ဆိုင်းနေသည်)';
 
-  const lines = [
-    headerLine,
-    '',
-    `🆔 <b>Code:</b> <code>${escapeHtml(row.recharge_code)}</code>`,
-    `👤 <b>Name:</b> ${escapeHtml(row.user_name || 'Guest')}`,
-    `📞 <b>Phone:</b> <code>${escapeHtml(row.user_phone || '-')}</code>`,
-    `💳 <b>Payment:</b> ${escapeHtml(row.payment_method)} (<code>${escapeHtml(row.account_number)}</code>)`,
-    `💵 <b>Amount:</b> <b>+${escapeHtml(formatMmkAmount(row.amount))}</b>`,
-    `📌 <b>Status:</b> ${statusLabel}`,
-  ];
+  const renderMessage = (noteMaxLen: number): string => {
+    const lines = [
+      headerLine,
+      '',
+      `🆔 <b>Code:</b> <code>${escapeHtml(truncatePlainText(row.recharge_code, 40))}</code>`,
+      `👤 <b>Name:</b> ${escapeHtml(truncatePlainText(row.user_name || 'Guest', 60))}`,
+      `📞 <b>Phone:</b> <code>${escapeHtml(truncatePlainText(row.user_phone || '-', 32))}</code>`,
+      `💳 <b>Payment:</b> ${escapeHtml(truncatePlainText(row.payment_method, 48))} (<code>${escapeHtml(truncatePlainText(row.account_number, 48))}</code>)`,
+      `💵 <b>Amount:</b> <b>+${escapeHtml(formatMmkAmount(row.amount))}</b>`,
+      `📌 <b>Status:</b> ${statusLabel}`,
+    ];
 
-  if (isSafeReceiptUrl(row.receipt_url)) {
-    lines.push(`🖼 <b>Receipt:</b> <a href="${escapeHtml(row.receipt_url)}">View Receipt Image</a>`);
+    if (isSafeReceiptUrl(row.receipt_url)) {
+      lines.push(`🖼 <b>Receipt:</b> <a href="${escapeHtml(row.receipt_url)}">View Receipt Image</a>`);
+    }
+
+    if (row.admin_note) {
+      lines.push(`📝 <b>Admin Note:</b> ${escapeHtml(truncatePlainText(row.admin_note, noteMaxLen))}`);
+    }
+
+    if (row.reviewed_by && (isApproved || isRejected)) {
+      lines.push(
+        `👮 <b>Reviewed by:</b> ${escapeHtml(truncatePlainText(row.reviewed_by, 48))} · ${escapeHtml(
+          formatReadableTimestamp(row.reviewed_at),
+        )}`,
+      );
+    } else {
+      lines.push(`🕒 <b>Created:</b> ${escapeHtml(formatReadableTimestamp(row.created_at))}`);
+    }
+
+    if (isRejected) {
+      lines.push('');
+      lines.push('💬 <i>မှတ်ချက်ပြောင်းလဲ/ထည့်သွင်းလိုပါက ဤစာကို Reply ပြန်၍ ရေးပို့နိုင်ပါသည်။</i>');
+    }
+
+    return lines.join('\n');
+  };
+
+  for (const noteLimit of [260, 140, 60]) {
+    const html = renderMessage(noteLimit);
+    if (html.length <= 1000) return html;
   }
-
-  if (row.admin_note) {
-    lines.push(`📝 <b>Admin Note:</b> ${escapeHtml(row.admin_note)}`);
-  }
-
-  if (row.reviewed_by && (isApproved || isRejected)) {
-    lines.push(
-      `👮 <b>Reviewed by:</b> ${escapeHtml(row.reviewed_by)} · ${escapeHtml(
-        formatReadableTimestamp(row.reviewed_at),
-      )}`,
-    );
-  } else {
-    lines.push(`🕒 <b>Created:</b> ${escapeHtml(formatReadableTimestamp(row.created_at))}`);
-  }
-
-  if (isRejected) {
-    lines.push('');
-    lines.push('💬 <i>မှတ်ချက်ပြောင်းလဲ/ထည့်သွင်းလိုပါက ဤစာကို Reply ပြန်၍ ရေးပို့နိုင်ပါသည်။</i>');
-  }
-
-  const joined = lines.join('\n');
-  return joined.length > 1000 ? `${joined.slice(0, 995)}...` : joined;
+  return renderMessage(30);
 }
 
 function formatStoredReviewer(raw: string | null | undefined): string {
@@ -409,7 +436,12 @@ function formatStoredReviewer(raw: string | null | undefined): string {
 function getEffectiveOrderStatus(row: DbOrderRow): string {
   const raw = (row.status || '').trim();
   const lower = raw.toLowerCase();
-  if (raw === 'အတည်ပြုပြီး' || lower === 'approved' || lower === 'completed') {
+  if (
+    raw === 'အတည်ပြုပြီး' ||
+    raw === 'ပြီးစီးပါပြီ' ||
+    lower === 'approved' ||
+    lower === 'completed'
+  ) {
     return 'အတည်ပြုပြီး';
   }
   if (
@@ -440,7 +472,7 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
   const isRejected = effectiveStatus === 'ပယ်ဖျက်ပြီး';
 
   const headerLine = isApproved
-    ? `✅ <b>ORDER COMPLETED — ${escapeHtml(row.order_code)}</b>`
+    ? `✅ <b>ORDER COMPLETED (ပြီးစီးပါပြီ) — ${escapeHtml(row.order_code)}</b>`
     : isRejected
       ? `❌ <b>ORDER REJECTED — ${escapeHtml(row.order_code)}</b>`
       : isProcessing
@@ -448,7 +480,7 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
         : `🛒 <b>NEW GAME ORDER — ${escapeHtml(row.order_code)}</b>`;
 
   const statusLabel = isApproved
-    ? '✅ အတည်ပြုပြီး (Top-Up ပေးပို့ပြီး)'
+    ? '✅ ပြီးစီးပါပြီ (Top-Up ပေးပို့ပြီး)'
     : isRejected
       ? '❌ ပယ်ဖျက်ပြီး (Wallet ထဲ ငွေပြန်အမ်းပြီး)'
       : isProcessing
@@ -460,8 +492,8 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
     : row.game_id_value;
 
   const customerParts = [
-    row.user_name || 'Guest',
-    row.user_phone ? `(${row.user_phone})` : '',
+    truncatePlainText(row.user_name || 'Guest', 60),
+    row.user_phone ? `(${truncatePlainText(row.user_phone, 32)})` : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -469,14 +501,14 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
   const lines = [
     headerLine,
     '',
-    `🆔 <b>Order No:</b> <code>${escapeHtml(row.order_code)}</code>`,
-    `🎮 <b>Game &amp; Package:</b> ${escapeHtml(row.game_title)} - ${escapeHtml(row.pack_name)} × ${escapeHtml(row.quantity)} (${escapeHtml(row.server_region)})`,
-    `🪪 <b>Player ID / Server ID:</b> <code>${escapeHtml(playerIdDisplay)}</code>`,
+    `🆔 <b>Order No:</b> <code>${escapeHtml(truncatePlainText(row.order_code, 40))}</code>`,
+    `🎮 <b>Game &amp; Package:</b> ${escapeHtml(truncatePlainText(row.game_title, 80))} - ${escapeHtml(truncatePlainText(row.pack_name, 100))} × ${escapeHtml(row.quantity)} (${escapeHtml(truncatePlainText(row.server_region, 32))})`,
+    `🪪 <b>Player ID / Server ID:</b> <code>${escapeHtml(truncatePlainText(playerIdDisplay, 100))}</code>`,
   ];
 
   if (row.discount_amount && row.discount_amount > 0 && row.original_amount) {
     lines.push(
-      `🏷 <b>VIP Discount (${escapeHtml(row.vip_level || 'VIP')} · -${escapeHtml(row.discount_percent || 0)}%):</b> -${escapeHtml(formatMmkAmount(row.discount_amount))} <i>(Original: ${escapeHtml(formatMmkAmount(row.original_amount))})</i>`,
+      `🏷 <b>VIP Discount (${escapeHtml(truncatePlainText(row.vip_level || 'VIP', 40))} · -${escapeHtml(row.discount_percent || 0)}%):</b> -${escapeHtml(formatMmkAmount(row.discount_amount))} <i>(Original: ${escapeHtml(formatMmkAmount(row.original_amount))})</i>`,
     );
   }
 
@@ -487,7 +519,7 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
   );
 
   if (row.admin_note) {
-    lines.push(`📝 <b>Admin Note:</b> ${escapeHtml(row.admin_note)}`);
+    lines.push(`📝 <b>Admin Note:</b> ${escapeHtml(truncatePlainText(row.admin_note, 320))}`);
   }
 
   const displayReviewer = formatStoredReviewer(row.reviewed_by);
@@ -515,13 +547,50 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
   return lines.join('\n');
 }
 
+function getRechargeInlineKeyboard(row: DbRechargeRow) {
+  const statusUpper = (row.status || '').trim();
+  const isApproved =
+    statusUpper === 'အတည်ပြုပြီး' ||
+    statusUpper === 'ပြီးစီးပါပြီ' ||
+    statusUpper.toLowerCase() === 'approved' ||
+    statusUpper.toLowerCase() === 'completed';
+  const isRejected =
+    statusUpper === 'ပယ်ဖျက်ပြီး' ||
+    statusUpper.toLowerCase() === 'rejected' ||
+    statusUpper.toLowerCase() === 'cancelled';
+
+  const deductRow = [
+    { text: '💸 ငွေနှုတ်မည်', callback_data: `wdm_r:${row.id}` },
+  ];
+
+  if (isApproved || isRejected) {
+    return {
+      inline_keyboard: [deductRow],
+    };
+  }
+
+  return {
+    inline_keyboard: [
+      [
+        { text: '✅ လက်ခံမည်', callback_data: `rec_approve:${row.id}` },
+        { text: '❌ ငြင်းပယ်မည်', callback_data: `rec_reject:${row.id}` },
+      ],
+      deductRow,
+    ],
+  };
+}
+
 function getOrderInlineKeyboard(row: DbOrderRow) {
   const effectiveStatus = getEffectiveOrderStatus(row);
   const isFinal =
     effectiveStatus === 'အတည်ပြုပြီး' || effectiveStatus === 'ပယ်ဖျက်ပြီး';
 
+  const deductRow = [
+    { text: '💸 ငွေနှုတ်မည်', callback_data: `wdm_o:${row.id}` },
+  ];
+
   if (isFinal) {
-    return { inline_keyboard: [] };
+    return { inline_keyboard: [deductRow] };
   }
 
   const isProcessing = effectiveStatus === 'လုပ်ဆောင်နေပါသည်';
@@ -530,9 +599,10 @@ function getOrderInlineKeyboard(row: DbOrderRow) {
     return {
       inline_keyboard: [
         [
-          { text: '✅ အတည်ပြုမည်', callback_data: `ord_approve:${row.id}` },
+          { text: '✅ ပြီးစီးပါပြီ', callback_data: `ord_complete:${row.id}` },
           { text: '❌ ပယ်ဖျက်မည်', callback_data: `ord_reject:${row.id}` },
         ],
+        deductRow,
       ],
     };
   }
@@ -541,10 +611,31 @@ function getOrderInlineKeyboard(row: DbOrderRow) {
     inline_keyboard: [
       [
         { text: '⚙️ လုပ်ဆောင်နေပါသည်', callback_data: `ord_process:${row.id}` },
+        { text: '✅ အတည်ပြုမည်', callback_data: `ord_approve:${row.id}` },
       ],
       [
-        { text: '✅ အတည်ပြုမည်', callback_data: `ord_approve:${row.id}` },
+        { text: '✅ ပြီးစီးပါပြီ', callback_data: `ord_complete:${row.id}` },
         { text: '❌ ပယ်ဖျက်မည်', callback_data: `ord_reject:${row.id}` },
+      ],
+      deductRow,
+    ],
+  };
+}
+
+function getWalletDeductKeyboard(entityType: 'o' | 'r', entityId: string) {
+  return {
+    inline_keyboard: [
+      [
+        { text: '-500 MMK', callback_data: `wda_${entityType}:500:${entityId}` },
+        { text: '-1,000 MMK', callback_data: `wda_${entityType}:1000:${entityId}` },
+      ],
+      [
+        { text: '-2,000 MMK', callback_data: `wda_${entityType}:2000:${entityId}` },
+        { text: '-5,000 MMK', callback_data: `wda_${entityType}:5000:${entityId}` },
+      ],
+      [
+        { text: '✏️ Custom Amount', callback_data: `wdc_${entityType}:${entityId}` },
+        { text: '⬅️ Back', callback_data: `wdb_${entityType}:${entityId}` },
       ],
     ],
   };
@@ -590,7 +681,7 @@ async function editRechargeTelegramMessage(
   preferCaption: boolean,
 ): Promise<void> {
   const html = buildRechargeMessageHtml(row);
-  const emptyMarkup = { inline_keyboard: [] };
+  const markup = getRechargeInlineKeyboard(row);
 
   if (preferCaption) {
     const capRes = await telegramApi('editMessageCaption', {
@@ -598,7 +689,7 @@ async function editRechargeTelegramMessage(
       message_id: messageId,
       caption: html,
       parse_mode: 'HTML',
-      reply_markup: emptyMarkup,
+      reply_markup: markup,
     });
     if (capRes.ok) return;
   }
@@ -609,7 +700,7 @@ async function editRechargeTelegramMessage(
     text: html,
     parse_mode: 'HTML',
     disable_web_page_preview: false,
-    reply_markup: emptyMarkup,
+    reply_markup: markup,
   });
 
   if (!textRes.ok && !preferCaption) {
@@ -618,7 +709,7 @@ async function editRechargeTelegramMessage(
       message_id: messageId,
       caption: html,
       parse_mode: 'HTML',
-      reply_markup: emptyMarkup,
+      reply_markup: markup,
     });
   }
 }
@@ -776,7 +867,7 @@ async function ensureRechargeRowInDb(params: {
     receipt_name: params.payloadRow.receipt_name,
     status: params.payloadRow.status || 'စစ်ဆေးဆဲ',
   };
-  if (params.rechargeCode) {
+  if (params.rechargeCode && params.rechargeCode !== 'RC-...') {
     upsertData.recharge_code = params.rechargeCode;
   }
 
@@ -830,43 +921,382 @@ async function saveRechargeTelegramMessage(
     .eq('id', rechargeId);
 }
 
-async function creditUserWalletOnServer(row: DbRechargeRow): Promise<void> {
-  const userId = row.user_id?.trim() || null;
-  const amount = Number(row.amount) || 0;
-  if (!userId || !Number.isFinite(amount) || amount <= 0) return;
+export interface ActivityWalletRow {
+  user_id: string;
+  account_name: string | null;
+  phone_number: string | null;
+  email: string | null;
+  wallet_balance: number;
+  last_login_at?: string | null;
+}
+
+function collectPhoneVariants(rawPhone?: string | null): string[] {
+  const out = new Set<string>();
+  const trimmed = typeof rawPhone === 'string' ? rawPhone.trim() : '';
+  if (!trimmed) return [];
+  const norm = normalizePhone(trimmed);
+  if (norm) {
+    out.add(norm);
+    if (norm.startsWith('09')) {
+      out.add(`959${norm.slice(2)}`);
+    } else if (norm.startsWith('959')) {
+      out.add(`09${norm.slice(3)}`);
+    }
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 6) out.add(digits);
+  return Array.from(out);
+}
+
+function parseTelegramTargetIdentifier(raw: string): {
+  userId?: string;
+  userPhone?: string;
+  userEmail?: string;
+} {
+  const clean = raw.trim();
+  if (!clean) return {};
+  if (clean.includes('@')) {
+    return { userEmail: clean.toLowerCase() };
+  }
+  const digits = clean.replace(/\D/g, '');
+  if (digits.length >= 7 && (digits.startsWith('09') || digits.startsWith('959') || digits.startsWith('9'))) {
+    return {
+      userPhone: normalizePhone(clean),
+      userId: clean,
+    };
+  }
+  return { userId: clean };
+}
+
+async function findCustomerActivityRow(params: {
+  userId?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+}): Promise<{ row: ActivityWalletRow | null; error?: string }> {
+  const rawUserId = normalizeTextField(params.userId, 120);
+  const phoneVariants = collectPhoneVariants(params.userPhone);
+  const cleanEmail = params.userEmail ? params.userEmail.trim().toLowerCase() : '';
+
+  const userIdCandidates = new Set<string>();
+  if (rawUserId) userIdCandidates.add(rawUserId);
+  for (const p of phoneVariants) {
+    userIdCandidates.add(deriveUserIdFromPhone(p));
+    userIdCandidates.add(`usr-${p}`);
+  }
+
+  const selectCols =
+    'user_id, account_name, phone_number, email, wallet_balance, last_login_at';
 
   try {
-    const { data: userRow } = await supabaseAdmin
-      .from('users_activity')
-      .select('wallet_balance')
-      .eq('user_id', userId)
-      .maybeSingle();
+    if (userIdCandidates.size > 0) {
+      const { data, error } = await supabaseAdmin
+        .from('users_activity')
+        .select(selectCols)
+        .in('user_id', Array.from(userIdCandidates))
+        .order('last_login_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) return { row: null, error: error.message };
+      if (data) return { row: data as ActivityWalletRow };
+    }
 
-    if (userRow) {
-      const nextBal =
-        (Number((userRow as { wallet_balance: number }).wallet_balance) || 0) +
-        amount;
-      await supabaseAdmin
+    if (phoneVariants.length > 0) {
+      const { data, error } = await supabaseAdmin
+        .from('users_activity')
+        .select(selectCols)
+        .in('phone_number', phoneVariants)
+        .order('last_login_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) return { row: null, error: error.message };
+      if (data) return { row: data as ActivityWalletRow };
+    }
+
+    if (cleanEmail) {
+      const { data, error } = await supabaseAdmin
+        .from('users_activity')
+        .select(selectCols)
+        .ilike('email', cleanEmail)
+        .order('last_login_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) return { row: null, error: error.message };
+      if (data) return { row: data as ActivityWalletRow };
+    }
+
+    // Bridge via profiles table if user_id is a Supabase Auth UUID or profile phone/email matches
+    type ProfileBridge = {
+      id?: string | null;
+      phone_number?: string | null;
+      email?: string | null;
+    };
+    let profileRow: ProfileBridge | null = null;
+    if (rawUserId) {
+      const { data } = await supabaseAdmin
+        .from('profiles')
+        .select('id, phone_number, email')
+        .eq('id', rawUserId)
+        .maybeSingle();
+      if (data) profileRow = data as ProfileBridge;
+    }
+    if (!profileRow && phoneVariants.length > 0) {
+      const { data } = await supabaseAdmin
+        .from('profiles')
+        .select('id, phone_number, email')
+        .in('phone_number', phoneVariants)
+        .limit(1)
+        .maybeSingle();
+      if (data) profileRow = data as ProfileBridge;
+    }
+    if (!profileRow && cleanEmail) {
+      const { data } = await supabaseAdmin
+        .from('profiles')
+        .select('id, phone_number, email')
+        .ilike('email', cleanEmail)
+        .limit(1)
+        .maybeSingle();
+      if (data) profileRow = data as ProfileBridge;
+    }
+
+    if (profileRow) {
+      const bridgePhones = collectPhoneVariants(profileRow.phone_number);
+      const bridgeIds = new Set<string>();
+      if (profileRow.id?.trim()) bridgeIds.add(profileRow.id.trim());
+      for (const bp of bridgePhones) {
+        bridgeIds.add(deriveUserIdFromPhone(bp));
+        bridgeIds.add(`usr-${bp}`);
+      }
+      if (bridgeIds.size > 0) {
+        const { data } = await supabaseAdmin
+          .from('users_activity')
+          .select(selectCols)
+          .in('user_id', Array.from(bridgeIds))
+          .order('last_login_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (data) return { row: data as ActivityWalletRow };
+      }
+      if (bridgePhones.length > 0) {
+        const { data } = await supabaseAdmin
+          .from('users_activity')
+          .select(selectCols)
+          .in('phone_number', bridgePhones)
+          .order('last_login_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (data) return { row: data as ActivityWalletRow };
+      }
+      if (profileRow.email?.trim()) {
+        const { data } = await supabaseAdmin
+          .from('users_activity')
+          .select(selectCols)
+          .ilike('email', profileRow.email.trim().toLowerCase())
+          .order('last_login_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (data) return { row: data as ActivityWalletRow };
+      }
+    }
+
+    return { row: null };
+  } catch (err) {
+    return {
+      row: null,
+      error: err instanceof Error ? err.message : 'Customer lookup failed',
+    };
+  }
+}
+
+async function adjustUserWalletOnServer(params: {
+  userId?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+  userName?: string | null;
+  deltaMmk: number;
+}): Promise<{
+  ok: boolean;
+  previousBalance?: number;
+  newBalance?: number;
+  actualDelta?: number;
+  matchedRow?: ActivityWalletRow;
+  error?: string;
+}> {
+  const userId = params.userId?.trim() || null;
+  const cleanPhone = params.userPhone ? normalizePhone(params.userPhone) : '';
+  const cleanEmail = params.userEmail ? params.userEmail.trim().toLowerCase() : '';
+  const delta = Math.round(Number(params.deltaMmk) || 0);
+  if (!Number.isFinite(delta) || delta === 0) {
+    return { ok: false, error: 'Wallet ပမာဏ မှန်ကန်စွာ ထည့်သွင်းပါ။' };
+  }
+  if (!userId && !cleanPhone && !cleanEmail) {
+    return {
+      ok: false,
+      error: 'Customer Email, Phone, သို့မဟုတ် User ID မရှိသဖြင့် Wallet ပြင်ဆင်၍မရပါ။',
+    };
+  }
+
+  try {
+    const lookup = await findCustomerActivityRow({
+      userId,
+      userPhone: cleanPhone || params.userPhone,
+      userEmail: cleanEmail,
+    });
+    if (lookup.error) {
+      return { ok: false, error: lookup.error };
+    }
+
+    const applyUpdate = async (row: ActivityWalletRow) => {
+      const currentBal = Math.max(0, Math.round(Number(row.wallet_balance) || 0));
+      if (delta < 0 && currentBal <= 0) {
+        return {
+          ok: false,
+          previousBalance: 0,
+          newBalance: 0,
+          actualDelta: 0,
+          matchedRow: row,
+          error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
+        };
+      }
+      const nextBal = Math.max(0, currentBal + delta);
+      const actualDelta = nextBal - currentBal;
+
+      const { data: updated, error: updErr } = await supabaseAdmin
         .from('users_activity')
         .update({ wallet_balance: nextBal })
-        .eq('user_id', userId);
-      return;
+        .eq('user_id', row.user_id)
+        .eq('wallet_balance', row.wallet_balance)
+        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+        .maybeSingle();
+
+      if (updErr) {
+        return { ok: false, error: updErr.message };
+      }
+
+      if (updated) {
+        return {
+          ok: true,
+          previousBalance: currentBal,
+          newBalance: nextBal,
+          actualDelta,
+          matchedRow: updated as ActivityWalletRow,
+        };
+      }
+
+      // Single retry on concurrent balance update
+      const { data: fresh, error: freshErr } = await supabaseAdmin
+        .from('users_activity')
+        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+        .eq('user_id', row.user_id)
+        .maybeSingle();
+      if (freshErr || !fresh) {
+        return {
+          ok: false,
+          error: freshErr?.message || 'Concurrent wallet update failed',
+        };
+      }
+      const freshRow = fresh as ActivityWalletRow;
+      const freshBal = Math.max(0, Math.round(Number(freshRow.wallet_balance) || 0));
+      if (delta < 0 && freshBal <= 0) {
+        return {
+          ok: false,
+          previousBalance: 0,
+          newBalance: 0,
+          actualDelta: 0,
+          matchedRow: freshRow,
+          error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
+        };
+      }
+      const retryNextBal = Math.max(0, freshBal + delta);
+      const { data: retryUpd, error: retryErr } = await supabaseAdmin
+        .from('users_activity')
+        .update({ wallet_balance: retryNextBal })
+        .eq('user_id', freshRow.user_id)
+        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+        .single();
+      if (retryErr) {
+        return { ok: false, error: retryErr.message };
+      }
+      return {
+        ok: true,
+        previousBalance: freshBal,
+        newBalance: retryNextBal,
+        actualDelta: retryNextBal - freshBal,
+        matchedRow: retryUpd as ActivityWalletRow,
+      };
+    };
+
+    if (lookup.row) {
+      return await applyUpdate(lookup.row);
     }
 
-    if (HAS_SERVICE_ROLE_KEY && row.user_phone) {
-      await supabaseAdmin.from('users_activity').insert({
-        user_id: userId,
-        account_name: row.user_name || 'Customer',
-        phone_number: row.user_phone,
-        email: row.user_email || null,
-        password_hash: 'supabase_auth_managed',
-        wallet_balance: amount,
-        last_login_at: new Date().toISOString(),
+    if (delta > 0 && HAS_SERVICE_ROLE_KEY && (userId || cleanPhone || cleanEmail)) {
+      const insertUserId =
+        userId ||
+        (cleanPhone
+          ? deriveUserIdFromPhone(cleanPhone)
+          : `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 12)}`);
+      const { data: inserted, error: insErr } = await supabaseAdmin
+        .from('users_activity')
+        .insert({
+          user_id: insertUserId,
+          account_name: params.userName?.trim() || 'Customer',
+          phone_number: cleanPhone || insertUserId,
+          email: cleanEmail || null,
+          password_hash: 'supabase_auth_managed',
+          wallet_balance: delta,
+          last_login_at: new Date().toISOString(),
+        })
+        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+        .single();
+
+      if (!insErr && inserted) {
+        return {
+          ok: true,
+          previousBalance: 0,
+          newBalance: delta,
+          actualDelta: delta,
+          matchedRow: inserted as ActivityWalletRow,
+        };
+      }
+
+      const retryLookup = await findCustomerActivityRow({
+        userId: insertUserId,
+        userPhone: cleanPhone,
+        userEmail: cleanEmail,
       });
+      if (retryLookup.row) {
+        return await applyUpdate(retryLookup.row);
+      }
+      return {
+        ok: false,
+        error: insErr?.message || 'Customer wallet insert failed',
+      };
     }
-  } catch {
-    // Non-fatal if users_activity is absent/restricted
+
+    return {
+      ok: false,
+      error: 'သက်ဆိုင်ရာ Customer Wallet အကောင့်ကို Supabase တွင် ရှာမတွေ့ပါ။',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Wallet balance update failed',
+    };
   }
+}
+
+async function creditUserWalletOnServer(
+  row: DbRechargeRow,
+): Promise<{ ok: boolean; error?: string }> {
+  const amount = Number(row.amount) || 0;
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: true };
+  return adjustUserWalletOnServer({
+    userId: row.user_id,
+    userPhone: row.user_phone,
+    userEmail: row.user_email,
+    userName: row.user_name,
+    deltaMmk: amount,
+  });
 }
 
 async function approveRechargeInDb(
@@ -907,7 +1337,22 @@ async function approveRechargeInDb(
 
     if (updated) {
       const row = updated as DbRechargeRow;
-      await creditUserWalletOnServer(row);
+      const walletRes = await creditUserWalletOnServer(row);
+      if (!walletRes.ok) {
+        await supabaseAdmin
+          .from('recharges')
+          .update({
+            status: existing?.status || 'စစ်ဆေးဆဲ',
+            reviewed_by: existing?.reviewed_by ?? null,
+            reviewed_at: existing?.reviewed_at ?? null,
+          })
+          .eq('id', row.id);
+        return {
+          row: null,
+          existing,
+          error: walletRes.error || 'Wallet credit failed',
+        };
+      }
       recentRechargePayloads.set(row.id, row);
       return { row, existing };
     }
@@ -1293,7 +1738,7 @@ async function ensureOrderRowInDb(params: {
     total_amount: params.payloadRow.total_amount,
     status: params.payloadRow.status || 'စစ်ဆေးဆဲ',
   };
-  if (params.orderCode) {
+  if (params.orderCode && params.orderCode !== '#...') {
     upsertData.order_code = params.orderCode;
   }
 
@@ -1368,49 +1813,38 @@ async function saveOrderTelegramMessage(
     if (!error) return;
   }
 
-  await supabaseAdmin
-    .rpc('telegram_set_order_message', {
+  try {
+    const rpcRes = await supabaseAdmin.rpc('telegram_set_order_message', {
       p_order_id: orderId,
       p_chat_id: chatId,
       p_message_id: messageId,
-    })
-    .then(async (res) => {
-      if (res.error) {
-        await supabaseAdmin
-          .from('orders')
-          .update({
-            telegram_chat_id: chatId,
-            telegram_message_id: messageId,
-          })
-          .eq('id', orderId);
-      }
     });
+    if (!rpcRes.error) return;
+  } catch {
+    // Fallback to direct update if RPC is unavailable
+  }
+
+  await supabaseAdmin
+    .from('orders')
+    .update({
+      telegram_chat_id: chatId,
+      telegram_message_id: messageId,
+    })
+    .eq('id', orderId);
 }
 
-async function refundOrderWalletOnServer(row: DbOrderRow): Promise<void> {
-  const userId = row.user_id?.trim() || null;
+async function refundOrderWalletOnServer(
+  row: DbOrderRow,
+): Promise<{ ok: boolean; error?: string }> {
   const amount = Number(row.total_amount) || 0;
-  if (!userId || !Number.isFinite(amount) || amount <= 0) return;
-
-  try {
-    const { data: userRow } = await supabaseAdmin
-      .from('users_activity')
-      .select('wallet_balance')
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (userRow) {
-      const nextBal =
-        (Number((userRow as { wallet_balance: number }).wallet_balance) || 0) +
-        amount;
-      await supabaseAdmin
-        .from('users_activity')
-        .update({ wallet_balance: nextBal })
-        .eq('user_id', userId);
-    }
-  } catch {
-    // Non-fatal if users_activity is restricted
-  }
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: true };
+  return adjustUserWalletOnServer({
+    userId: row.user_id,
+    userPhone: row.user_phone,
+    userEmail: row.user_email,
+    userName: row.user_name,
+    deltaMmk: amount,
+  });
 }
 
 function isStatusCheckConstraintError(
@@ -1677,7 +2111,23 @@ async function rejectOrderInDb(
 
     if (updated) {
       const row = updated as DbOrderRow;
-      await refundOrderWalletOnServer(row);
+      const refundRes = await refundOrderWalletOnServer(row);
+      if (!refundRes.ok) {
+        await supabaseAdmin
+          .from('orders')
+          .update({
+            status: existing?.status || 'စစ်ဆေးဆဲ',
+            admin_note: existing?.admin_note ?? null,
+            reviewed_by: existing?.reviewed_by ?? null,
+            reviewed_at: existing?.reviewed_at ?? null,
+          })
+          .eq('id', row.id);
+        return {
+          row: null,
+          existing,
+          error: refundRes.error || 'Wallet refund failed',
+        };
+      }
       recentOrderPayloads.set(row.id, row);
       return { row, existing };
     }
@@ -1794,15 +2244,52 @@ async function updateOrderNoteInDb(params: {
   return null;
 }
 
+async function resolveEntityForWalletDeduction(
+  kind: 'o' | 'r',
+  identifier: string,
+): Promise<{
+  code: string;
+  userId?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+  userName?: string | null;
+  orderRow?: DbOrderRow;
+  rechargeRow?: DbRechargeRow;
+} | null> {
+  if (kind === 'o') {
+    const order = await getOrderByIdentifier(identifier);
+    if (!order) return null;
+    return {
+      code: order.order_code,
+      userId: order.user_id,
+      userPhone: order.user_phone,
+      userEmail: order.user_email,
+      userName: order.user_name,
+      orderRow: order,
+    };
+  }
+  const recharge = await getRechargeByIdentifier(identifier);
+  if (!recharge) return null;
+  return {
+    code: recharge.recharge_code,
+    userId: recharge.user_id,
+    userPhone: recharge.user_phone,
+    userEmail: recharge.user_email,
+    userName: recharge.user_name,
+    rechargeRow: recharge,
+  };
+}
+
 export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const configuredChatId = TELEGRAM_CHAT_ID.trim();
+  if (!TELEGRAM_BOT_TOKEN || !configuredChatId) return;
 
   if (update.callback_query) {
     const cb = update.callback_query;
     const msg = cb.message;
-    const chatId = msg ? String(msg.chat.id) : '';
+    const chatId = msg ? String(msg.chat.id).trim() : '';
 
-    if (!msg || chatId !== String(TELEGRAM_CHAT_ID)) {
+    if (!msg || chatId !== configuredChatId) {
       await telegramApi('answerCallbackQuery', {
         callback_query_id: cb.id,
         text: 'Unauthorized Telegram chat.',
@@ -1811,252 +2298,581 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       return;
     }
 
-    const dataStr = cb.data || '';
-    const colonIdx = dataStr.indexOf(':');
-    const action = colonIdx > 0 ? dataStr.slice(0, colonIdx) : '';
-    const entityId = colonIdx > 0 ? dataStr.slice(colonIdx + 1) : '';
-    const allowedActions = new Set([
-      'rec_approve',
-      'rec_reject',
-      'ord_process',
-      'ord_approve',
-      'ord_reject',
-    ]);
-    if (!entityId || !allowedActions.has(action)) {
-      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id });
-      return;
-    }
+    try {
+      const dataStr = cb.data || '';
+      const firstColon = dataStr.indexOf(':');
+      const action = firstColon > 0 ? dataStr.slice(0, firstColon) : '';
+      const rest = firstColon > 0 ? dataStr.slice(firstColon + 1) : '';
+      const reviewer = formatReviewerName(cb.from);
+      const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
 
-    const reviewer = formatReviewerName(cb.from);
-    const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
-
-    if (action === 'rec_approve') {
-      const result = await approveRechargeInDb(
-        entityId,
-        reviewer,
-        chatId,
-        msg.message_id,
-      );
-
-      if (result.row) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: `✅ ${result.row.recharge_code} အတည်ပြုပြီး Wallet ထဲ ${formatMmkAmount(result.row.amount)} ထည့်သွင်းပြီးပါပြီ။`,
-        });
-        await editRechargeTelegramMessage(chatId, msg.message_id, result.row, hasPhoto);
-      } else {
-        const alertMsg = result.error
-          ? `Database Update Error: ${result.error}`
-          : result.existing
-            ? `${result.existing.recharge_code} သည် ${result.existing.status} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
-            : HAS_SERVICE_ROLE_KEY
-              ? 'Recharge record မတွေ့ရှိပါ။'
-              : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Status update မလုပ်နိုင်ပါ။';
-
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: alertMsg.slice(0, 195),
-          show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
-        });
-        if (result.existing) {
-          await editRechargeTelegramMessage(chatId, msg.message_id, result.existing, hasPhoto);
+      // Wallet deduct submenu / preset / custom / back callbacks
+      if (action === 'wdm_o' || action === 'wdm_r') {
+        const entityType = action === 'wdm_o' ? 'o' : 'r';
+        const entityId = rest.trim();
+        if (!entityId) {
+          await telegramApi('answerCallbackQuery', { callback_query_id: cb.id });
+          return;
         }
-      }
-      return;
-    }
-
-    if (action === 'rec_reject') {
-      const result = await rejectRechargeInDb(
-        entityId,
-        DEFAULT_REJECT_NOTE,
-        reviewer,
-        chatId,
-        msg.message_id,
-      );
-
-      if (result.row) {
+        await telegramApi('editMessageReplyMarkup', {
+          chat_id: chatId,
+          message_id: msg.message_id,
+          reply_markup: getWalletDeductKeyboard(entityType, entityId),
+        });
         await telegramApi('answerCallbackQuery', {
           callback_query_id: cb.id,
-          text: `❌ ${result.row.recharge_code} ငြင်းပယ်ပြီးပါပြီ။ မှတ်ချက်ရေးလိုပါက Reply ပြန်ပို့ပါ။`,
+          text: '💸 Customer Wallet မှ နှုတ်မည့် MMK ပမာဏကို ရွေးချယ်ပါ။',
         });
-        await editRechargeTelegramMessage(chatId, msg.message_id, result.row, hasPhoto);
+        return;
+      }
 
+      if (action === 'wdb_o' || action === 'wdb_r') {
+        const entityType = action === 'wdb_o' ? 'o' : 'r';
+        const entityId = rest.trim();
+        const target = entityId ? await resolveEntityForWalletDeduction(entityType, entityId) : null;
+        if (target?.orderRow) {
+          await telegramApi('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: msg.message_id,
+            reply_markup: getOrderInlineKeyboard(target.orderRow),
+          });
+        } else if (target?.rechargeRow) {
+          await telegramApi('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: msg.message_id,
+            reply_markup: getRechargeInlineKeyboard(target.rechargeRow),
+          });
+        } else {
+          await telegramApi('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: msg.message_id,
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '💸 ငွေနှုတ်မည်', callback_data: `wdm_${entityType}:${entityId}` }],
+              ],
+            },
+          });
+        }
+        await telegramApi('answerCallbackQuery', { callback_query_id: cb.id });
+        return;
+      }
+
+      if (action === 'wda_o' || action === 'wda_r') {
+        const entityType = action === 'wda_o' ? 'o' : 'r';
+        const secondColon = rest.indexOf(':');
+        const rawAmt = secondColon > 0 ? Number(rest.slice(0, secondColon)) : 0;
+        const entityId = secondColon > 0 ? rest.slice(secondColon + 1).trim() : '';
+        if (!entityId || !Number.isFinite(rawAmt) || rawAmt <= 0) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Invalid deduction amount.',
+            show_alert: true,
+          });
+          return;
+        }
+        const target = await resolveEntityForWalletDeduction(entityType, entityId);
+        if (!target) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Record not found in database.',
+            show_alert: true,
+          });
+          return;
+        }
+        const deductRes = await adjustUserWalletOnServer({
+          userId: target.userId,
+          userPhone: target.userPhone,
+          userEmail: target.userEmail,
+          userName: target.userName,
+          deltaMmk: -Math.round(rawAmt),
+        });
+        if (!deductRes.ok) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: (deductRes.error || 'Wallet deduction failed').slice(0, 195),
+            show_alert: true,
+          });
+          return;
+        }
+        const deductedAmt = Math.abs(deductRes.actualDelta || 0);
+        const newBal = deductRes.newBalance ?? 0;
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `✅ ${formatMmkAmount(deductedAmt)} နှုတ်ယူပြီး! လက်ကျန်: ${formatMmkAmount(newBal)}`,
+          show_alert: true,
+        });
+        if (target.orderRow) {
+          await telegramApi('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: msg.message_id,
+            reply_markup: getOrderInlineKeyboard(target.orderRow),
+          });
+        } else if (target.rechargeRow) {
+          await telegramApi('editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: msg.message_id,
+            reply_markup: getRechargeInlineKeyboard(target.rechargeRow),
+          });
+        }
+        const custLabel =
+          deductRes.matchedRow?.account_name ||
+          target.userName ||
+          target.userPhone ||
+          target.userEmail ||
+          'Customer';
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `💸 <b>Wallet ငွေနှုတ်ယူပြီးပါပြီ (Silent)</b>\n🆔 <b>Ref:</b> <code>${escapeHtml(target.code)}</code>\n👤 <b>Customer:</b> ${escapeHtml(custLabel)}${deductRes.matchedRow?.phone_number ? ` (<code>${escapeHtml(deductRes.matchedRow.phone_number)}</code>)` : ''}\n➖ <b>Deducted:</b> <b>-${escapeHtml(formatMmkAmount(deductedAmt))}</b>\n💰 <b>Balance:</b> ${escapeHtml(formatMmkAmount(deductRes.previousBalance || 0))} → <b>${escapeHtml(formatMmkAmount(newBal))}</b>\n👮 <b>By:</b> ${escapeHtml(reviewer)}`,
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+
+      if (action === 'wdc_o' || action === 'wdc_r') {
+        const entityType = action === 'wdc_o' ? 'o' : 'r';
+        const entityId = rest.trim();
+        const target = entityId ? await resolveEntityForWalletDeduction(entityType, entityId) : null;
+        if (!target) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Record not found in database.',
+            show_alert: true,
+          });
+          return;
+        }
+        const lookup = await findCustomerActivityRow({
+          userId: target.userId,
+          userPhone: target.userPhone,
+          userEmail: target.userEmail,
+        });
+        const balText = lookup.row
+          ? formatMmkAmount(lookup.row.wallet_balance)
+          : 'Unknown';
+        const tag = entityType === 'o' ? `WDED_O:${entityId}` : `WDED_R:${entityId}`;
         const promptRes = await telegramApi<TelegramMessage>('sendMessage', {
           chat_id: chatId,
           reply_to_message_id: msg.message_id,
-          text: `❌ <b>${escapeHtml(result.row.recharge_code)}</b> ကို ငြင်းပယ်ပြီးပါပြီ။\n💬 Customer ထံပြမည့် Admin မှတ်ချက် (အကြောင်းပြချက်) ရေးလိုပါက <b>ဤစာ</b> (သို့မဟုတ် ပြေစာပုံ) ကို Reply ပြန်၍ ရေးပို့ပါ။\n<code>[REF:${escapeHtml(result.row.id)}]</code>`,
+          text: `💸 <b>Custom Wallet Deduction — ${escapeHtml(target.code)}</b>\n💰 လက်ရှိ Wallet လက်ကျန်: <b>${escapeHtml(balText)}</b>\n✏️ နှုတ်ယူလိုသော MMK ပမာဏ (ဥပမာ <code>500</code> သို့မဟုတ် <code>1500</code>) ကို <b>ဤစာ</b> ကို Reply ပြန်၍ ပို့ပါ။\n<code>[${escapeHtml(tag)}]</code>`,
           parse_mode: 'HTML',
           reply_markup: {
             force_reply: true,
             selective: true,
           },
         });
-
         if (promptRes.ok && promptRes.result?.message_id) {
-          promptMessageToRechargeId.set(promptRes.result.message_id, result.row.id);
+          promptMessageToDeductTarget.set(promptRes.result.message_id, {
+            kind: entityType === 'o' ? 'order' : 'recharge',
+            id: entityId,
+          });
         }
-      } else {
-        const alertMsg = result.error
-          ? `Database Update Error: ${result.error}`
-          : result.existing
-            ? `${result.existing.recharge_code} သည် ${result.existing.status} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
-            : HAS_SERVICE_ROLE_KEY
-              ? 'Recharge record မတွေ့ရှိပါ။'
-              : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Status update မလုပ်နိုင်ပါ။';
-
         await telegramApi('answerCallbackQuery', {
           callback_query_id: cb.id,
-          text: alertMsg.slice(0, 195),
-          show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          text: 'နှုတ်ယူလိုသော MMK ပမာဏကို Reply ပြန်ပို့ပေးပါ။',
         });
-        if (result.existing) {
-          await editRechargeTelegramMessage(chatId, msg.message_id, result.existing, hasPhoto);
-        }
+        return;
       }
-      return;
-    }
 
-    if (action === 'ord_process') {
-      const result = await processOrderInDb(
-        entityId,
-        reviewer,
-        chatId,
-        msg.message_id,
-      );
-
-      if (result.row) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: `⚙️ Order ${result.row.order_code} ကို လုပ်ဆောင်နေပါသည် အဖြစ် ပြောင်းလဲလိုက်ပါပြီ။`,
-        });
-        await editOrderTelegramMessage(chatId, msg.message_id, result.row);
-      } else {
-        const existingStatusLabel = result.existing
-          ? getEffectiveOrderStatus(result.existing)
-          : '';
-        const alertMsg = result.error
-          ? `Database Update Error: ${result.error}`
-          : result.existing
-            ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
-            : HAS_SERVICE_ROLE_KEY
-              ? 'Order record မတွေ့ရှိပါ။'
-              : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
-
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: alertMsg.slice(0, 195),
-          show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
-        });
-        if (result.existing) {
-          await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
-        }
+      const entityId = rest;
+      const allowedActions = new Set([
+        'rec_approve',
+        'rec_reject',
+        'ord_process',
+        'ord_approve',
+        'ord_complete',
+        'ord_reject',
+      ]);
+      if (!entityId || !allowedActions.has(action)) {
+        await telegramApi('answerCallbackQuery', { callback_query_id: cb.id });
+        return;
       }
-      return;
-    }
 
-    if (action === 'ord_approve') {
-      const result = await approveOrderInDb(
-        entityId,
-        reviewer,
-        chatId,
-        msg.message_id,
-      );
+      if (action === 'rec_approve') {
+        const result = await approveRechargeInDb(
+          entityId,
+          reviewer,
+          chatId,
+          msg.message_id,
+        );
 
-      if (result.row) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: `✅ Order ${result.row.order_code} အတည်ပြုပြီးပါပြီ။`,
-        });
-        await editOrderTelegramMessage(chatId, msg.message_id, result.row);
-      } else {
-        const existingStatusLabel = result.existing
-          ? getEffectiveOrderStatus(result.existing)
-          : '';
-        const alertMsg = result.error
-          ? `Database Update Error: ${result.error}`
-          : result.existing
-            ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
-            : HAS_SERVICE_ROLE_KEY
-              ? 'Order record မတွေ့ရှိပါ။'
-              : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
+        if (result.row) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: `✅ ${result.row.recharge_code} ပြီးစီးပါပြီ! Wallet ထဲ ${formatMmkAmount(result.row.amount)} ထည့်သွင်းပြီးပါပြီ။`,
+          });
+          await editRechargeTelegramMessage(chatId, msg.message_id, result.row, hasPhoto);
+        } else {
+          const alertMsg = result.error
+            ? `Database Update Error: ${result.error}`
+            : result.existing
+              ? `${result.existing.recharge_code} သည် ${result.existing.status} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
+              : HAS_SERVICE_ROLE_KEY
+                ? 'Recharge record မတွေ့ရှိပါ။'
+                : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Status update မလုပ်နိုင်ပါ။';
 
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: alertMsg.slice(0, 195),
-          show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
-        });
-        if (result.existing) {
-          await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: alertMsg.slice(0, 195),
+            show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          });
+          if (result.existing) {
+            await editRechargeTelegramMessage(chatId, msg.message_id, result.existing, hasPhoto);
+          }
         }
+        return;
       }
-      return;
-    }
 
-    if (action === 'ord_reject') {
-      const result = await rejectOrderInDb(
-        entityId,
-        DEFAULT_ORDER_REJECT_NOTE,
-        reviewer,
-        chatId,
-        msg.message_id,
-      );
+      if (action === 'rec_reject') {
+        const result = await rejectRechargeInDb(
+          entityId,
+          DEFAULT_REJECT_NOTE,
+          reviewer,
+          chatId,
+          msg.message_id,
+        );
 
-      if (result.row) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: `❌ Order ${result.row.order_code} ပယ်ဖျက်ပြီး Wallet ငွေပြန်အမ်းပြီးပါပြီ။`,
-        });
-        await editOrderTelegramMessage(chatId, msg.message_id, result.row);
+        if (result.row) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: `❌ ${result.row.recharge_code} ငြင်းပယ်ပြီးပါပြီ။ မှတ်ချက်ရေးလိုပါက Reply ပြန်ပို့ပါ။`,
+          });
+          await editRechargeTelegramMessage(chatId, msg.message_id, result.row, hasPhoto);
 
-        const promptRes = await telegramApi<TelegramMessage>('sendMessage', {
-          chat_id: chatId,
-          reply_to_message_id: msg.message_id,
-          text: `❌ <b>${escapeHtml(result.row.order_code)}</b> ကို ပယ်ဖျက်ပြီး Wallet ငွေပြန်အမ်းပြီးပါပြီ။\n💬 Customer ထံပြမည့် Admin မှတ်ချက် ရေးလိုပါက <b>ဤစာ</b> ကို Reply ပြန်၍ ရေးပို့ပါ။\n<code>[ORD:${escapeHtml(result.row.id)}]</code>`,
-          parse_mode: 'HTML',
-          reply_markup: {
-            force_reply: true,
-            selective: true,
-          },
-        });
+          const promptRes = await telegramApi<TelegramMessage>('sendMessage', {
+            chat_id: chatId,
+            reply_to_message_id: msg.message_id,
+            text: `❌ <b>${escapeHtml(result.row.recharge_code)}</b> ကို ငြင်းပယ်ပြီးပါပြီ။\n💬 Customer ထံပြမည့် Admin မှတ်ချက် (အကြောင်းပြချက်) ရေးလိုပါက <b>ဤစာ</b> (သို့မဟုတ် ပြေစာပုံ) ကို Reply ပြန်၍ ရေးပို့ပါ။\n<code>[REF:${escapeHtml(result.row.id)}]</code>`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              force_reply: true,
+              selective: true,
+            },
+          });
 
-        if (promptRes.ok && promptRes.result?.message_id) {
-          promptMessageToOrderId.set(promptRes.result.message_id, result.row.id);
+          if (promptRes.ok && promptRes.result?.message_id) {
+            promptMessageToRechargeId.set(promptRes.result.message_id, result.row.id);
+          }
+        } else {
+          const alertMsg = result.error
+            ? `Database Update Error: ${result.error}`
+            : result.existing
+              ? `${result.existing.recharge_code} သည် ${result.existing.status} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
+              : HAS_SERVICE_ROLE_KEY
+                ? 'Recharge record မတွေ့ရှိပါ။'
+                : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Status update မလုပ်နိုင်ပါ။';
+
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: alertMsg.slice(0, 195),
+            show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          });
+          if (result.existing) {
+            await editRechargeTelegramMessage(chatId, msg.message_id, result.existing, hasPhoto);
+          }
         }
-      } else {
-        const existingStatusLabel = result.existing
-          ? getEffectiveOrderStatus(result.existing)
-          : '';
-        const alertMsg = result.error
-          ? `Database Update Error: ${result.error}`
-          : result.existing
-            ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
-            : HAS_SERVICE_ROLE_KEY
-              ? 'Order record မတွေ့ရှိပါ။'
-              : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
-
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: alertMsg.slice(0, 195),
-          show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
-        });
-        if (result.existing) {
-          await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
-        }
+        return;
       }
+
+      if (action === 'ord_process') {
+        const result = await processOrderInDb(
+          entityId,
+          reviewer,
+          chatId,
+          msg.message_id,
+        );
+
+        if (result.row) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: `⚙️ Order ${result.row.order_code} ကို လုပ်ဆောင်နေပါသည် အဖြစ် ပြောင်းလဲလိုက်ပါပြီ။`,
+          });
+          await editOrderTelegramMessage(chatId, msg.message_id, result.row);
+        } else {
+          const existingStatusLabel = result.existing
+            ? getEffectiveOrderStatus(result.existing)
+            : '';
+          const alertMsg = result.error
+            ? `Database Update Error: ${result.error}`
+            : result.existing
+              ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
+              : HAS_SERVICE_ROLE_KEY
+                ? 'Order record မတွေ့ရှိပါ။'
+                : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
+
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: alertMsg.slice(0, 195),
+            show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          });
+          if (result.existing) {
+            await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
+          }
+        }
+        return;
+      }
+
+      if (action === 'ord_approve' || action === 'ord_complete') {
+        const result = await approveOrderInDb(
+          entityId,
+          reviewer,
+          chatId,
+          msg.message_id,
+        );
+
+        if (result.row) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: `✅ Order ${result.row.order_code} ပြီးစီးပါပြီ။`,
+          });
+          await editOrderTelegramMessage(chatId, msg.message_id, result.row);
+        } else {
+          const existingStatusLabel = result.existing
+            ? getEffectiveOrderStatus(result.existing) === 'အတည်ပြုပြီး'
+              ? 'ပြီးစီးပါပြီ'
+              : getEffectiveOrderStatus(result.existing)
+            : '';
+          const alertMsg = result.error
+            ? `Database Update Error: ${result.error}`
+            : result.existing
+              ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
+              : HAS_SERVICE_ROLE_KEY
+                ? 'Order record မတွေ့ရှိပါ။'
+                : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
+
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: alertMsg.slice(0, 195),
+            show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          });
+          if (result.existing) {
+            await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
+          }
+        }
+        return;
+      }
+
+      if (action === 'ord_reject') {
+        const result = await rejectOrderInDb(
+          entityId,
+          DEFAULT_ORDER_REJECT_NOTE,
+          reviewer,
+          chatId,
+          msg.message_id,
+        );
+
+        if (result.row) {
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: `❌ Order ${result.row.order_code} ပယ်ဖျက်ပြီး Wallet ငွေပြန်အမ်းပြီးပါပြီ။`,
+          });
+          await editOrderTelegramMessage(chatId, msg.message_id, result.row);
+
+          const promptRes = await telegramApi<TelegramMessage>('sendMessage', {
+            chat_id: chatId,
+            reply_to_message_id: msg.message_id,
+            text: `❌ <b>${escapeHtml(result.row.order_code)}</b> ကို ပယ်ဖျက်ပြီး Wallet ငွေပြန်အမ်းပြီးပါပြီ။\n💬 Customer ထံပြမည့် Admin မှတ်ချက် ရေးလိုပါက <b>ဤစာ</b> ကို Reply ပြန်၍ ရေးပို့ပါ။\n<code>[ORD:${escapeHtml(result.row.id)}]</code>`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              force_reply: true,
+              selective: true,
+            },
+          });
+
+          if (promptRes.ok && promptRes.result?.message_id) {
+            promptMessageToOrderId.set(promptRes.result.message_id, result.row.id);
+          }
+        } else {
+          const existingStatusLabel = result.existing
+            ? getEffectiveOrderStatus(result.existing)
+            : '';
+          const alertMsg = result.error
+            ? `Database Update Error: ${result.error}`
+            : result.existing
+              ? `Order ${result.existing.order_code} သည် ${existingStatusLabel} ဖြစ်နေပြီးသား ဖြစ်ပါသည်။`
+              : HAS_SERVICE_ROLE_KEY
+                ? 'Order record မတွေ့ရှိပါ။'
+                : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Order update မလုပ်နိုင်ပါ။';
+
+          await telegramApi('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: alertMsg.slice(0, 195),
+            show_alert: Boolean(result.error || !HAS_SERVICE_ROLE_KEY),
+          });
+          if (result.existing) {
+            await editOrderTelegramMessage(chatId, msg.message_id, result.existing);
+          }
+        }
+        return;
+      }
+    } catch (err) {
+      await telegramApi('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: (err instanceof Error ? err.message : 'Telegram action error').slice(0, 195),
+        show_alert: true,
+      }).catch(() => {});
       return;
     }
   }
 
   if (update.message) {
     const msg = update.message;
-    const chatId = String(msg.chat.id);
-    if (chatId !== String(TELEGRAM_CHAT_ID) || msg.from?.is_bot) return;
+    const chatId = String(msg.chat.id).trim();
+    if (chatId !== configuredChatId || msg.from?.is_bot) return;
 
     const noteText = msg.text?.trim();
+    if (!noteText) return;
+
+    // Direct Telegram Bot Commands: /deduct <email|phone|userId> <amount> & /balance <email|phone|userId>
+    const deductCmdMatch = noteText.match(/^\/deduct(?:@[a-zA-Z0-9_]+)?\s+(\S+)\s+([0-9,]+)$/i);
+    if (deductCmdMatch) {
+      const targetStr = deductCmdMatch[1].trim();
+      const amountNum = Math.round(Number(deductCmdMatch[2].replace(/,/g, '')));
+      if (!Number.isFinite(amountNum) || amountNum <= 0) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: '⚠️ နှုတ်ယူမည့် MMK ပမာဏ မှန်ကန်စွာ ထည့်ပါ (ဥပမာ: <code>/deduct 09123456789 500</code>)။',
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      const parsedTarget = parseTelegramTargetIdentifier(targetStr);
+      const deductRes = await adjustUserWalletOnServer({
+        userId: parsedTarget.userId,
+        userPhone: parsedTarget.userPhone,
+        userEmail: parsedTarget.userEmail,
+        deltaMmk: -amountNum,
+      });
+      if (!deductRes.ok) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `❌ <b>Wallet ငွေနှုတ်မရပါ:</b> ${escapeHtml(deductRes.error || 'Failed')}`,
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      const deductedAmt = Math.abs(deductRes.actualDelta || 0);
+      const newBal = deductRes.newBalance ?? 0;
+      const m = deductRes.matchedRow;
+      await telegramApi('sendMessage', {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: `💸 <b>Wallet ငွေနှုတ်ယူပြီးပါပြီ (Silent)</b>\n👤 <b>Customer:</b> ${escapeHtml(m?.account_name || 'Customer')}${m?.phone_number ? ` (<code>${escapeHtml(m.phone_number)}</code>)` : ''}${m?.email ? `\n📧 <b>Email:</b> <code>${escapeHtml(m.email)}</code>` : ''}\n➖ <b>Deducted:</b> <b>-${escapeHtml(formatMmkAmount(deductedAmt))}</b>\n💰 <b>Balance:</b> ${escapeHtml(formatMmkAmount(deductRes.previousBalance || 0))} → <b>${escapeHtml(formatMmkAmount(newBal))}</b>`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
+    if (/^\/deduct(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test(noteText)) {
+      await telegramApi('sendMessage', {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: 'ℹ️ <b>Usage:</b> <code>/deduct &lt;email|phone|userId&gt; &lt;amount&gt;</code>\nဥပမာ:\n• <code>/deduct 09123456789 500</code>\n• <code>/deduct user@gmail.com 1000</code>',
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
+    const balanceCmdMatch = noteText.match(/^\/balance(?:@[a-zA-Z0-9_]+)?\s+(\S+)$/i);
+    if (balanceCmdMatch) {
+      const parsedTarget = parseTelegramTargetIdentifier(balanceCmdMatch[1]);
+      const lookup = await findCustomerActivityRow(parsedTarget);
+      if (!lookup.row) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `❌ Customer <code>${escapeHtml(balanceCmdMatch[1])}</code> ကို ရှာမတွေ့ပါ။`,
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      const r = lookup.row;
+      await telegramApi('sendMessage', {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: `💰 <b>Customer Wallet Balance</b>\n👤 <b>Name:</b> ${escapeHtml(r.account_name || 'Customer')}\n📞 <b>Phone:</b> <code>${escapeHtml(r.phone_number || '-')}</code>${r.email ? `\n📧 <b>Email:</b> <code>${escapeHtml(r.email)}</code>` : ''}\n🆔 <b>UID:</b> <code>${escapeHtml(r.user_id)}</code>\n💵 <b>Balance:</b> <b>${escapeHtml(formatMmkAmount(r.wallet_balance))}</b>`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
     const replyTo = msg.reply_to_message;
-    if (!noteText || !replyTo) return;
+    if (!replyTo) return;
 
     const replyBody = replyTo.text || replyTo.caption || '';
+
+    // Check Custom Wallet Deduction force_reply prompt
+    const deductTagMatch = replyBody.match(/\[WDED_([OR]):([a-zA-Z0-9_-]+)\]/);
+    const mappedDeduct =
+      promptMessageToDeductTarget.get(replyTo.message_id) ||
+      (deductTagMatch
+        ? {
+            kind: (deductTagMatch[1] === 'O' ? 'order' : 'recharge') as
+              | 'order'
+              | 'recharge',
+            id: deductTagMatch[2],
+          }
+        : undefined);
+
+    if (mappedDeduct) {
+      const amountMatch = noteText.replace(/,/g, '').match(/\d+/);
+      const amountNum = amountMatch ? Math.round(Number(amountMatch[0])) : 0;
+      if (!Number.isFinite(amountNum) || amountNum <= 0) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: '⚠️ နှုတ်ယူမည့် MMK ပမာဏ (ဥပမာ 500 သို့မဟုတ် 1000) ကို ဂဏန်းဖြင့် ရေးပို့ပေးပါ။',
+        });
+        return;
+      }
+
+      const entityType = mappedDeduct.kind === 'order' ? 'o' : 'r';
+      const target = await resolveEntityForWalletDeduction(entityType, mappedDeduct.id);
+      if (!target) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: '❌ သက်ဆိုင်ရာ Order / Recharge ကို ရှာမတွေ့ပါ။',
+        });
+        return;
+      }
+
+      const deductRes = await adjustUserWalletOnServer({
+        userId: target.userId,
+        userPhone: target.userPhone,
+        userEmail: target.userEmail,
+        userName: target.userName,
+        deltaMmk: -amountNum,
+      });
+
+      if (!deductRes.ok) {
+        await telegramApi('sendMessage', {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `❌ <b>Wallet ငွေနှုတ်မရပါ:</b> ${escapeHtml(deductRes.error || 'Failed')}`,
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+
+      const deductedAmt = Math.abs(deductRes.actualDelta || 0);
+      const newBal = deductRes.newBalance ?? 0;
+      const custLabel =
+        deductRes.matchedRow?.account_name ||
+        target.userName ||
+        target.userPhone ||
+        target.userEmail ||
+        'Customer';
+      await telegramApi('sendMessage', {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: `💸 <b>Wallet ငွေနှုတ်ယူပြီးပါပြီ (Silent)</b>\n🆔 <b>Ref:</b> <code>${escapeHtml(target.code)}</code>\n👤 <b>Customer:</b> ${escapeHtml(custLabel)}${deductRes.matchedRow?.phone_number ? ` (<code>${escapeHtml(deductRes.matchedRow.phone_number)}</code>)` : ''}\n➖ <b>Deducted:</b> <b>-${escapeHtml(formatMmkAmount(deductedAmt))}</b>\n💰 <b>Balance:</b> ${escapeHtml(formatMmkAmount(deductRes.previousBalance || 0))} → <b>${escapeHtml(formatMmkAmount(newBal))}</b>\n👮 <b>By:</b> ${escapeHtml(formatReviewerName(msg.from))}`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
     const ordRefMatch = replyBody.match(/\[ORD:([a-zA-Z0-9_-]+)\]/);
     const mappedOrderId =
       promptMessageToOrderId.get(replyTo.message_id) || ordRefMatch?.[1];
@@ -2213,14 +3029,7 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
     }
 
     const captionHtml = buildRechargeMessageHtml(row);
-    const inlineKeyboard = {
-      inline_keyboard: [
-        [
-          { text: '✅ လက်ခံမည်', callback_data: `rec_approve:${row.id}` },
-          { text: '❌ ငြင်းပယ်မည်', callback_data: `rec_reject:${row.id}` },
-        ],
-      ],
-    };
+    const inlineKeyboard = getRechargeInlineKeyboard(row);
 
     let sendRes: TelegramApiResponse<TelegramMessage> | null = null;
     let fallbackToText = false;
@@ -2602,12 +3411,34 @@ export async function handleSpinWheelPlay(
 
     let todayApprovedDepositMmk = 0;
     if (spinSettings.depositRulesEnabled !== false) {
-      const { data: approvedRecharges } = await supabaseAdmin
+      const ownerClauses: string[] = [];
+      if (/^[a-zA-Z0-9_-]{2,120}$/.test(userId)) {
+        ownerClauses.push(`user_id.eq.${userId}`);
+      }
+      if (authoritativePhone && /^[0-9+]{5,20}$/.test(authoritativePhone)) {
+        ownerClauses.push(`user_phone.eq.${authoritativePhone}`);
+      }
+      if (
+        authoritativeEmail &&
+        /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(authoritativeEmail)
+      ) {
+        ownerClauses.push(`user_email.ilike.${authoritativeEmail}`);
+      }
+
+      const rechargeQuery = supabaseAdmin
         .from('recharges')
         .select('user_id, user_phone, user_email, amount, status, created_at, reviewed_at')
-        .in('status', ['အတည်ပြုပြီး', 'approved', 'completed'])
-        .order('created_at', { ascending: false })
-        .limit(300);
+        .in('status', ['အတည်ပြုပြီး', 'approved', 'completed']);
+
+      const { data: approvedRecharges } =
+        ownerClauses.length > 0
+          ? await rechargeQuery
+              .or(ownerClauses.join(','))
+              .order('created_at', { ascending: false })
+              .limit(200)
+          : await rechargeQuery
+              .order('created_at', { ascending: false })
+              .limit(500);
 
       if (Array.isArray(approvedRecharges)) {
         for (const rec of approvedRecharges as Array<{
@@ -2696,7 +3527,7 @@ export async function handleSpinWheelPlay(
       [userId]: { count: nextCount, lastAt: nowIso },
     };
 
-    await supabaseAdmin
+    const { error: settingsUpdateErr } = await supabaseAdmin
       .from('shop_settings')
       .update({
         support_contact: {
@@ -2708,6 +3539,16 @@ export async function handleSpinWheelPlay(
         },
       })
       .eq('id', 'default');
+
+    if (settingsUpdateErr) {
+      return {
+        statusCode: 500,
+        payload: {
+          ok: false,
+          error: `Spin count save error: ${settingsUpdateErr.message}`,
+        },
+      };
+    }
 
     const nextRemaining =
       eligibility.remainingSpinsToday !== null
@@ -2754,30 +3595,49 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
     };
   }
 
+  if (!HAS_SERVICE_ROLE_KEY) {
+    return {
+      statusCode: 503,
+      payload: {
+        ok: false,
+        serviceRoleConfigured: false,
+        error:
+          'Server environment is missing SUPABASE_SERVICE_ROLE_KEY. Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (or server secrets) so the Admin Dashboard can load all customers’ orders and recharges globally.',
+      },
+    };
+  }
+
   try {
-    const [ordersRes, rechargesRes, vipClaimsRes, bannedUsersRes, userWarningsRes] = await Promise.all([
+    const [
+      ordersRes,
+      rechargesRes,
+      vipClaimsRes,
+      bannedUsersRes,
+      userWarningsRes,
+      customerWalletsRes,
+    ] = await Promise.all([
       supabaseAdmin
         .from('orders')
         .select('*')
         .order('created_at', { ascending: false })
-        .limit(300),
+        .limit(500),
       supabaseAdmin
         .from('recharges')
         .select('*')
         .order('created_at', { ascending: false })
-        .limit(300),
+        .limit(500),
       supabaseAdmin
         .from('vip_claims')
         .select('*')
         .order('claimed_at', { ascending: false })
-        .limit(300),
+        .limit(500),
       Promise.resolve(
         supabaseAdmin
           .from('banned_users')
           .select('*')
           .eq('is_active', true)
           .order('created_at', { ascending: false })
-          .limit(300),
+          .limit(500),
       ).catch(() => ({ data: [], error: null })),
       Promise.resolve(
         supabaseAdmin
@@ -2785,6 +3645,13 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
           .select('*')
           .eq('is_active', true)
           .order('created_at', { ascending: false })
+          .limit(500),
+      ).catch(() => ({ data: [], error: null })),
+      Promise.resolve(
+        supabaseAdmin
+          .from('users_activity')
+          .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+          .order('last_login_at', { ascending: false })
           .limit(300),
       ).catch(() => ({ data: [], error: null })),
     ]);
@@ -2810,6 +3677,7 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
         vipClaims: !vipClaimsRes.error ? vipClaimsRes.data || [] : [],
         bannedUsers: !bannedUsersRes.error ? bannedUsersRes.data || [] : [],
         userWarnings: !userWarningsRes.error ? userWarningsRes.data || [] : [],
+        customerWallets: !customerWalletsRes.error ? customerWalletsRes.data || [] : [],
       },
     };
   } catch (err) {
@@ -2834,6 +3702,18 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
     return {
       statusCode: 401,
       payload: { ok: false, error: 'Unauthorized Admin PIN' },
+    };
+  }
+
+  if (!HAS_SERVICE_ROLE_KEY) {
+    return {
+      statusCode: 503,
+      payload: {
+        ok: false,
+        serviceRoleConfigured: false,
+        error:
+          'Server environment is missing SUPABASE_SERVICE_ROLE_KEY. Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (or server secrets) so admin actions can execute securely via service_role.',
+      },
     };
   }
 
@@ -2947,12 +3827,82 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
     }
 
     if (action === 'reset_vip_claim' && targetId) {
-      await supabaseAdmin.from('vip_claims').delete().eq('id', targetId);
+      const { error: delErr } = await supabaseAdmin
+        .from('vip_claims')
+        .delete()
+        .eq('id', targetId);
+      if (delErr) {
+        return {
+          statusCode: 500,
+          payload: { ok: false, error: delErr.message || 'Failed to reset VIP claim' },
+        };
+      }
+      // Clean legacy fallback copy in shop_settings.support_contact if present
+      try {
+        const { data: settingsRow } = await supabaseAdmin
+          .from('shop_settings')
+          .select('support_contact')
+          .eq('id', 'default')
+          .maybeSingle();
+        const sc =
+          settingsRow?.support_contact &&
+          typeof settingsRow.support_contact === 'object' &&
+          !Array.isArray(settingsRow.support_contact)
+            ? (settingsRow.support_contact as Record<string, unknown>)
+            : null;
+        if (sc && Array.isArray(sc.vipClaimsFallback)) {
+          const nextList = sc.vipClaimsFallback.filter(
+            (c) => !(c && typeof c === 'object' && (c as { id?: unknown }).id === targetId),
+          );
+          await supabaseAdmin
+            .from('shop_settings')
+            .update({
+              support_contact: { ...sc, vipClaimsFallback: nextList },
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', 'default');
+        }
+      } catch {
+        // Non-fatal fallback cleanup
+      }
       return { statusCode: 200, payload: { ok: true } };
     }
 
     if (action === 'reset_all_vip_claims') {
-      await supabaseAdmin.from('vip_claims').delete().neq('id', '');
+      const { error: delErr } = await supabaseAdmin
+        .from('vip_claims')
+        .delete()
+        .neq('id', '');
+      if (delErr) {
+        return {
+          statusCode: 500,
+          payload: { ok: false, error: delErr.message || 'Failed to reset VIP claims' },
+        };
+      }
+      try {
+        const { data: settingsRow } = await supabaseAdmin
+          .from('shop_settings')
+          .select('support_contact')
+          .eq('id', 'default')
+          .maybeSingle();
+        const sc =
+          settingsRow?.support_contact &&
+          typeof settingsRow.support_contact === 'object' &&
+          !Array.isArray(settingsRow.support_contact)
+            ? (settingsRow.support_contact as Record<string, unknown>)
+            : null;
+        if (sc && Array.isArray(sc.vipClaimsFallback) && sc.vipClaimsFallback.length > 0) {
+          await supabaseAdmin
+            .from('shop_settings')
+            .update({
+              support_contact: { ...sc, vipClaimsFallback: [] },
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', 'default');
+        }
+      } catch {
+        // Non-fatal fallback cleanup
+      }
       return { statusCode: 200, payload: { ok: true } };
     }
 
@@ -3123,6 +4073,207 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       return { statusCode: 200, payload: { ok: true, row: updated } };
     }
 
+    if (action === 'deduct_wallet') {
+      const dedUserId = normalizeTextField(body.userId, 120);
+      const rawEmail = normalizeTextField(body.email, 160);
+      const dedEmail = rawEmail ? rawEmail.toLowerCase() : null;
+      const rawPhone = normalizeTextField(body.phone, 40);
+      const dedPhone = rawPhone ? normalizePhone(rawPhone) : null;
+      const dedUserName = normalizeTextField(body.userName, 120);
+      const rawAmount = Math.round(Number(body.amount));
+
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'နှုတ်ယူမည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။',
+          },
+        };
+      }
+
+      if (!dedUserId && !dedEmail && !dedPhone) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'Customer Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပါ။',
+          },
+        };
+      }
+
+      const deductRes = await adjustUserWalletOnServer({
+        userId: dedUserId,
+        userPhone: dedPhone || rawPhone,
+        userEmail: dedEmail,
+        userName: dedUserName,
+        deltaMmk: -rawAmount,
+      });
+
+      if (!deductRes.ok) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: deductRes.error || 'Wallet balance deduction failed',
+          },
+        };
+      }
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          previousBalance: deductRes.previousBalance ?? 0,
+          newBalance: deductRes.newBalance ?? 0,
+          actualDeducted: Math.abs(deductRes.actualDelta ?? 0),
+          customerWallet: deductRes.matchedRow || null,
+        },
+      };
+    }
+
+    if (action === 'get_telegram_status') {
+      const originRaw = normalizeTextField(body.origin, 300);
+      let expectedWebhookUrl: string | undefined;
+      if (originRaw) {
+        try {
+          const parsed = new URL(originRaw);
+          if (parsed.protocol === 'https:') {
+            expectedWebhookUrl = `${parsed.origin}/api/telegram/webhook`;
+          }
+        } catch {
+          // Ignore malformed origin
+        }
+      }
+
+      const configured = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+      if (!configured) {
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            telegramStatus: {
+              configured: false,
+              webhookUrl: '',
+              expectedWebhookUrl,
+              pendingUpdateCount: 0,
+              secretConfigured: Boolean(TELEGRAM_WEBHOOK_SECRET),
+              lastErrorMessage:
+                'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set on the server.',
+            },
+          },
+        };
+      }
+
+      const infoRes = await telegramApi<{
+        url?: string;
+        pending_update_count?: number;
+        last_error_message?: string;
+      }>('getWebhookInfo', {});
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          telegramStatus: {
+            configured: true,
+            webhookUrl: infoRes.result?.url || '',
+            expectedWebhookUrl,
+            pendingUpdateCount: Number(infoRes.result?.pending_update_count) || 0,
+            lastErrorMessage:
+              infoRes.result?.last_error_message ||
+              (!infoRes.ok ? infoRes.description : undefined),
+            secretConfigured: Boolean(TELEGRAM_WEBHOOK_SECRET),
+          },
+        },
+      };
+    }
+
+    if (action === 'sync_telegram_webhook') {
+      if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error:
+              'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not configured on the server.',
+          },
+        };
+      }
+
+      const originRaw = normalizeTextField(body.origin, 300);
+      if (!originRaw) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'Missing HTTPS site URL to register Telegram Webhook.',
+          },
+        };
+      }
+
+      let targetWebhookUrl = '';
+      try {
+        const parsed = new URL(originRaw);
+        if (parsed.protocol !== 'https:') {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              error:
+                'Telegram Webhook requires an HTTPS URL (please run Sync Webhook on your live HTTPS Vercel site).',
+            },
+          };
+        }
+        targetWebhookUrl = `${parsed.origin}/api/telegram/webhook`;
+      } catch {
+        return {
+          statusCode: 400,
+          payload: { ok: false, error: 'Invalid site origin URL.' },
+        };
+      }
+
+      const setPayload: Record<string, unknown> = {
+        url: targetWebhookUrl,
+        allowed_updates: ['callback_query', 'message'],
+      };
+      if (TELEGRAM_WEBHOOK_SECRET) {
+        setPayload.secret_token = TELEGRAM_WEBHOOK_SECRET;
+      }
+
+      const setRes = await telegramApi('setWebhook', setPayload);
+      if (!setRes.ok) {
+        return {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: setRes.description || 'Telegram setWebhook failed',
+          },
+        };
+      }
+
+      const infoRes = await telegramApi<{
+        url?: string;
+        pending_update_count?: number;
+        last_error_message?: string;
+      }>('getWebhookInfo', {});
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          telegramStatus: {
+            configured: true,
+            webhookUrl: infoRes.result?.url || targetWebhookUrl,
+            expectedWebhookUrl: targetWebhookUrl,
+            pendingUpdateCount: Number(infoRes.result?.pending_update_count) || 0,
+            lastErrorMessage: infoRes.result?.last_error_message || undefined,
+            secretConfigured: Boolean(TELEGRAM_WEBHOOK_SECRET),
+          },
+        },
+      };
+    }
+
     return {
       statusCode: 400,
       payload: { ok: false, error: 'Unsupported admin action' },
@@ -3133,6 +4284,287 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       payload: {
         ok: false,
         error: err instanceof Error ? err.message : 'Admin action failed',
+      },
+    };
+  }
+}
+
+function buildVerifiedOrClauses(params: {
+  userIdField?: string;
+  phoneField?: string;
+  emailField?: string;
+  userIds: string[];
+  phones: string[];
+  emails: string[];
+}): string | null {
+  const clauses: string[] = [];
+  if (params.userIdField) {
+    for (const uid of params.userIds) {
+      if (/^[a-zA-Z0-9_-]{2,120}$/.test(uid)) {
+        clauses.push(`${params.userIdField}.eq.${uid}`);
+      }
+    }
+  }
+  if (params.phoneField) {
+    for (const phone of params.phones) {
+      if (/^[0-9+]{5,20}$/.test(phone)) {
+        clauses.push(`${params.phoneField}.eq.${phone}`);
+      }
+    }
+  }
+  if (params.emailField) {
+    for (const email of params.emails) {
+      if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) {
+        clauses.push(`${params.emailField}.ilike.${email}`);
+      }
+    }
+  }
+  return clauses.length > 0 ? clauses.join(',') : null;
+}
+
+export async function handleCustomerHistory(authHeader: string): Promise<HandlerResult> {
+  if (!HAS_SERVICE_ROLE_KEY) {
+    return {
+      statusCode: 503,
+      payload: {
+        ok: false,
+        serviceRoleConfigured: false,
+        error: 'Service role is not configured on the server.',
+      },
+    };
+  }
+
+  const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+  if (!bearerMatch || !bearerMatch[1]?.trim()) {
+    return {
+      statusCode: 401,
+      payload: {
+        ok: false,
+        error: 'Authentication required to load customer history.',
+      },
+    };
+  }
+
+  const token = bearerMatch[1].trim();
+  const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+  if (authErr || !authData?.user) {
+    return {
+      statusCode: 401,
+      payload: {
+        ok: false,
+        error: 'Session expired or invalid. Please sign in again.',
+      },
+    };
+  }
+
+  try {
+    const authUser = authData.user;
+    const authUid = normalizeTextField(authUser.id, 120) || '';
+    const meta = (authUser.user_metadata || {}) as Record<string, unknown>;
+    const verifiedEmail =
+      normalizeTextField(authUser.email, 160)?.toLowerCase() ||
+      normalizeTextField(meta.email, 160)?.toLowerCase() ||
+      '';
+    const metaPhone = normalizePhone(
+      meta.normalized_phone ?? meta.phone_number ?? authUser.phone ?? '',
+    );
+
+    const [profileRes, resolvedActivity] = await Promise.all([
+      authUid
+        ? Promise.resolve(
+            supabaseAdmin
+              .from('profiles')
+              .select('id, name, phone_number, email')
+              .eq('id', authUid)
+              .maybeSingle(),
+          ).catch(() => ({ data: null, error: null }))
+        : Promise.resolve({ data: null, error: null }),
+      findCustomerActivityRow({
+        userId: authUid,
+        userPhone: metaPhone,
+        userEmail: verifiedEmail,
+      }),
+    ]);
+
+    const profileData =
+      !profileRes.error && profileRes.data
+        ? (profileRes.data as {
+            id?: string | null;
+            name?: string | null;
+            phone_number?: string | null;
+            email?: string | null;
+          })
+        : null;
+
+    let activityData: ActivityWalletRow | null = resolvedActivity.row;
+
+    const resolvedPhones = new Set<string>();
+    if (metaPhone) resolvedPhones.add(metaPhone);
+    const profilePhone = normalizePhone(profileData?.phone_number || '');
+    if (profilePhone) resolvedPhones.add(profilePhone);
+    const activityPhone = normalizePhone(activityData?.phone_number || '');
+    if (activityPhone) resolvedPhones.add(activityPhone);
+
+    const primaryPhone = metaPhone || profilePhone || activityPhone || '';
+    if (!activityData && primaryPhone) {
+      const retryAct = await findCustomerActivityRow({
+        userId: authUid,
+        userPhone: primaryPhone,
+        userEmail: profileData?.email || verifiedEmail,
+      });
+      if (retryAct.row) {
+        activityData = retryAct.row;
+        const extraPhone = normalizePhone(retryAct.row.phone_number || '');
+        if (extraPhone) resolvedPhones.add(extraPhone);
+      }
+    }
+
+    const resolvedUserIds = new Set<string>();
+    if (authUid) resolvedUserIds.add(authUid);
+    if (activityData?.user_id && /^[a-zA-Z0-9_-]{2,120}$/.test(activityData.user_id.trim())) {
+      resolvedUserIds.add(activityData.user_id.trim());
+    }
+    for (const p of resolvedPhones) {
+      resolvedUserIds.add(deriveUserIdFromPhone(p));
+      resolvedUserIds.add(`usr-${p}`);
+    }
+
+    const resolvedEmails = new Set<string>();
+    if (verifiedEmail) resolvedEmails.add(verifiedEmail);
+    if (profileData?.email && profileData.email.trim()) {
+      resolvedEmails.add(profileData.email.trim().toLowerCase());
+    }
+    if (activityData?.email && activityData.email.trim()) {
+      resolvedEmails.add(activityData.email.trim().toLowerCase());
+    }
+
+    const userIdList = Array.from(resolvedUserIds);
+    const phoneList = Array.from(resolvedPhones);
+    const emailList = Array.from(resolvedEmails);
+
+    const recordOrFilter = buildVerifiedOrClauses({
+      userIdField: 'user_id',
+      phoneField: 'user_phone',
+      emailField: 'user_email',
+      userIds: userIdList,
+      phones: phoneList,
+      emails: emailList,
+    });
+
+    const banWarnOrFilter = buildVerifiedOrClauses({
+      userIdField: 'user_id',
+      phoneField: 'phone',
+      emailField: 'email',
+      userIds: userIdList,
+      phones: phoneList,
+      emails: emailList,
+    });
+
+    if (!recordOrFilter) {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
+          orders: [],
+          recharges: [],
+          vipClaims: [],
+          banStatus: null,
+          warnings: [],
+          userWalletBalance:
+            typeof activityData?.wallet_balance === 'number'
+              ? activityData.wallet_balance
+              : undefined,
+          resolvedUserIds: userIdList,
+        },
+      };
+    }
+
+    const [ordersRes, rechargesRes, vipClaimsRes, bansRes, warningsRes] = await Promise.all([
+      supabaseAdmin
+        .from('orders')
+        .select('*')
+        .or(recordOrFilter)
+        .order('created_at', { ascending: false })
+        .limit(500),
+      supabaseAdmin
+        .from('recharges')
+        .select('*')
+        .or(recordOrFilter)
+        .order('created_at', { ascending: false })
+        .limit(500),
+      Promise.resolve(
+        supabaseAdmin
+          .from('vip_claims')
+          .select('*')
+          .or(recordOrFilter)
+          .order('claimed_at', { ascending: false })
+          .limit(200),
+      ).catch(() => ({ data: [], error: null })),
+      banWarnOrFilter
+        ? Promise.resolve(
+            supabaseAdmin
+              .from('banned_users')
+              .select('*')
+              .eq('is_active', true)
+              .or(banWarnOrFilter)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          ).catch(() => ({ data: null, error: null }))
+        : Promise.resolve({ data: null, error: null }),
+      banWarnOrFilter
+        ? Promise.resolve(
+            supabaseAdmin
+              .from('user_warnings')
+              .select('*')
+              .eq('is_active', true)
+              .or(banWarnOrFilter)
+              .order('warning_level', { ascending: false })
+              .order('created_at', { ascending: false })
+              .limit(20),
+          ).catch(() => ({ data: [], error: null }))
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    if (ordersRes.error || rechargesRes.error) {
+      return {
+        statusCode: 500,
+        payload: {
+          ok: false,
+          serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
+          error:
+            ordersRes.error?.message ||
+            rechargesRes.error?.message ||
+            'Failed to load customer history',
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
+        orders: ordersRes.data || [],
+        recharges: rechargesRes.data || [],
+        vipClaims: !vipClaimsRes.error ? vipClaimsRes.data || [] : [],
+        banStatus: !bansRes.error && bansRes.data ? bansRes.data : null,
+        warnings: !warningsRes.error ? warningsRes.data || [] : [],
+        userWalletBalance:
+          typeof activityData?.wallet_balance === 'number'
+            ? activityData.wallet_balance
+            : undefined,
+        resolvedUserIds: userIdList,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
+        error: err instanceof Error ? err.message : 'Customer history fetch failed',
       },
     };
   }

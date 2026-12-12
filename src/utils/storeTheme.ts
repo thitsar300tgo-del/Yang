@@ -1,4 +1,4 @@
-import type { BackgroundThemeOption } from '../types/store';
+import type { BackgroundThemeOption } from '../types/store.js';
 
 export const DEFAULT_CLASSIC_THEME_HEX = '#FDF8EE';
 

@@ -6,13 +6,21 @@ export type OrderStatus =
   | 'စစ်ဆေးဆဲ'
   | 'လုပ်ဆောင်နေပါသည်'
   | 'အတည်ပြုပြီး'
+  | 'ပြီးစီးပါပြီ'
   | 'ပယ်ဖျက်ပြီး';
 
 export type OrderFilter =
   | 'အားလုံး'
   | 'စစ်ဆေးဆဲ'
   | 'လုပ်ဆောင်နေပါသည်'
-  | 'အတည်ပြုပြီး';
+  | 'အတည်ပြုပြီး'
+  | 'ပယ်ဖျက်ပြီး';
+
+export type RechargeFilter =
+  | 'အားလုံး'
+  | 'စစ်ဆေးဆဲ'
+  | 'အတည်ပြုပြီး'
+  | 'ပယ်ဖျက်ပြီး';
 
 export type OrdersSubView = 'orders' | 'messages';
 
@@ -300,6 +308,24 @@ export interface UserWarningRecord {
   createdAt: string;
   createdAtIso?: string;
   updatedAt?: string;
+}
+
+export interface CustomerWalletRecord {
+  userId: string;
+  userName?: string;
+  userPhone?: string;
+  userEmail?: string;
+  walletBalance: number;
+  lastLoginAt?: string;
+}
+
+export interface TelegramWebhookStatus {
+  configured: boolean;
+  webhookUrl: string;
+  expectedWebhookUrl?: string;
+  pendingUpdateCount: number;
+  lastErrorMessage?: string;
+  secretConfigured: boolean;
 }
 
 export interface ToastItem {

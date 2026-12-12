@@ -8,8 +8,6 @@ import {
 } from '../data/catalog';
 import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
 import {
-  approveCloudOrder,
-  approveCloudRecharge,
   claimCloudVipBonus,
   createCloudOrder,
   createCloudRecharge,
@@ -20,10 +18,6 @@ import {
   notifyTelegramRecharge,
   performAdminCloudAction,
   playCloudSpinWheel,
-  rejectCloudOrder,
-  rejectCloudRecharge,
-  resetAllCloudVipClaims,
-  resetCloudVipClaim,
   syncShopSettingsToCloud,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
@@ -34,6 +28,7 @@ import {
 } from '../utils/inboxMessages';
 import type {
   BannedUserRecord,
+  CustomerWalletRecord,
   GameItem,
   GamePackage,
   InboxMessage,
@@ -46,6 +41,7 @@ import type {
   ShopSettings,
   SpinWheelSegment,
   SpinWheelSettings,
+  TelegramWebhookStatus,
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
@@ -215,6 +211,78 @@ function writeStorage<T>(key: string, value: T): void {
   }
 }
 
+function filterMessagesForAccount(
+  list: InboxMessage[],
+  activeUser: UserAccount | null,
+): InboxMessage[] {
+  return (Array.isArray(list) ? list : []).filter((msg) => {
+    if (!msg) return false;
+    if (msg.kind === 'system') {
+      return (
+        msg.id.startsWith('msg-welcome') ||
+        (activeUser ? msg.userId === activeUser.userId : false)
+      );
+    }
+    if (!activeUser) {
+      return !isSupabaseConfigured && !msg.userId;
+    }
+    return msg.userId === activeUser.userId;
+  });
+}
+
+function writeScopedArrayStorage<
+  T extends { userId?: string; userPhone?: string; userEmail?: string; id?: string },
+>(key: string, items: T[], activeUser: UserAccount | null): void {
+  if (isSupabaseConfigured) {
+    if (!activeUser) return;
+    writeStorage(key, items);
+    return;
+  }
+  const existing = readArrayStorage<T>(key, []);
+  const otherUsersItems = activeUser
+    ? existing.filter((item) => item && !belongsToUser(item, activeUser))
+    : existing.filter((item) => item && Boolean(item.userId || item.userPhone || item.userEmail));
+  const merged = [...items, ...otherUsersItems];
+  const seenIds = new Set<string>();
+  const deduped = merged.filter((item) => {
+    if (!item) return false;
+    if (!item.id) return true;
+    if (seenIds.has(item.id)) return false;
+    seenIds.add(item.id);
+    return true;
+  });
+  writeStorage(key, deduped);
+}
+
+function writeScopedMessagesStorage(
+  items: InboxMessage[],
+  activeUser: UserAccount | null,
+): void {
+  if (isSupabaseConfigured) {
+    if (!activeUser) return;
+    writeStorage(STORAGE_KEYS.messages, items);
+    return;
+  }
+  const existing = readArrayStorage<InboxMessage>(STORAGE_KEYS.messages, []);
+  const otherUsersMessages = existing.filter((msg) => {
+    if (!msg || msg.id.startsWith('msg-welcome')) return false;
+    if (activeUser) {
+      return Boolean(msg.userId && msg.userId !== activeUser.userId);
+    }
+    return Boolean(msg.userId);
+  });
+  const merged = [...items, ...otherUsersMessages];
+  const seenIds = new Set<string>();
+  const deduped = merged.filter((msg) => {
+    if (!msg) return false;
+    if (!msg.id) return true;
+    if (seenIds.has(msg.id)) return false;
+    seenIds.add(msg.id);
+    return true;
+  });
+  writeStorage(STORAGE_KEYS.messages, deduped);
+}
+
 function formatNow(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -277,14 +345,7 @@ export function useStoreState() {
       STORAGE_KEYS.messages,
       INITIAL_INBOX_MESSAGES,
     );
-    return stored.filter((msg) => {
-      if (!msg) return false;
-      if (msg.kind === 'system') {
-        return !msg.userId || (user ? msg.userId === user.userId : false);
-      }
-      if (!user) return false;
-      return !msg.userId || msg.userId === user.userId;
-    });
+    return filterMessagesForAccount(stored, user);
   });
   const [orderCounter, setOrderCounter] = useState<number>(() =>
     readNumberStorage(STORAGE_KEYS.orderCounter, 0),
@@ -328,6 +389,9 @@ export function useStoreState() {
   const [adminOrders, setAdminOrders] = useState<OrderRecord[]>([]);
   const [adminRecharges, setAdminRecharges] = useState<RechargeRecord[]>([]);
   const [adminVipClaims, setAdminVipClaims] = useState<VipClaimRecord[]>([]);
+  const [adminSyncError, setAdminSyncError] = useState<string | null>(null);
+  const [adminServiceRoleConfigured, setAdminServiceRoleConfigured] = useState(true);
+  const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
   const [adminBannedUsers, setAdminBannedUsers] = useState<BannedUserRecord[]>(() =>
     isSupabaseConfigured
       ? []
@@ -350,6 +414,7 @@ export function useStoreState() {
           (w) => w && w.isActive,
         ),
   );
+  const [adminCustomerWallets, setAdminCustomerWallets] = useState<CustomerWalletRecord[]>([]);
   const [userWarnings, setUserWarnings] = useState<UserWarningRecord[]>(() =>
     !isSupabaseConfigured && user
       ? filterActiveWarningsForUser(
@@ -413,8 +478,10 @@ export function useStoreState() {
 
   const recentlyLocalOrderIdsRef = useRef<Set<string>>(new Set());
   const recentlyLocalRechargeIdsRef = useRef<Set<string>>(new Set());
+  const spinAnimatingUntilRef = useRef<number>(0);
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
+  const inFlightAdminRefreshRef = useRef<Promise<boolean> | null>(null);
 
   // Migrate any legacy plain-text Admin PIN into PBKDF2 hash and remove legacy key
   useEffect(() => {
@@ -440,24 +507,29 @@ export function useStoreState() {
   }, [user]);
 
   useEffect(() => {
+    if (isSupabaseConfigured && !user) return;
     writeStorage(STORAGE_KEYS.wallet, walletBalance);
-  }, [walletBalance]);
+  }, [user, walletBalance]);
 
   useEffect(() => {
     writeStorage(STORAGE_KEYS.savedIds, savedIds);
   }, [savedIds]);
 
   useEffect(() => {
-    writeStorage(STORAGE_KEYS.orders, orders);
-  }, [orders]);
+    writeScopedArrayStorage(STORAGE_KEYS.orders, orders, user);
+  }, [orders, user]);
 
   useEffect(() => {
-    writeStorage(STORAGE_KEYS.recharges, sanitizeStoredRechargesForCache(recharges));
-  }, [recharges]);
+    writeScopedArrayStorage(
+      STORAGE_KEYS.recharges,
+      sanitizeStoredRechargesForCache(recharges),
+      user,
+    );
+  }, [recharges, user]);
 
   useEffect(() => {
-    writeStorage(STORAGE_KEYS.messages, messages);
-  }, [messages]);
+    writeScopedMessagesStorage(messages, user);
+  }, [messages, user]);
 
   useEffect(() => {
     writeStorage(STORAGE_KEYS.orderCounter, orderCounter);
@@ -484,8 +556,8 @@ export function useStoreState() {
   }, [promoSlides]);
 
   useEffect(() => {
-    writeStorage(STORAGE_KEYS.vipClaims, vipClaims);
-  }, [vipClaims]);
+    writeScopedArrayStorage(STORAGE_KEYS.vipClaims, vipClaims, user);
+  }, [vipClaims, user]);
 
   useEffect(() => {
     writeStorage(STORAGE_KEYS.spinUsage, spinUsageState);
@@ -532,27 +604,6 @@ export function useStoreState() {
           const snapshot = await fetchCloudSnapshot(targetUser);
           if (!snapshot) return false;
 
-          const nextOrders = Array.isArray(snapshot.orders) ? snapshot.orders : [];
-          const nextRecharges = Array.isArray(snapshot.recharges)
-            ? snapshot.recharges
-            : [];
-          const nextWarnings = Array.isArray(snapshot.warnings)
-            ? snapshot.warnings.filter((w) => w && w.isActive)
-            : [];
-
-          setOrders(nextOrders);
-          setRecharges(nextRecharges);
-          setUserWarnings(nextWarnings);
-          setMessages((prev) =>
-            syncInboxMessagesWithRecords({
-              existingMessages: prev,
-              orders: nextOrders,
-              recharges: nextRecharges,
-              warnings: nextWarnings,
-              user: targetUser,
-            }),
-          );
-
           if (snapshot.shopSettings) {
             setShopSettings((prev) => ({
               ...prev,
@@ -579,18 +630,90 @@ export function useStoreState() {
             setPaymentAccounts(normalizePaymentAccountsList(snapshot.paymentAccounts));
           }
           if (Array.isArray(snapshot.promoSlides)) setPromoSlides(snapshot.promoSlides);
-          if (Array.isArray(snapshot.vipClaims)) setVipClaims(snapshot.vipClaims);
+
+          // Discard stale customer-scoped snapshot if the signed-in account changed mid-flight
+          const expectedUserId = targetUser?.userId || null;
+          const activeUserId = latestRef.current.user?.userId || null;
+          if (expectedUserId !== activeUserId) {
+            return true;
+          }
+
+          const nextWarnings = Array.isArray(snapshot.warnings)
+            ? snapshot.warnings.filter((w) => w && w.isActive)
+            : [];
+          setUserWarnings(nextWarnings);
           setBanStatus(snapshot.banStatus || null);
+
+          // If a customer is signed in locally, never wipe persisted/cached orders & recharges
+          // while the Supabase Auth session is still hydrating or temporarily unauthenticated.
+          if (targetUser && snapshot.hasAuthenticatedSession === false) {
+            return true;
+          }
+
+          const rawNextOrders = Array.isArray(snapshot.orders) ? snapshot.orders : [];
+          const rawNextRecharges = Array.isArray(snapshot.recharges)
+            ? snapshot.recharges
+            : [];
+
+          let nextOrders = rawNextOrders;
+          if (targetUser && recentlyLocalOrderIdsRef.current.size > 0) {
+            const seenOrderIds = new Set(rawNextOrders.map((o) => o.id));
+            const preservedPendingOrders = latestRef.current.orders.filter(
+              (o) =>
+                o &&
+                recentlyLocalOrderIdsRef.current.has(o.id) &&
+                !seenOrderIds.has(o.id) &&
+                belongsToUser(o, targetUser),
+            );
+            if (preservedPendingOrders.length > 0) {
+              nextOrders = [...preservedPendingOrders, ...rawNextOrders];
+            }
+          }
+
+          let nextRecharges = rawNextRecharges;
+          if (targetUser && recentlyLocalRechargeIdsRef.current.size > 0) {
+            const seenRechargeIds = new Set(rawNextRecharges.map((r) => r.id));
+            const preservedPendingRecharges = latestRef.current.recharges.filter(
+              (r) =>
+                r &&
+                recentlyLocalRechargeIdsRef.current.has(r.id) &&
+                !seenRechargeIds.has(r.id) &&
+                belongsToUser(r, targetUser),
+            );
+            if (preservedPendingRecharges.length > 0) {
+              nextRecharges = [...preservedPendingRecharges, ...rawNextRecharges];
+            }
+          }
+
+          setOrders(nextOrders);
+          setRecharges(nextRecharges);
+          setMessages((prev) =>
+            syncInboxMessagesWithRecords({
+              existingMessages: prev,
+              orders: nextOrders,
+              recharges: nextRecharges,
+              warnings: nextWarnings,
+              user: targetUser,
+            }),
+          );
+
+          if (Array.isArray(snapshot.vipClaims)) setVipClaims(snapshot.vipClaims);
+          const isSpinAnimating = Date.now() < spinAnimatingUntilRef.current;
+          const seenOrderIdSet = new Set(rawNextOrders.map((o) => o.id));
+          const hasUnsettledLocalOrder = Array.from(recentlyLocalOrderIdsRef.current).some(
+            (oid) => !seenOrderIdSet.has(oid),
+          );
           if (
             targetUser &&
+            !isSpinAnimating &&
+            !hasUnsettledLocalOrder &&
             typeof snapshot.userWalletBalance === 'number' &&
-            Number.isFinite(snapshot.userWalletBalance) &&
-            recentlyLocalOrderIdsRef.current.size === 0
+            Number.isFinite(snapshot.userWalletBalance)
           ) {
             setWalletBalance(snapshot.userWalletBalance);
           }
           const uid = targetUser?.userId;
-          if (uid && typeof snapshot.userSpinsUsedToday === 'number') {
+          if (uid && !isSpinAnimating && typeof snapshot.userSpinsUsedToday === 'number') {
             const todayKey = getMyanmarDateKey();
             const count = Math.max(0, snapshot.userSpinsUsedToday);
             setSpinUsageState((prev) => ({
@@ -626,9 +749,41 @@ export function useStoreState() {
 
   useEffect(() => {
     if (isSupabaseConfigured) {
-      void refreshCloudData(user?.userId, { silent: true });
+      void refreshCloudData(latestRef.current.user ?? user?.userId, { silent: true });
     }
   }, [refreshCloudData, user?.userId]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+
+    void client.auth
+      .getSession()
+      .then(({ data }) => {
+        if (data?.session?.access_token) {
+          void client.realtime.setAuth(data.session.access_token).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    const { data: authListener } = client.auth.onAuthStateChange((event, session) => {
+      if (session?.access_token) {
+        void client.realtime.setAuth(session.access_token).catch(() => {});
+      }
+      if (
+        (event === 'INITIAL_SESSION' ||
+          event === 'SIGNED_IN' ||
+          event === 'TOKEN_REFRESHED') &&
+        session?.access_token &&
+        latestRef.current.user
+      ) {
+        void refreshCloudData(latestRef.current.user, { silent: true, force: true });
+      }
+    });
+    return () => {
+      authListener?.subscription?.unsubscribe();
+    };
+  }, [refreshCloudData]);
 
   const hasPendingItems =
     (Array.isArray(recharges) ? recharges : []).some((r) => r.status === 'စစ်ဆေးဆဲ') ||
@@ -676,7 +831,7 @@ export function useStoreState() {
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('visibilitychange', syncIfVisible);
 
-    const intervalMs = hasPendingItems ? 15000 : 45000;
+    const intervalMs = hasPendingItems ? 6000 : 25000;
     const timer = window.setInterval(syncIfVisible, intervalMs);
 
     const client = supabase;
@@ -734,6 +889,20 @@ export function useStoreState() {
               scheduleRealtimeRefresh(350);
             },
           )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'vip_claims' },
+            () => {
+              scheduleRealtimeRefresh(350);
+            },
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'users_activity' },
+            () => {
+              scheduleRealtimeRefresh(350);
+            },
+          )
           .subscribe()
       : null;
 
@@ -750,7 +919,7 @@ export function useStoreState() {
         void client.removeChannel(realtimeChannel).catch(() => {});
       }
     };
-  }, [hasPendingItems, refreshCloudData]);
+  }, [hasPendingItems, refreshCloudData, user?.userId]);
 
   const pushSettingsSnapshotToCloud = useCallback(
     (overrides?: {
@@ -773,62 +942,131 @@ export function useStoreState() {
     [],
   );
 
-  const refreshAdminSnapshot = useCallback(async (): Promise<boolean> => {
-    const pin = adminPinRef.current;
-    if (!pin) return false;
-    if (!isSupabaseConfigured) {
-      setAdminOrders(latestRef.current.orders);
-      setAdminRecharges(latestRef.current.recharges);
-      setAdminBannedUsers(
-        readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []).filter(
-          (b) => b && b.isActive,
-        ),
-      );
-      setAdminUserWarnings(
-        readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []).filter(
-          (w) => w && w.isActive,
-        ),
-      );
-      return true;
-    }
-
-    setIsSyncingCloud(true);
-    try {
-      const res = await fetchAdminCloudSnapshot(pin);
-      if (res.ok) {
-        setAdminOrders(res.orders);
-        setAdminRecharges(res.recharges);
-        setAdminVipClaims(res.vipClaims);
-        setAdminBannedUsers(res.bannedUsers || []);
-        setAdminUserWarnings(res.userWarnings || []);
+  const refreshAdminSnapshot = useCallback(
+    async (options?: { silent?: boolean }): Promise<boolean> => {
+      const pin = adminPinRef.current;
+      if (!pin) return false;
+      if (!isSupabaseConfigured) {
+        setAdminOrders(latestRef.current.orders);
+        setAdminRecharges(latestRef.current.recharges);
+        setAdminBannedUsers(
+          readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []).filter(
+            (b) => b && b.isActive,
+          ),
+        );
+        setAdminUserWarnings(
+          readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []).filter(
+            (w) => w && w.isActive,
+          ),
+        );
+        const currUser = latestRef.current.user;
+        setAdminCustomerWallets(
+          currUser
+            ? [
+                {
+                  userId: currUser.userId,
+                  userName: currUser.name,
+                  userPhone: currUser.phone,
+                  userEmail: currUser.email,
+                  walletBalance: Math.max(0, Math.round(walletBalance)),
+                  lastLoginAt: currUser.lastLoginAt,
+                },
+              ]
+            : [],
+        );
+        setAdminSyncError(null);
+        setAdminServiceRoleConfigured(true);
         return true;
       }
-      return false;
-    } finally {
-      setIsSyncingCloud(false);
-    }
-  }, []);
+
+      if (inFlightAdminRefreshRef.current) {
+        return inFlightAdminRefreshRef.current;
+      }
+
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setIsSyncingCloud(true);
+      }
+
+      const task = (async () => {
+        try {
+          const res = await fetchAdminCloudSnapshot(pin);
+          if (res.ok) {
+            setAdminOrders(res.orders);
+            setAdminRecharges(res.recharges);
+            setAdminVipClaims(res.vipClaims);
+            setAdminBannedUsers(res.bannedUsers || []);
+            setAdminUserWarnings(res.userWarnings || []);
+            setAdminCustomerWallets(res.customerWallets || []);
+            setAdminSyncError(null);
+            setAdminServiceRoleConfigured(res.serviceRoleConfigured !== false);
+            return true;
+          }
+          setAdminSyncError(res.error || 'Admin snapshot fetch failed');
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+          }
+          return false;
+        } catch (err) {
+          setAdminSyncError(
+            err instanceof Error ? err.message : 'Admin snapshot fetch failed',
+          );
+          return false;
+        } finally {
+          inFlightAdminRefreshRef.current = null;
+          if (!silent) {
+            setIsSyncingCloud(false);
+          }
+        }
+      })();
+
+      inFlightAdminRefreshRef.current = task;
+      return task;
+    },
+    [walletBalance],
+  );
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !isAdminUnlocked) return;
+
+    const syncAdminIfVisible = () => {
+      if (document.visibilityState === 'visible' && adminPinRef.current) {
+        void refreshAdminSnapshot({ silent: true });
+      }
+    };
+
+    window.addEventListener('focus', syncAdminIfVisible);
+    document.addEventListener('visibilitychange', syncAdminIfVisible);
+    const adminPollTimer = window.setInterval(syncAdminIfVisible, 6000);
+
+    return () => {
+      window.removeEventListener('focus', syncAdminIfVisible);
+      document.removeEventListener('visibilitychange', syncAdminIfVisible);
+      window.clearInterval(adminPollTimer);
+    };
+  }, [isAdminUnlocked, refreshAdminSnapshot]);
 
   const unlockAdminSession = useCallback(
     async (pin: string): Promise<boolean> => {
       const clean = pin.trim();
       adminPinRef.current = clean;
+      setIsAdminUnlocked(true);
+      setAdminSyncError(null);
       const ok = await refreshAdminSnapshot();
-      if (!ok && isSupabaseConfigured) {
-        // Non-blocking fallback so local catalog/settings admin view remains usable if offline
-        setAdminOrders(latestRef.current.orders);
-        setAdminRecharges(latestRef.current.recharges);
-      }
-      return true;
+      return ok;
     },
     [refreshAdminSnapshot],
   );
 
   const lockAdminSession = useCallback(() => {
     adminPinRef.current = null;
+    setIsAdminUnlocked(false);
+    setAdminSyncError(null);
+    setAdminServiceRoleConfigured(true);
     setAdminOrders([]);
     setAdminRecharges([]);
     setAdminVipClaims([]);
+    setAdminCustomerWallets([]);
     if (isSupabaseConfigured) {
       setAdminBannedUsers([]);
       setAdminUserWarnings([]);
@@ -838,6 +1076,7 @@ export function useStoreState() {
   const loginUser = useCallback(
     (account: UserAccount, cloudWalletBalance?: number) => {
       const prevUserId = latestRef.current.user?.userId;
+      const accountChanged = prevUserId !== account.userId;
       const welcomeMsg: InboxMessage = {
         id: `msg-login-${Date.now()}`,
         title: `မင်္ဂလာပါ ${account.name}`,
@@ -848,41 +1087,72 @@ export function useStoreState() {
         userId: account.userId,
       };
 
-      if (prevUserId && prevUserId !== account.userId) {
-        setOrders([]);
-        setRecharges([]);
-        setVipClaims([]);
-        setWalletBalance(typeof cloudWalletBalance === 'number' ? cloudWalletBalance : 0);
-        setMessages([welcomeMsg, ...INITIAL_INBOX_MESSAGES]);
-      } else {
-        if (typeof cloudWalletBalance === 'number') {
-          setWalletBalance(cloudWalletBalance);
-        }
-        setMessages((prev) => [welcomeMsg, ...prev]);
-      }
-
       latestRef.current.user = account;
       setUser(account);
+
       if (isSupabaseConfigured) {
-        void refreshCloudData(account, { silent: true, force: true });
-      } else {
-        const localWarnings = filterActiveWarningsForUser(
-          readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []),
-          account,
-        );
-        setUserWarnings(localWarnings);
-        if (localWarnings.length > 0) {
-          setMessages((prev) =>
-            syncInboxMessagesWithRecords({
-              existingMessages: prev,
-              orders: prevUserId && prevUserId !== account.userId ? [] : latestRef.current.orders,
-              recharges: prevUserId && prevUserId !== account.userId ? [] : latestRef.current.recharges,
-              warnings: localWarnings,
-              user: account,
-            }),
-          );
+        if (accountChanged) {
+          setOrders([]);
+          setRecharges([]);
+          setVipClaims([]);
+          setBanStatus(null);
+          setUserWarnings([]);
+          setWalletBalance(typeof cloudWalletBalance === 'number' ? cloudWalletBalance : 0);
+          setMessages([welcomeMsg, ...INITIAL_INBOX_MESSAGES]);
+        } else {
+          if (typeof cloudWalletBalance === 'number') {
+            setWalletBalance(cloudWalletBalance);
+          }
+          setMessages((prev) => [welcomeMsg, ...prev]);
         }
+        void refreshCloudData(account, { silent: true, force: true });
+        return;
       }
+
+      // Offline fallback: restore only the signed-in account's preserved history
+      const ownOrders = readArrayStorage<OrderRecord>(STORAGE_KEYS.orders, []).filter((ord) =>
+        belongsToUser(ord, account),
+      );
+      const ownRecharges = readArrayStorage<RechargeRecord>(
+        STORAGE_KEYS.recharges,
+        [],
+      ).filter((rec) => belongsToUser(rec, account));
+      const ownVipClaims = readArrayStorage<VipClaimRecord>(
+        STORAGE_KEYS.vipClaims,
+        [],
+      ).filter((claim) => belongsToUser(claim, account));
+      const localWarnings = filterActiveWarningsForUser(
+        readArrayStorage<UserWarningRecord>(STORAGE_KEYS.userWarnings, []),
+        account,
+      );
+      const localBan = findActiveBanInList(
+        readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []),
+        account,
+      );
+      const ownStoredMsgs = filterMessagesForAccount(
+        readArrayStorage<InboxMessage>(STORAGE_KEYS.messages, INITIAL_INBOX_MESSAGES),
+        account,
+      );
+
+      setOrders(ownOrders);
+      setRecharges(ownRecharges);
+      setVipClaims(ownVipClaims);
+      setBanStatus(localBan);
+      setUserWarnings(localWarnings);
+      if (accountChanged) {
+        setWalletBalance(typeof cloudWalletBalance === 'number' ? cloudWalletBalance : 0);
+      } else if (typeof cloudWalletBalance === 'number') {
+        setWalletBalance(cloudWalletBalance);
+      }
+      setMessages(
+        syncInboxMessagesWithRecords({
+          existingMessages: [welcomeMsg, ...ownStoredMsgs],
+          orders: ownOrders,
+          recharges: ownRecharges,
+          warnings: localWarnings,
+          user: account,
+        }),
+      );
     },
     [refreshCloudData],
   );
@@ -890,6 +1160,9 @@ export function useStoreState() {
   const logoutUser = useCallback(() => {
     latestRef.current.user = null;
     adminPinRef.current = null;
+    setIsAdminUnlocked(false);
+    setAdminSyncError(null);
+    setAdminServiceRoleConfigured(true);
     setUser(null);
     setOrders([]);
     setRecharges([]);
@@ -897,6 +1170,7 @@ export function useStoreState() {
     setAdminOrders([]);
     setAdminRecharges([]);
     setAdminVipClaims([]);
+    setAdminCustomerWallets([]);
     if (isSupabaseConfigured) {
       setAdminBannedUsers([]);
       setAdminUserWarnings([]);
@@ -905,16 +1179,17 @@ export function useStoreState() {
     setUserWarnings([]);
     setMessages(INITIAL_INBOX_MESSAGES);
     setWalletBalance(0);
-    try {
-      window.localStorage.removeItem(STORAGE_KEYS.orders);
-      window.localStorage.removeItem(STORAGE_KEYS.recharges);
-      window.localStorage.removeItem(STORAGE_KEYS.vipClaims);
-      window.localStorage.removeItem(STORAGE_KEYS.wallet);
-      window.localStorage.removeItem(STORAGE_KEYS.messages);
-    } catch {
-      // Ignore storage removal errors
-    }
     if (isSupabaseConfigured) {
+      // Clear only the device session cache; Supabase preserves every customer's full history
+      try {
+        window.localStorage.removeItem(STORAGE_KEYS.orders);
+        window.localStorage.removeItem(STORAGE_KEYS.recharges);
+        window.localStorage.removeItem(STORAGE_KEYS.vipClaims);
+        window.localStorage.removeItem(STORAGE_KEYS.wallet);
+        window.localStorage.removeItem(STORAGE_KEYS.messages);
+      } catch {
+        // Ignore storage removal errors
+      }
       void supabase?.auth.signOut().catch(() => {});
     }
   }, []);
@@ -1154,22 +1429,22 @@ export function useStoreState() {
 
     let updatedRecord: OrderRecord = { ...target, status: 'အတည်ပြုပြီး' };
     if (isSupabaseConfigured) {
-      let updated: OrderRecord | null = null;
-      if (adminPinRef.current) {
-        const apiRes = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'approve_order',
-          id: orderId,
-        });
-        if (apiRes.ok && apiRes.order) {
-          updated = apiRes.order;
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const apiRes = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'approve_order',
+        id: orderId,
+      });
+      if (!apiRes.ok || !apiRes.order) {
+        if (apiRes.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
+        throw new Error(apiRes.error || 'Order cannot be approved');
       }
-      if (!updated) {
-        updated = await approveCloudOrder(orderId).catch(() => null);
-      }
-      if (!updated) return;
-      updatedRecord = updated;
+      updatedRecord = apiRes.order;
     }
 
     setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
@@ -1191,17 +1466,22 @@ export function useStoreState() {
 
     let updatedRecord: OrderRecord = { ...target, status: 'လုပ်ဆောင်နေပါသည်' };
     if (isSupabaseConfigured) {
-      if (adminPinRef.current) {
-        const apiRes = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'process_order',
-          id: orderId,
-        });
-        if (!apiRes.ok || !apiRes.order) return;
-        updatedRecord = apiRes.order;
-      } else {
-        return;
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
       }
+      const apiRes = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'process_order',
+        id: orderId,
+      });
+      if (!apiRes.ok || !apiRes.order) {
+        if (apiRes.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+        }
+        throw new Error(apiRes.error || 'Order cannot be moved to processing');
+      }
+      updatedRecord = apiRes.order;
     }
 
     setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
@@ -1235,23 +1515,23 @@ export function useStoreState() {
     };
 
     if (isSupabaseConfigured) {
-      let updated: OrderRecord | null = null;
-      if (adminPinRef.current) {
-        const apiRes = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'reject_order',
-          id: orderId,
-          reason: savedNote,
-        });
-        if (apiRes.ok && apiRes.order) {
-          updated = apiRes.order;
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const apiRes = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'reject_order',
+        id: orderId,
+        reason: savedNote,
+      });
+      if (!apiRes.ok || !apiRes.order) {
+        if (apiRes.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
+        throw new Error(apiRes.error || 'Order cannot be rejected');
       }
-      if (!updated) {
-        updated = await rejectCloudOrder(orderId, savedNote).catch(() => null);
-      }
-      if (!updated) return;
-      updatedRecord = updated;
+      updatedRecord = apiRes.order;
     }
 
     setAdminOrders((prev) => prev.map((o) => (o.id === orderId ? updatedRecord : o)));
@@ -1265,8 +1545,11 @@ export function useStoreState() {
     if (isCurrentCustomer) {
       setWalletBalance((bal) => bal + updatedRecord.totalPriceMmk);
       setMessages((msgs) => upsertOrderInboxMessage(msgs, updatedRecord));
+      if (isSupabaseConfigured && currentUser) {
+        void refreshCloudData(currentUser, { silent: true });
+      }
     }
-  }, []);
+  }, [refreshCloudData]);
 
   const submitRecharge = useCallback(
     async (params: {
@@ -1384,25 +1667,25 @@ export function useStoreState() {
     };
 
     if (isSupabaseConfigured) {
-      let updated: RechargeRecord | null = null;
-      if (adminPinRef.current) {
-        const apiRes = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'approve_recharge',
-          id: rechargeId,
-        });
-        if (apiRes.ok && apiRes.recharge) {
-          updated = apiRes.recharge;
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const apiRes = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'approve_recharge',
+        id: rechargeId,
+      });
+      if (!apiRes.ok || !apiRes.recharge) {
+        if (apiRes.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
+        throw new Error(apiRes.error || 'Recharge cannot be approved');
       }
-      if (!updated) {
-        updated = await approveCloudRecharge(rechargeId).catch(() => null);
+      if (apiRes.recharge.reviewedAtIso) {
+        reviewedAtIso = apiRes.recharge.reviewedAtIso;
       }
-      if (!updated) return;
-      if (updated.reviewedAtIso) {
-        reviewedAtIso = updated.reviewedAtIso;
-      }
-      updatedRecord = { ...updated, reviewedAtIso };
+      updatedRecord = { ...apiRes.recharge, reviewedAtIso };
     }
 
     setAdminRecharges((prev) =>
@@ -1420,8 +1703,11 @@ export function useStoreState() {
     if (isCurrentCustomer) {
       setWalletBalance((bal) => bal + updatedRecord.amountMmk);
       setMessages((msgs) => upsertRechargeInboxMessage(msgs, updatedRecord));
+      if (isSupabaseConfigured && currentUser) {
+        void refreshCloudData(currentUser, { silent: true });
+      }
     }
-  }, []);
+  }, [refreshCloudData]);
 
   const rejectRecharge = useCallback(async (rechargeId: string, reason?: string) => {
     const target =
@@ -1441,23 +1727,23 @@ export function useStoreState() {
     };
 
     if (isSupabaseConfigured) {
-      let updated: RechargeRecord | null = null;
-      if (adminPinRef.current) {
-        const apiRes = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'reject_recharge',
-          id: rechargeId,
-          reason: savedNote,
-        });
-        if (apiRes.ok && apiRes.recharge) {
-          updated = apiRes.recharge;
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const apiRes = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'reject_recharge',
+        id: rechargeId,
+        reason: savedNote,
+      });
+      if (!apiRes.ok || !apiRes.recharge) {
+        if (apiRes.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
+        throw new Error(apiRes.error || 'Recharge cannot be rejected');
       }
-      if (!updated) {
-        updated = await rejectCloudRecharge(rechargeId, savedNote).catch(() => null);
-      }
-      if (!updated) return;
-      updatedRecord = updated;
+      updatedRecord = apiRes.recharge;
     }
 
     setAdminRecharges((prev) =>
@@ -1510,9 +1796,24 @@ export function useStoreState() {
       const cleanPin = newPin.trim();
       if (cleanPin.length < 4) return;
       const hashed = await hashSecret(cleanPin);
-      updateShopSettings({ adminPinHash: hashed });
+      const nextShopSettings: ShopSettings = {
+        ...latestRef.current.shopSettings,
+        adminPinHash: hashed,
+      };
+      latestRef.current.shopSettings = nextShopSettings;
+      adminPinRef.current = cleanPin;
+      setShopSettings((prev) => ({ ...prev, adminPinHash: hashed }));
+
+      if (isSupabaseConfigured) {
+        await syncShopSettingsToCloud({
+          shopSettings: nextShopSettings,
+          games: latestRef.current.games,
+          paymentAccounts: latestRef.current.paymentAccounts,
+          promoSlides: latestRef.current.promoSlides,
+        });
+      }
     },
-    [updateShopSettings],
+    [],
   );
 
   const updateGame = useCallback(
@@ -1926,6 +2227,7 @@ export function useStoreState() {
               createdAt: formatNow(),
               read: false,
               kind: 'system',
+              userId: currentUser.userId,
             },
             ...msgs,
           ]);
@@ -1964,6 +2266,7 @@ export function useStoreState() {
           createdAt: formatNow(),
           read: false,
           kind: 'system',
+          userId: currentUser.userId,
         },
         ...msgs,
       ]);
@@ -1974,32 +2277,46 @@ export function useStoreState() {
   );
 
   const resetVipClaim = useCallback(async (claimId: string) => {
+    if (isSupabaseConfigured) {
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const res = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'reset_vip_claim',
+        id: claimId,
+      });
+      if (!res.ok) {
+        if (res.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+        }
+        throw new Error(res.error || 'Failed to reset VIP claim');
+      }
+    }
     setVipClaims((prev) => prev.filter((item) => item.id !== claimId));
     setAdminVipClaims((prev) => prev.filter((item) => item.id !== claimId));
-    if (isSupabaseConfigured) {
-      if (adminPinRef.current) {
-        await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'reset_vip_claim',
-          id: claimId,
-        }).catch(() => {});
-      }
-      await resetCloudVipClaim(claimId).catch(() => {});
-    }
   }, []);
 
   const resetAllVipClaims = useCallback(async () => {
+    if (isSupabaseConfigured) {
+      if (!adminPinRef.current) {
+        throw new Error('Admin PIN session expired. Please unlock Admin Panel again.');
+      }
+      const res = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'reset_all_vip_claims',
+      });
+      if (!res.ok) {
+        if (res.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+        }
+        throw new Error(res.error || 'Failed to reset VIP claims');
+      }
+    }
     setVipClaims([]);
     setAdminVipClaims([]);
-    if (isSupabaseConfigured) {
-      if (adminPinRef.current) {
-        await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'reset_all_vip_claims',
-        }).catch(() => {});
-      }
-      await resetAllCloudVipClaims().catch(() => {});
-    }
   }, []);
 
   // Automatic Daily Reset at 12:00 AM Myanmar Time (UTC+6:30)
@@ -2130,6 +2447,9 @@ export function useStoreState() {
         };
       }
 
+      // Hold realtime wallet/usage overwrites while the 4.25s wheel spin animation finishes
+      spinAnimatingUntilRef.current = Date.now() + 5000;
+
       const todayKey = getMyanmarDateKey();
       const nowIso = new Date().toISOString();
       const bonus = Math.max(0, Math.round(Number(res.bonusAmountMmk) || 0));
@@ -2201,6 +2521,7 @@ export function useStoreState() {
       bonusAmountMmk: number;
       nextWalletBalance?: number;
     }) => {
+      spinAnimatingUntilRef.current = 0;
       const bonus = Math.max(0, Math.round(Number(params.bonusAmountMmk) || 0));
       if (typeof params.nextWalletBalance === 'number') {
         setWalletBalance(params.nextWalletBalance);
@@ -2209,6 +2530,7 @@ export function useStoreState() {
       }
 
       if (bonus > 0) {
+        const activeUserId = latestRef.current.user?.userId;
         setMessages((msgs) => [
           {
             id: `msg-spin-${Date.now()}`,
@@ -2217,6 +2539,7 @@ export function useStoreState() {
             createdAt: formatNow(),
             read: false,
             kind: 'system',
+            userId: activeUserId,
           },
           ...msgs,
         ]);
@@ -2262,6 +2585,10 @@ export function useStoreState() {
           reason: cleanReason,
         });
         if (!res.ok || !res.bannedUser) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
           return { ok: false, error: res.error || 'Account ban failed' };
         }
         const record = res.bannedUser;
@@ -2331,6 +2658,10 @@ export function useStoreState() {
           id: banId,
         });
         if (!res.ok) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
           return { ok: false, error: res.error || 'Failed to unban account' };
         }
         setAdminBannedUsers((prev) => prev.filter((item) => item.id !== banId));
@@ -2391,6 +2722,10 @@ export function useStoreState() {
           customMessage: cleanCustomMessage,
         });
         if (!res.ok || !res.userWarning) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
           return { ok: false, error: res.error || 'Failed to send warning' };
         }
         record = res.userWarning;
@@ -2455,6 +2790,10 @@ export function useStoreState() {
           id: warningId,
         });
         if (!res.ok) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
           return { ok: false, error: res.error || 'Failed to clear warning' };
         }
         setAdminUserWarnings((prev) => prev.filter((item) => item.id !== warningId));
@@ -2505,6 +2844,191 @@ export function useStoreState() {
     [banCustomerAccount],
   );
 
+  const deductCustomerWallet = useCallback(
+    async (params: {
+      userId?: string;
+      email?: string;
+      phone?: string;
+      userName?: string;
+      amount: number;
+    }): Promise<{
+      ok: boolean;
+      previousBalance?: number;
+      newBalance?: number;
+      actualDeducted?: number;
+      customerWallet?: CustomerWalletRecord;
+      error?: string;
+    }> => {
+      const cleanUserId = params.userId?.trim() || undefined;
+      const cleanEmail = params.email?.trim().toLowerCase() || undefined;
+      const cleanPhone = params.phone?.trim()
+        ? normalizePhone(params.phone.trim())
+        : undefined;
+      const cleanUserName = params.userName?.trim() || undefined;
+      const amount = Math.round(Number(params.amount));
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return {
+          ok: false,
+          error: 'နှုတ်ယူမည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။',
+        };
+      }
+
+      if (!cleanUserId && !cleanEmail && !cleanPhone) {
+        return {
+          ok: false,
+          error: 'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'deduct_wallet',
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+          userName: cleanUserName,
+          amount,
+        });
+        if (!res.ok) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
+          return { ok: false, error: res.error || 'Wallet balance deduction failed' };
+        }
+
+        const updatedWallet = res.customerWallet;
+        if (updatedWallet) {
+          setAdminCustomerWallets((prev) => {
+            const exists = prev.some((w) => w.userId === updatedWallet.userId);
+            if (!exists) return [updatedWallet, ...prev];
+            return prev.map((w) => (w.userId === updatedWallet.userId ? updatedWallet : w));
+          });
+        }
+
+        // Silent update on customer side: update numeric balance only (ZERO inbox/warning/toast)
+        const currentUser = latestRef.current.user;
+        if (currentUser && typeof res.newBalance === 'number') {
+          const activePhone = normalizePhone(currentUser.phone || '');
+          const activeEmail = (currentUser.email || '').trim().toLowerCase();
+          const matchedActive =
+            (updatedWallet &&
+              (updatedWallet.userId === currentUser.userId ||
+                (updatedWallet.userPhone &&
+                  normalizePhone(updatedWallet.userPhone) === activePhone) ||
+                (updatedWallet.userEmail &&
+                  updatedWallet.userEmail.trim().toLowerCase() === activeEmail))) ||
+            (cleanUserId && cleanUserId === currentUser.userId) ||
+            (cleanPhone && cleanPhone === activePhone) ||
+            (cleanEmail && cleanEmail === activeEmail);
+          if (matchedActive) {
+            setWalletBalance(Math.max(0, Math.round(res.newBalance)));
+          }
+        }
+
+        return {
+          ok: true,
+          previousBalance: res.previousBalance,
+          newBalance: res.newBalance,
+          actualDeducted: res.actualDeducted,
+          customerWallet: updatedWallet,
+        };
+      }
+
+      // Offline fallback: clamp safely to 0 and update silently without notifications
+      const currentUser = latestRef.current.user;
+      const activePhone = normalizePhone(currentUser?.phone || '');
+      const activeEmail = (currentUser?.email || '').trim().toLowerCase();
+      const matchesLocalUser =
+        currentUser &&
+        ((cleanUserId && cleanUserId === currentUser.userId) ||
+          (cleanPhone && cleanPhone === activePhone) ||
+          (cleanEmail && cleanEmail === activeEmail));
+
+      if (!matchesLocalUser) {
+        return { ok: false, error: 'Matching local customer wallet not found.' };
+      }
+      if (walletBalance <= 0) {
+        return {
+          ok: false,
+          error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
+        };
+      }
+      const prevBal = Math.max(0, Math.round(walletBalance));
+      const nextBal = Math.max(0, prevBal - amount);
+      const actualDeducted = prevBal - nextBal;
+      setWalletBalance(nextBal);
+      const localRecord: CustomerWalletRecord = {
+        userId: currentUser.userId,
+        userName: currentUser.name,
+        userPhone: currentUser.phone,
+        userEmail: currentUser.email,
+        walletBalance: nextBal,
+        lastLoginAt: currentUser.lastLoginAt,
+      };
+      setAdminCustomerWallets([localRecord]);
+      return {
+        ok: true,
+        previousBalance: prevBal,
+        newBalance: nextBal,
+        actualDeducted,
+        customerWallet: localRecord,
+      };
+    },
+    [walletBalance],
+  );
+
+  const checkTelegramWebhookStatus = useCallback(
+    async (
+      origin?: string,
+    ): Promise<{ ok: boolean; status?: TelegramWebhookStatus; error?: string }> => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: 'Supabase cloud backend not configured.' };
+      }
+      if (!adminPinRef.current) {
+        return { ok: false, error: 'Admin PIN session expired.' };
+      }
+      const res = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'get_telegram_status',
+        origin: origin || (typeof window !== 'undefined' ? window.location.origin : undefined),
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Failed to check Telegram status' };
+      }
+      return { ok: true, status: res.telegramStatus };
+    },
+    [],
+  );
+
+  const syncTelegramWebhook = useCallback(
+    async (
+      origin?: string,
+    ): Promise<{ ok: boolean; status?: TelegramWebhookStatus; error?: string }> => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: 'Supabase cloud backend not configured.' };
+      }
+      if (!adminPinRef.current) {
+        return { ok: false, error: 'Admin PIN session expired.' };
+      }
+      const res = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'sync_telegram_webhook',
+        origin: origin || (typeof window !== 'undefined' ? window.location.origin : undefined),
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Failed to sync Telegram webhook' };
+      }
+      return { ok: true, status: res.telegramStatus };
+    },
+    [],
+  );
+
   const markMessageRead = useCallback((messageId: string) => {
     setMessages((prev) =>
       prev.map((m) => (m.id === messageId ? { ...m, read: true } : m)),
@@ -2531,17 +3055,36 @@ export function useStoreState() {
   }, [vipClaims, user]);
 
   const isolatedMessages = useMemo(() => {
+    const ownOrderIds = new Set(isolatedOrders.map((o) => o.id));
+    const ownRechargeIds = new Set(isolatedRecharges.map((r) => r.id));
+    const ownWarningIds = new Set(effectiveUserWarnings.map((w) => w.id));
+
     return (Array.isArray(messages) ? messages : []).filter((m) => {
       if (!m) return false;
-      if (m.kind === 'system') {
-        return !m.userId || (user ? m.userId === user.userId : false);
-      }
       if (!user) {
+        if (m.kind === 'system') {
+          return m.id.startsWith('msg-welcome');
+        }
         return !isSupabaseConfigured && !m.userId;
       }
-      return !m.userId || m.userId === user.userId;
+      if (m.kind === 'system') {
+        return m.id.startsWith('msg-welcome') || m.userId === user.userId;
+      }
+      if (m.kind === 'order') {
+        if (m.entityId && ownOrderIds.has(m.entityId)) return true;
+        return Boolean(m.userId && m.userId === user.userId);
+      }
+      if (m.kind === 'recharge') {
+        if (m.entityId && ownRechargeIds.has(m.entityId)) return true;
+        return Boolean(m.userId && m.userId === user.userId);
+      }
+      if (m.kind === 'warning') {
+        if (m.entityId && ownWarningIds.has(m.entityId)) return true;
+        return Boolean(m.userId && m.userId === user.userId);
+      }
+      return Boolean(m.userId && m.userId === user.userId);
     });
-  }, [messages, user]);
+  }, [effectiveUserWarnings, isolatedOrders, isolatedRecharges, messages, user]);
 
   const unreadCount = isolatedMessages.filter((m) => !m.read).length;
 
@@ -2563,6 +3106,9 @@ export function useStoreState() {
     adminVipClaims,
     adminBannedUsers,
     adminUserWarnings,
+    adminCustomerWallets,
+    adminSyncError,
+    adminServiceRoleConfigured,
     vipSummary,
     spinWheelSettings,
     spinsUsedToday,
@@ -2619,6 +3165,9 @@ export function useStoreState() {
     sendCustomerWarning,
     clearCustomerWarning,
     escalateWarningToBan,
+    deductCustomerWallet,
+    checkTelegramWebhookStatus,
+    syncTelegramWebhook,
     markMessageRead,
     markAllMessagesRead,
   };

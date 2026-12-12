@@ -9,6 +9,7 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Coins,
   Crown,
   Disc3,
   Edit3,
@@ -23,18 +24,21 @@ import {
   Lock,
   Megaphone,
   MessageCircle,
+  MinusCircle,
   Palette,
   Phone,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Store,
   Target,
   Trash2,
+  Wallet,
   WalletCards,
   X,
   XCircle,
@@ -52,6 +56,7 @@ import {
 } from '../lib/supabaseClient';
 import type {
   BannedUserRecord,
+  CustomerWalletRecord,
   CustomSupportChannel,
   GameItem,
   GamePackage,
@@ -64,6 +69,7 @@ import type {
   SpinDepositRule,
   SpinWheelSegment,
   SpinWheelSettings,
+  TelegramWebhookStatus,
   UserWarningLevel,
   UserWarningRecord,
   VipBadgeColor,
@@ -81,6 +87,7 @@ import {
   getWarningShortBadge,
   matchesWarningRecord,
 } from '../utils/warning';
+import { normalizePhone } from '../utils/phone';
 import { compressImageToDataUrl, compressLogoToDataUrl } from '../utils/imageHelper';
 import {
   DEFAULT_SPIN_DEPOSIT_RULES,
@@ -104,6 +111,8 @@ import { SpinWheelSvg } from './SpinWheelWidget';
 interface AdminPanelModalProps {
   isOpen: boolean;
   isSyncingCloud?: boolean;
+  adminSyncError?: string | null;
+  adminServiceRoleConfigured?: boolean;
   recharges: RechargeRecord[];
   orders: OrderRecord[];
   shopSettings: ShopSettings;
@@ -113,6 +122,7 @@ interface AdminPanelModalProps {
   onClose: () => void;
   onRefreshCloud?: () => Promise<boolean>;
   onUnlockAdmin?: (pin: string) => Promise<boolean> | void;
+  onLockAdmin?: () => void;
   onVerifyAdminPin: (candidate: string) => Promise<boolean>;
   onApproveRecharge: (rechargeId: string) => Promise<void> | void;
   onRejectRecharge: (rechargeId: string, reason?: string) => Promise<void> | void;
@@ -214,6 +224,31 @@ interface AdminPanelModalProps {
     warning: UserWarningRecord,
     customBanReason?: string,
   ) => Promise<{ ok: boolean; record?: BannedUserRecord; error?: string }>;
+  customerWallets?: CustomerWalletRecord[];
+  onDeductWallet?: (params: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    amount: number;
+  }) => Promise<{
+    ok: boolean;
+    previousBalance?: number;
+    newBalance?: number;
+    actualDeducted?: number;
+    customerWallet?: CustomerWalletRecord;
+    error?: string;
+  }>;
+  onCheckTelegramWebhook?: (origin?: string) => Promise<{
+    ok: boolean;
+    status?: TelegramWebhookStatus;
+    error?: string;
+  }>;
+  onSyncTelegramWebhook?: (origin?: string) => Promise<{
+    ok: boolean;
+    status?: TelegramWebhookStatus;
+    error?: string;
+  }>;
   onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
@@ -225,9 +260,12 @@ type AdminTab =
   | 'spinwheel'
   | 'payments'
   | 'promos'
+  | 'wallets'
   | 'warnings'
   | 'banned'
   | 'shop';
+
+const QUICK_DEDUCT_AMOUNTS = [500, 1000, 2000, 5000] as const;
 
 const DEFAULT_PROMO_IMAGE = '/src/assets/images/promo_gaming_events_1796725310668.jpg';
 
@@ -312,6 +350,8 @@ function SpinColorPalettePicker({
 export function AdminPanelModal({
   isOpen,
   isSyncingCloud = false,
+  adminSyncError = null,
+  adminServiceRoleConfigured = true,
   recharges,
   orders,
   shopSettings,
@@ -321,6 +361,7 @@ export function AdminPanelModal({
   onClose,
   onRefreshCloud,
   onUnlockAdmin,
+  onLockAdmin,
   onVerifyAdminPin,
   onApproveRecharge,
   onRejectRecharge,
@@ -361,6 +402,10 @@ export function AdminPanelModal({
   onSendWarning,
   onClearWarning,
   onEscalateWarningToBan,
+  customerWallets = [],
+  onDeductWallet,
+  onCheckTelegramWebhook,
+  onSyncTelegramWebhook,
   onNotify,
 }: AdminPanelModalProps) {
   const [pinInput, setPinInput] = useState('');
@@ -467,6 +512,36 @@ export function AdminPanelModal({
   const [warnModalLevelInput, setWarnModalLevelInput] = useState<UserWarningLevel>(1);
   const [warnModalReasonInput, setWarnModalReasonInput] = useState<string>(DEFAULT_WARNING_REASON);
   const [warnModalCustomMessageInput, setWarnModalCustomMessageInput] = useState('');
+
+  // Silent Customer Wallet Deduction & Telegram Webhook Diagnostics State
+  const safeCustomerWallets = useMemo(
+    () =>
+      (Array.isArray(customerWallets) ? customerWallets.filter((w) => Boolean(w?.userId)) : [])
+        .slice()
+        .sort((a, b) => (b.walletBalance || 0) - (a.walletBalance || 0)),
+    [customerWallets],
+  );
+  const [deductEmailInput, setDeductEmailInput] = useState('');
+  const [deductPhoneInput, setDeductPhoneInput] = useState('');
+  const [deductUserIdInput, setDeductUserIdInput] = useState('');
+  const [deductUserNameInput, setDeductUserNameInput] = useState('');
+  const [deductAmountInput, setDeductAmountInput] = useState('500');
+  const [isSubmittingDeduct, setIsSubmittingDeduct] = useState(false);
+  const [walletSearchInput, setWalletSearchInput] = useState('');
+  const [deductModalTarget, setDeductModalTarget] = useState<{
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    currentBalance?: number;
+    sourceLabel: string;
+  } | null>(null);
+  const [deductModalAmountInput, setDeductModalAmountInput] = useState('500');
+
+  const [telegramStatus, setTelegramStatus] = useState<TelegramWebhookStatus | null>(null);
+  const [telegramStatusError, setTelegramStatusError] = useState<string | null>(null);
+  const [isCheckingTelegram, setIsCheckingTelegram] = useState(false);
+  const [isSyncingTelegram, setIsSyncingTelegram] = useState(false);
 
   // Shop Info Form State
   const [shopNameInput, setShopNameInput] = useState(shopSettings?.shopName || '');
@@ -725,6 +800,47 @@ export function AdminPanelModal({
     }
   }, [selectedGame]);
 
+  useEffect(() => {
+    if (
+      !isOpen ||
+      !unlocked ||
+      activeTab !== 'shop' ||
+      !isSupabaseConfigured ||
+      !onCheckTelegramWebhook ||
+      telegramStatus ||
+      isCheckingTelegram
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setIsCheckingTelegram(true);
+    setTelegramStatusError(null);
+    void onCheckTelegramWebhook(
+      typeof window !== 'undefined' ? window.location.origin : undefined,
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.status) {
+          setTelegramStatus(res.status);
+        } else if (res.error) {
+          setTelegramStatusError(res.error);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingTelegram(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    isCheckingTelegram,
+    isOpen,
+    onCheckTelegramWebhook,
+    telegramStatus,
+    unlocked,
+  ]);
+
   const pendingRechargesCount = useMemo(
     () => safeRecharges.filter((r) => r?.status === 'စစ်ဆေးဆဲ').length,
     [safeRecharges],
@@ -788,6 +904,9 @@ export function AdminPanelModal({
     setWarnModalLevelInput(1);
     setWarnModalReasonInput(DEFAULT_WARNING_REASON);
     setWarnModalCustomMessageInput('');
+    setDeductModalTarget(null);
+    setDeductModalAmountInput('500');
+    setTelegramStatusError(null);
     onClose();
   };
 
@@ -1042,31 +1161,213 @@ export function AdminPanelModal({
     }
   };
 
+  const findCustomerWalletRecord = (target: {
+    userId?: string;
+    phone?: string;
+    email?: string;
+  }): CustomerWalletRecord | undefined => {
+    const cleanUid = (target.userId || '').trim();
+    const cleanPhone = normalizePhone(target.phone || '');
+    const cleanEmail = (target.email || '').trim().toLowerCase();
+    if (!cleanUid && !cleanPhone && !cleanEmail) return undefined;
+
+    return safeCustomerWallets.find((w) => {
+      if (cleanUid && (w.userId === cleanUid || w.userId === `usr_${cleanPhone}` || w.userId === `usr-${cleanPhone}`)) {
+        return true;
+      }
+      if (cleanPhone) {
+        const wPhone = normalizePhone(w.userPhone || '');
+        if (wPhone && wPhone === cleanPhone) return true;
+        if (w.userId === `usr_${cleanPhone}` || w.userId === `usr-${cleanPhone}`) return true;
+      }
+      if (cleanEmail && w.userEmail && w.userEmail.trim().toLowerCase() === cleanEmail) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const matchedFormWallet = findCustomerWalletRecord({
+    userId: deductUserIdInput,
+    phone: deductPhoneInput,
+    email: deductEmailInput,
+  });
+
+  const handleOpenQuickDeductModal = (target: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    sourceLabel: string;
+  }) => {
+    const matched = findCustomerWalletRecord(target);
+    setDeductModalAmountInput('500');
+    setDeductModalTarget({
+      userId: matched?.userId || target.userId,
+      email: matched?.userEmail || target.email,
+      phone: matched?.userPhone || target.phone,
+      userName: matched?.userName || target.userName,
+      currentBalance: matched?.walletBalance,
+      sourceLabel: target.sourceLabel,
+    });
+  };
+
+  const handleSubmitDeductForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onDeductWallet || isSubmittingDeduct) return;
+    const email = deductEmailInput.trim();
+    const phone = deductPhoneInput.trim();
+    const userId = deductUserIdInput.trim();
+    const userName = deductUserNameInput.trim();
+    const parsedAmount = Math.round(Number(deductAmountInput.replace(/,/g, '').trim()));
+
+    if (!email && !phone && !userId) {
+      onNotify(
+        'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        'warn',
+      );
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      onNotify('နှုတ်ယူမည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+
+    setIsSubmittingDeduct(true);
+    try {
+      const res = await onDeductWallet({
+        email: email || undefined,
+        phone: phone || undefined,
+        userId: userId || undefined,
+        userName: userName || undefined,
+        amount: parsedAmount,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Wallet balance deduction failed.', 'error');
+        return;
+      }
+      const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : 0;
+      const deducted = typeof res.actualDeducted === 'number' ? res.actualDeducted : Math.max(0, prevBal - newBal);
+      onNotify(
+        `Silent Wallet Deduction: -${formatMmk(deducted)} (${formatMmk(prevBal)} → ${formatMmk(newBal)})`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingDeduct(false);
+    }
+  };
+
+  const handleConfirmQuickDeduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deductModalTarget || !onDeductWallet || isSubmittingDeduct) return;
+    const parsedAmount = Math.round(Number(deductModalAmountInput.replace(/,/g, '').trim()));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      onNotify('နှုတ်ယူမည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+
+    setIsSubmittingDeduct(true);
+    try {
+      const res = await onDeductWallet({
+        userId: deductModalTarget.userId,
+        email: deductModalTarget.email,
+        phone: deductModalTarget.phone,
+        userName: deductModalTarget.userName,
+        amount: parsedAmount,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Wallet balance deduction failed.', 'error');
+        return;
+      }
+      const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : 0;
+      const deducted = typeof res.actualDeducted === 'number' ? res.actualDeducted : Math.max(0, prevBal - newBal);
+      setDeductModalTarget(null);
+      setDeductModalAmountInput('500');
+      onNotify(
+        `${deductModalTarget.sourceLabel}: -${formatMmk(deducted)} နှုတ်ယူပြီးပါပြီ (${formatMmk(prevBal)} → ${formatMmk(newBal)})`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingDeduct(false);
+    }
+  };
+
+  const handleCheckTelegramStatus = async () => {
+    if (!onCheckTelegramWebhook || isCheckingTelegram) return;
+    setIsCheckingTelegram(true);
+    setTelegramStatusError(null);
+    try {
+      const res = await onCheckTelegramWebhook(
+        typeof window !== 'undefined' ? window.location.origin : undefined,
+      );
+      if (!res.ok || !res.status) {
+        const errMsg = res.error || 'Failed to check Telegram webhook status';
+        setTelegramStatusError(errMsg);
+        onNotify(errMsg, 'error');
+        return;
+      }
+      setTelegramStatus(res.status);
+      onNotify('Telegram webhook status updated.', 'success');
+    } finally {
+      setIsCheckingTelegram(false);
+    }
+  };
+
+  const handleSyncTelegramWebhook = async () => {
+    if (!onSyncTelegramWebhook || isSyncingTelegram) return;
+    setIsSyncingTelegram(true);
+    setTelegramStatusError(null);
+    try {
+      const res = await onSyncTelegramWebhook(
+        typeof window !== 'undefined' ? window.location.origin : undefined,
+      );
+      if (!res.ok || !res.status) {
+        const errMsg = res.error || 'Failed to sync Telegram webhook';
+        setTelegramStatusError(errMsg);
+        onNotify(errMsg, 'error');
+        return;
+      }
+      setTelegramStatus(res.status);
+      onNotify('Telegram webhook synced to this site!', 'success');
+    } finally {
+      setIsSyncingTelegram(false);
+    }
+  };
+
   const handleConfirmReject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rejectTarget) return;
     const cleanReason = rejectReasonInput.trim();
 
-    if (rejectTarget.type === 'order') {
-      await onRejectOrder(rejectTarget.item.id, cleanReason || undefined);
+    try {
+      if (rejectTarget.type === 'order') {
+        await onRejectOrder(rejectTarget.item.id, cleanReason || undefined);
+        onNotify(
+          cleanReason
+            ? `Order ${rejectTarget.item.orderNo} ကို "${cleanReason}" ဖြင့် ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။`
+            : `Order ${rejectTarget.item.orderNo} ကို ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။`,
+          'warn',
+        );
+      } else {
+        await onRejectRecharge(rejectTarget.item.id, cleanReason || undefined);
+        onNotify(
+          cleanReason
+            ? `${rejectTarget.item.rechargeNo} ကို "${cleanReason}" ဖြင့် ငြင်းပယ်ပြီးပါပြီ။`
+            : `${rejectTarget.item.rechargeNo} ကို ငြင်းပယ်ပြီးပါပြီ။`,
+          'warn',
+        );
+      }
+
+      setRejectTarget(null);
+      setRejectReasonInput('');
+    } catch (err) {
       onNotify(
-        cleanReason
-          ? `Order ${rejectTarget.item.orderNo} ကို "${cleanReason}" ဖြင့် ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။`
-          : `Order ${rejectTarget.item.orderNo} ကို ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။`,
-        'warn',
-      );
-    } else {
-      await onRejectRecharge(rejectTarget.item.id, cleanReason || undefined);
-      onNotify(
-        cleanReason
-          ? `${rejectTarget.item.rechargeNo} ကို "${cleanReason}" ဖြင့် ငြင်းပယ်ပြီးပါပြီ။`
-          : `${rejectTarget.item.rechargeNo} ကို ငြင်းပယ်ပြီးပါပြီ။`,
-        'warn',
+        err instanceof Error ? err.message : 'Reject action failed. Please try again.',
+        'error',
       );
     }
-
-    setRejectTarget(null);
-    setRejectReasonInput('');
   };
 
   const handleUnlock = async (e: React.FormEvent) => {
@@ -1144,7 +1445,7 @@ export function AdminPanelModal({
 
       await onUpdateAdminPin(cleanNew);
       if (onUnlockAdmin) {
-        void onUnlockAdmin(cleanNew);
+        await onUnlockAdmin(cleanNew);
       }
       setCurrentPinInput('');
       setNewPinInput('');
@@ -2009,6 +2310,7 @@ export function AdminPanelModal({
                 <button
                   type="button"
                   onClick={() => {
+                    onLockAdmin?.();
                     setUnlocked(false);
                     setPinInput('');
                     resetPinChangeForm();
@@ -2064,8 +2366,8 @@ export function AdminPanelModal({
         ) : (
           /* Unlocked Admin Workspace */
           <div className="p-4 overflow-y-auto space-y-3.5">
-            {/* 9-Tab Workspace Navigation */}
-            <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl">
+            {/* Admin Workspace Navigation */}
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl">
               <button
                 type="button"
                 onClick={() => setActiveTab('recharges')}
@@ -2159,6 +2461,19 @@ export function AdminPanelModal({
 
               <button
                 type="button"
+                onClick={() => setActiveTab('wallets')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'wallets'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-emerald-700 hover:bg-emerald-50'
+                }`}
+              >
+                <Coins className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Wallets ({safeCustomerWallets.length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('warnings')}
                 className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                   activeTab === 'warnings'
@@ -2197,6 +2512,38 @@ export function AdminPanelModal({
               </button>
             </div>
 
+            {isSupabaseConfigured && (adminSyncError || adminServiceRoleConfigured === false) && (
+              <div
+                role="alert"
+                className="rounded-2xl bg-red-50 border border-red-200 p-3 flex items-start justify-between gap-2.5 text-red-900"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div className="text-[11px] leading-relaxed min-w-0">
+                    <div className="font-extrabold">
+                      {adminServiceRoleConfigured === false
+                        ? 'Global Admin Sync Setup Required (SUPABASE_SERVICE_ROLE_KEY)'
+                        : 'Admin Cloud Sync Error'}
+                    </div>
+                    <p className="text-red-800 mt-0.5 break-words">
+                      {adminSyncError ||
+                        'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Customer အားလုံး၏ Order နှင့် Recharge များကို မဆွဲယူနိုင်သေးပါ။'}
+                    </p>
+                  </div>
+                </div>
+                {onRefreshCloud && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={() => void onRefreshCloud()}
+                    className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-[11px] font-bold shrink-0 hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                  >
+                    {isSyncingCloud ? 'Syncing...' : 'Retry'}
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* TAB 1: RECHARGES */}
             {activeTab === 'recharges' && (
               safeRecharges.length === 0 ? (
@@ -2206,7 +2553,8 @@ export function AdminPanelModal({
               ) : (
                 <div className="space-y-2.5">
                   {safeRecharges.map((item) => {
-                    const isConfirmed = item.status === 'အတည်ပြုပြီး';
+                    const isConfirmed =
+                      item.status === 'အတည်ပြုပြီး' || item.status === 'ပြီးစီးပါပြီ';
                     const isRejected = item.status === 'ပယ်ဖျက်ပြီး';
                     const isPending = !isConfirmed && !isRejected;
                     const hasBanIdentifier = Boolean(
@@ -2284,7 +2632,7 @@ export function AdminPanelModal({
                             ) : (
                               <Clock className="w-3.5 h-3.5" />
                             )}
-                            <span>{item.status}</span>
+                            <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : item.status}</span>
                           </span>
                         </div>
 
@@ -2295,7 +2643,7 @@ export function AdminPanelModal({
                           </div>
                         )}
 
-                        {(isPending || (hasBanIdentifier && (onBanUser || onSendWarning))) && (
+                        {(isPending || (hasBanIdentifier && (onBanUser || onSendWarning || onDeductWallet))) && (
                           <div className="pt-2 border-t border-[#f3e4c3] flex flex-wrap items-center justify-end gap-2">
                             {isPending && item.screenshotPreview && (
                               <button
@@ -2304,6 +2652,24 @@ export function AdminPanelModal({
                                 className="px-3 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[11px] font-bold text-[#292012] cursor-pointer mr-auto"
                               >
                                 View Slip
+                              </button>
+                            )}
+                            {hasBanIdentifier && onDeductWallet && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenQuickDeductModal({
+                                    userId: item.userId,
+                                    email: item.userEmail,
+                                    phone: item.userPhone,
+                                    userName: item.userName,
+                                    sourceLabel: item.rechargeNo,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 cursor-pointer"
+                              >
+                                <MinusCircle className="w-3 h-3" />
+                                <span>Deduct</span>
                               </button>
                             )}
                             {hasBanIdentifier && onSendWarning && (
@@ -2383,15 +2749,22 @@ export function AdminPanelModal({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await onApproveRecharge(item.id);
-                                    onNotify(
-                                      `${item.rechargeNo} (${formatMmk(item.amountMmk)}) ကို အတည်ပြုပြီး Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။`,
-                                      'success',
-                                    );
+                                    try {
+                                      await onApproveRecharge(item.id);
+                                      onNotify(
+                                        `${item.rechargeNo} (${formatMmk(item.amountMmk)}) ပြီးစီးပါပြီ — Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။`,
+                                        'success',
+                                      );
+                                    } catch (err) {
+                                      onNotify(
+                                        err instanceof Error ? err.message : 'Recharge approval failed',
+                                        'error',
+                                      );
+                                    }
                                   }}
                                   className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#f59e0b] to-[#d97706] text-white text-[11px] font-bold hover:brightness-105 cursor-pointer"
                                 >
-                                  Verify &amp; Credit
+                                  Verify &amp; ပြီးစီးပါပြီ
                                 </button>
                               </>
                             )}
@@ -2413,7 +2786,8 @@ export function AdminPanelModal({
               ) : (
                 <div className="space-y-2.5">
                   {safeOrders.map((order) => {
-                    const isConfirmed = order.status === 'အတည်ပြုပြီး';
+                    const isConfirmed =
+                      order.status === 'အတည်ပြုပြီး' || order.status === 'ပြီးစီးပါပြီ';
                     const isProcessing = order.status === 'လုပ်ဆောင်နေပါသည်';
                     const isRejected = order.status === 'ပယ်ဖျက်ပြီး';
                     const isActionable = !isConfirmed && !isRejected;
@@ -2490,7 +2864,7 @@ export function AdminPanelModal({
                             ) : (
                               <Clock className="w-3.5 h-3.5" />
                             )}
-                            <span>{order.status}</span>
+                            <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : order.status}</span>
                           </span>
                         </div>
 
@@ -2501,10 +2875,28 @@ export function AdminPanelModal({
                           </div>
                         )}
 
-                        {(isActionable || (hasBanIdentifier && (onBanUser || onSendWarning))) && (
+                        {(isActionable || (hasBanIdentifier && (onBanUser || onSendWarning || onDeductWallet))) && (
                           <div className="pt-2 border-t border-[#f3e4c3] flex flex-wrap items-center justify-end gap-2">
-                            {hasBanIdentifier && (onBanUser || onSendWarning) && (
+                            {hasBanIdentifier && (onBanUser || onSendWarning || onDeductWallet) && (
                               <div className="flex flex-wrap items-center gap-1.5 mr-auto">
+                                {onDeductWallet && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOpenQuickDeductModal({
+                                        userId: order.userId,
+                                        email: order.userEmail,
+                                        phone: order.userPhone,
+                                        userName: order.userName,
+                                        sourceLabel: order.orderNo,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 cursor-pointer"
+                                  >
+                                    <MinusCircle className="w-3 h-3" />
+                                    <span>Deduct</span>
+                                  </button>
+                                )}
                                 {onSendWarning && (
                                   <button
                                     type="button"
@@ -2585,11 +2977,18 @@ export function AdminPanelModal({
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      await onProcessOrder(order.id);
-                                      onNotify(
-                                        `Order ${order.orderNo} ကို လုပ်ဆောင်နေပါသည် အဖြစ် ပြောင်းလဲပြီးပါပြီ။`,
-                                        'info',
-                                      );
+                                      try {
+                                        await onProcessOrder(order.id);
+                                        onNotify(
+                                          `Order ${order.orderNo} ကို လုပ်ဆောင်နေပါသည် အဖြစ် ပြောင်းလဲပြီးပါပြီ။`,
+                                          'info',
+                                        );
+                                      } catch (err) {
+                                        onNotify(
+                                          err instanceof Error ? err.message : 'Failed to update order status',
+                                          'error',
+                                        );
+                                      }
                                     }}
                                     className="px-3 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold hover:bg-sky-100 cursor-pointer"
                                   >
@@ -2599,15 +2998,22 @@ export function AdminPanelModal({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await onApproveOrder(order.id);
-                                    onNotify(
-                                      `Order ${order.orderNo} ကို အတည်ပြုပြီးပါပြီ။`,
-                                      'success',
-                                    );
+                                    try {
+                                      await onApproveOrder(order.id);
+                                      onNotify(
+                                        `Order ${order.orderNo} ပြီးစီးပါပြီ။`,
+                                        'success',
+                                      );
+                                    } catch (err) {
+                                      onNotify(
+                                        err instanceof Error ? err.message : 'Order approval failed',
+                                        'error',
+                                      );
+                                    }
                                   }}
                                   className="px-3.5 py-1.5 rounded-lg bg-[#15803d] text-white text-[11px] font-bold hover:bg-[#166534] cursor-pointer"
                                 >
-                                  Approve Order
+                                  ပြီးစီးပါပြီ (Complete)
                                 </button>
                               </>
                             )}
@@ -3300,6 +3706,277 @@ export function AdminPanelModal({
                 </div>
               </div>
             )}
+
+            {/* TAB 8B: SILENT CUSTOMER WALLET DEDUCTION */}
+            {activeTab === 'wallets' && (() => {
+              const query = walletSearchInput.trim().toLowerCase();
+              const normalizedPhoneQuery = normalizePhone(walletSearchInput.trim());
+              const filteredWallets = safeCustomerWallets.filter((w) => {
+                if (!query) return true;
+                if (w.userName?.toLowerCase().includes(query)) return true;
+                if (w.userEmail?.toLowerCase().includes(query)) return true;
+                if (w.userId?.toLowerCase().includes(query)) return true;
+                if (w.userPhone?.toLowerCase().includes(query)) return true;
+                if (
+                  normalizedPhoneQuery &&
+                  normalizePhone(w.userPhone || '').includes(normalizedPhoneQuery)
+                ) {
+                  return true;
+                }
+                return false;
+              });
+              const parsedFormAmount = Math.max(
+                0,
+                Math.round(Number(deductAmountInput.replace(/,/g, '').trim()) || 0),
+              );
+              const previewAfterDeduct = matchedFormWallet
+                ? Math.max(0, matchedFormWallet.walletBalance - parsedFormAmount)
+                : null;
+
+              return (
+                <div className="space-y-3.5">
+                  <form
+                    onSubmit={handleSubmitDeductForm}
+                    className="bg-white border border-emerald-200 rounded-2xl p-4 space-y-3"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                        <Wallet className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="text-xs font-extrabold text-[#292012]">
+                          Customer Wallet ငွေပြန်နှုတ်ရန် (Silent Deduction)
+                        </h3>
+                        <p className="text-[11px] text-[#786446]">
+                          Customer ၏ <span className="font-mono-num">users_activity</span> Wallet လက်ကျန်ငွေမှ သတ်မှတ် MMK ပမာဏကို တိတ်တဆိတ် နှုတ်ယူပါမည် (0 အောက် မကျပါ · Customer ဘက်တွင် Alert / Warning မပေါ်ပါ)။
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                          Email
+                        </label>
+                        <input
+                          type="email"
+                          value={deductEmailInput}
+                          onChange={(e) => setDeductEmailInput(e.target.value)}
+                          placeholder="customer@example.com"
+                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                          Phone Number
+                        </label>
+                        <input
+                          type="text"
+                          value={deductPhoneInput}
+                          onChange={(e) => setDeductPhoneInput(e.target.value)}
+                          placeholder="09xxxxxxxxx"
+                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                          User ID
+                        </label>
+                        <input
+                          type="text"
+                          value={deductUserIdInput}
+                          onChange={(e) => setDeductUserIdInput(e.target.value)}
+                          placeholder="usr_09xxxxxxxxx or UID"
+                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                          Customer Name (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={deductUserNameInput}
+                          onChange={(e) => setDeductUserNameInput(e.target.value)}
+                          placeholder="Customer display name"
+                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+
+                    {matchedFormWallet && (
+                      <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0">
+                          <div className="font-bold text-emerald-950 truncate">
+                            Matched: {matchedFormWallet.userName || matchedFormWallet.userId}
+                          </div>
+                          <div className="font-mono-num text-[10px] text-emerald-800 truncate">
+                            {[
+                              matchedFormWallet.userPhone,
+                              matchedFormWallet.userEmail,
+                              matchedFormWallet.userId,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono-num">
+                          <div className="font-extrabold text-emerald-900">
+                            Current: {formatMmk(matchedFormWallet.walletBalance)}
+                          </div>
+                          {parsedFormAmount > 0 && previewAfterDeduct !== null && (
+                            <div className="text-[10px] font-bold text-emerald-700">
+                              After Deduct: {formatMmk(previewAfterDeduct)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold text-[#786446]">
+                        Quick Deduct Amounts (MMK)
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {QUICK_DEDUCT_AMOUNTS.map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => setDeductAmountInput(String(amt))}
+                            className={`px-3 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
+                              parsedFormAmount === amt
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-emerald-400'
+                            }`}
+                          >
+                            -{formatMmk(amt)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                        Custom Deduct Amount (MMK)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={deductAmountInput}
+                        onChange={(e) => setDeductAmountInput(e.target.value)}
+                        placeholder="500, 1000, or custom amount"
+                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSubmittingDeduct || !onDeductWallet}
+                      className="w-full h-11 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
+                    >
+                      <MinusCircle className="w-4 h-4" />
+                      <span>
+                        {isSubmittingDeduct
+                          ? 'Deducting...'
+                          : parsedFormAmount > 0
+                            ? `Deduct ${formatMmk(parsedFormAmount)} (Silent)`
+                            : 'Deduct Wallet Balance (Silent)'}
+                      </span>
+                    </button>
+                  </form>
+
+                  {/* Customer Wallets List */}
+                  <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-[#292012]">
+                          Customer Wallets ({filteredWallets.length})
+                        </h4>
+                        <p className="text-[10px] text-[#786446] font-mono-num">
+                          Table: users_activity
+                        </p>
+                      </div>
+                      <input
+                        type="text"
+                        value={walletSearchInput}
+                        onChange={(e) => setWalletSearchInput(e.target.value)}
+                        placeholder="Search name, phone, email, UID..."
+                        className="w-full sm:w-56 px-3 py-1.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-[11px] text-[#292012] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    {filteredWallets.length === 0 ? (
+                      <div className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-5 text-center text-xs text-[#786446]">
+                        {safeCustomerWallets.length === 0
+                          ? 'Customer Wallet မှတ်တမ်း မရှိသေးပါ။'
+                          : 'ရှာဖွေမှုနှင့် ကိုက်ညီသော Customer မရှိပါ။'}
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-[360px] overflow-y-auto pr-0.5">
+                        {filteredWallets.map((wallet) => (
+                          <div
+                            key={wallet.userId}
+                            className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-bold text-[#292012]">
+                                  {wallet.userName || 'Customer'}
+                                </span>
+                                {wallet.userPhone && (
+                                  <span className="font-mono-num text-[11px] font-bold text-[#786446]">
+                                    {wallet.userPhone}
+                                  </span>
+                                )}
+                                {wallet.userEmail && (
+                                  <span className="font-mono-num text-[11px] text-[#786446]">
+                                    {wallet.userEmail}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-mono-num text-[10px] text-[#9c8665] truncate">
+                                UID: {wallet.userId}
+                                {wallet.lastLoginAt ? ` · Last active: ${wallet.lastLoginAt}` : ''}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                              <span className="font-mono-num text-xs font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                                {formatMmk(wallet.walletBalance)}
+                              </span>
+                              {onDeductWallet && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeductUserIdInput(wallet.userId || '');
+                                    setDeductEmailInput(wallet.userEmail || '');
+                                    setDeductPhoneInput(wallet.userPhone || '');
+                                    setDeductUserNameInput(wallet.userName || '');
+                                    handleOpenQuickDeductModal({
+                                      userId: wallet.userId,
+                                      email: wallet.userEmail,
+                                      phone: wallet.userPhone,
+                                      userName: wallet.userName,
+                                      sourceLabel:
+                                        wallet.userName || wallet.userPhone || wallet.userEmail || wallet.userId,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700 cursor-pointer"
+                                >
+                                  <MinusCircle className="w-3 h-3" />
+                                  <span>Deduct</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* TAB 4: PAYMENT CHANNELS MANAGER */}
             {activeTab === 'payments' && (
@@ -4614,8 +5291,15 @@ export function AdminPanelModal({
                             type="button"
                             onClick={async () => {
                               setConfirmResetAllClaims(false);
-                              await onResetAllVipClaims();
-                              onNotify('VIP Bonus Claim မှတ်တမ်းအားလုံးကို Reset လုပ်ပြီးပါပြီ။', 'info');
+                              try {
+                                await onResetAllVipClaims();
+                                onNotify('VIP Bonus Claim မှတ်တမ်းအားလုံးကို Reset လုပ်ပြီးပါပြီ။', 'info');
+                              } catch (err) {
+                                onNotify(
+                                  err instanceof Error ? err.message : 'Failed to reset VIP claims',
+                                  'error',
+                                );
+                              }
                             }}
                             className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
                           >
@@ -4683,8 +5367,15 @@ export function AdminPanelModal({
                                   type="button"
                                   onClick={async () => {
                                     setConfirmResetClaimId(null);
-                                    await onResetVipClaim(claim.id);
-                                    onNotify(`${claim.tierName} Claim ကို Reset လုပ်ပြီးပါပြီ (ပြန် Claim နိုင်ပါပြီ)။`, 'info');
+                                    try {
+                                      await onResetVipClaim(claim.id);
+                                      onNotify(`${claim.tierName} Claim ကို Reset လုပ်ပြီးပါပြီ (ပြန် Claim နိုင်ပါပြီ)။`, 'info');
+                                    } catch (err) {
+                                      onNotify(
+                                        err instanceof Error ? err.message : 'Failed to reset VIP claim',
+                                        'error',
+                                      );
+                                    }
                                   }}
                                   className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
                                 >
@@ -6344,6 +7035,120 @@ export function AdminPanelModal({
                     </div>
                   )}
                 </div>
+
+                {/* Telegram Bot & Webhook Diagnostics + Sync */}
+                {isSupabaseConfigured && (onCheckTelegramWebhook || onSyncTelegramWebhook) && (
+                  <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-sky-50 border border-sky-200 text-sky-700 flex items-center justify-center shrink-0">
+                          <Send className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-bold text-[#292012]">
+                            Telegram Bot &amp; Webhook Sync
+                          </h3>
+                          <p className="text-[11px] text-[#786446]">
+                            Telegram မှ Button နှိပ်ခြင်းနှင့် /deduct, /balance Command များ Website နှင့် တိုက်ရိုက်ချိတ်ဆက်ရန်
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onCheckTelegramWebhook && (
+                          <button
+                            type="button"
+                            disabled={isCheckingTelegram || isSyncingTelegram}
+                            onClick={handleCheckTelegramStatus}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[11px] font-bold text-[#292012] hover:bg-[#fef3c7] cursor-pointer disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${isCheckingTelegram ? 'animate-spin' : ''}`}
+                            />
+                            <span>{isCheckingTelegram ? 'Checking...' : 'Check Status'}</span>
+                          </button>
+                        )}
+                        {onSyncTelegramWebhook && (
+                          <button
+                            type="button"
+                            disabled={isSyncingTelegram || isCheckingTelegram}
+                            onClick={handleSyncTelegramWebhook}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-600 text-white text-[11px] font-bold hover:bg-sky-700 cursor-pointer disabled:opacity-60"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>
+                              {isSyncingTelegram ? 'Syncing...' : 'Sync Webhook to This Site'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {telegramStatusError && (
+                      <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-[11px] text-red-800 break-words">
+                        {telegramStatusError}
+                      </div>
+                    )}
+
+                    {telegramStatus && (() => {
+                      const webhookMatchesSite =
+                        Boolean(telegramStatus.webhookUrl) &&
+                        (!telegramStatus.expectedWebhookUrl ||
+                          telegramStatus.webhookUrl === telegramStatus.expectedWebhookUrl);
+                      return (
+                        <div className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-3 space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                !telegramStatus.configured
+                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                  : webhookMatchesSite
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                    : 'bg-amber-100 text-amber-800 border border-amber-300'
+                              }`}
+                            >
+                              {!telegramStatus.configured
+                                ? 'Not Configured'
+                                : webhookMatchesSite
+                                  ? 'Webhook Active & Matched'
+                                  : 'Webhook URL Mismatch — Click Sync'}
+                            </span>
+                            <span className="font-mono-num text-[10px] text-[#786446]">
+                              Pending Updates: {telegramStatus.pendingUpdateCount} · Secret:{' '}
+                              {telegramStatus.secretConfigured ? 'Set' : 'Not Set'}
+                            </span>
+                          </div>
+                          <div className="font-mono-num text-[10px] text-[#292012] break-all">
+                            <span className="font-bold text-[#786446]">Current URL: </span>
+                            {telegramStatus.webhookUrl || '(Empty)'}
+                          </div>
+                          {telegramStatus.expectedWebhookUrl && (
+                            <div className="font-mono-num text-[10px] text-[#786446] break-all">
+                              <span className="font-bold">This Site URL: </span>
+                              {telegramStatus.expectedWebhookUrl}
+                            </div>
+                          )}
+                          {telegramStatus.lastErrorMessage && (
+                            <div className="font-mono-num text-[10px] text-red-700 break-words">
+                              <span className="font-bold">Last Error: </span>
+                              {telegramStatus.lastErrorMessage}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    <div className="rounded-xl bg-sky-50/70 border border-sky-200 px-3 py-2 text-[10px] text-sky-900 space-y-0.5">
+                      <div className="font-bold">Telegram Admin Commands (Silent Wallet Control):</div>
+                      <div className="font-mono-num">
+                        • /deduct &lt;phone|email|userId&gt; &lt;amount&gt; (e.g. /deduct 09123456789 500)
+                      </div>
+                      <div className="font-mono-num">
+                        • /balance &lt;phone|email|userId&gt; · Or tap 💸 ငွေနှုတ်မည် under any Order/Recharge alert
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -7278,6 +8083,149 @@ export function AdminPanelModal({
                 </form>
               </div>
             )}
+
+            {/* Quick Silent Wallet Deduction Modal */}
+            {deductModalTarget && (() => {
+              const liveMatched = findCustomerWalletRecord(deductModalTarget);
+              const currentBal =
+                liveMatched?.walletBalance ?? deductModalTarget.currentBalance;
+              const parsedModalAmount = Math.max(
+                0,
+                Math.round(Number(deductModalAmountInput.replace(/,/g, '').trim()) || 0),
+              );
+              const afterBal =
+                typeof currentBal === 'number'
+                  ? Math.max(0, currentBal - parsedModalAmount)
+                  : null;
+
+              return (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="quick-deduct-modal-title"
+                  onClick={() => {
+                    setDeductModalTarget(null);
+                    setDeductModalAmountInput('500');
+                  }}
+                  className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+                >
+                  <form
+                    onSubmit={handleConfirmQuickDeduct}
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-emerald-200 shadow-2xl overflow-hidden"
+                  >
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-emerald-100 bg-white">
+                      <div className="min-w-0">
+                        <h3
+                          id="quick-deduct-modal-title"
+                          className="text-sm font-bold text-emerald-800 truncate flex items-center gap-1.5"
+                        >
+                          <MinusCircle className="w-4 h-4 shrink-0" />
+                          <span>Deduct Wallet ({deductModalTarget.sourceLabel})</span>
+                        </h3>
+                        <p className="text-[11px] text-[#786446] truncate font-mono-num">
+                          {[
+                            deductModalTarget.userName,
+                            deductModalTarget.phone,
+                            deductModalTarget.email,
+                            deductModalTarget.userId,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeductModalTarget(null);
+                          setDeductModalAmountInput('500');
+                        }}
+                        aria-label="Close deduct wallet modal"
+                        className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="p-4 space-y-3">
+                      {typeof currentBal === 'number' && (
+                        <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center justify-between font-mono-num text-[11px]">
+                          <span className="font-bold text-emerald-900">
+                            Current Balance: {formatMmk(currentBal)}
+                          </span>
+                          {parsedModalAmount > 0 && afterBal !== null && (
+                            <span className="font-bold text-emerald-700">
+                              After: {formatMmk(afterBal)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {QUICK_DEDUCT_AMOUNTS.map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => setDeductModalAmountInput(String(amt))}
+                            className={`px-2.5 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
+                              parsedModalAmount === amt
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white text-[#292012] border-[#e8cfa0] hover:border-emerald-400'
+                            }`}
+                          >
+                            -{formatMmk(amt)}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="admin-quick-deduct-amount"
+                          className="block text-[11px] font-bold text-[#786446] mb-1"
+                        >
+                          Deduct Amount (MMK)
+                        </label>
+                        <input
+                          id="admin-quick-deduct-amount"
+                          type="number"
+                          min={1}
+                          step={1}
+                          autoFocus
+                          value={deductModalAmountInput}
+                          onChange={(e) => setDeductModalAmountInput(e.target.value)}
+                          placeholder="500, 1000, or custom amount"
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <p className="text-[10px] text-[#786446]">
+                        * Wallet လက်ကျန်ငွေ 0 အောက် မကျစေဘဲ တိတ်တဆိတ် နှုတ်ယူပါမည် (Customer ဘက်တွင် Alert / Warning မပေါ်ပါ)။
+                      </p>
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeductModalTarget(null);
+                            setDeductModalAmountInput('500');
+                          }}
+                          className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSubmittingDeduct}
+                          className="flex-1 h-11 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
+                        >
+                          {isSubmittingDeduct ? 'Deducting...' : 'Confirm Deduct'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                </div>
+              );
+            })()}
 
             {/* Slip Preview Lightbox */}
             {previewSlipUrl && (

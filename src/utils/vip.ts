@@ -1,11 +1,11 @@
-import { normalizePhone } from './phone';
+import { normalizePhone } from './phone.js';
 import type {
   OrderRecord,
   UserAccount,
   VipBadgeColor,
   VipClaimRecord,
   VipTier,
-} from '../types/store';
+} from '../types/store.js';
 
 export interface VipColorPreset {
   id: VipBadgeColor;
@@ -240,7 +240,10 @@ export function computeCustomerVipSummary(params: {
   let completedOrdersCount = 0;
   for (const ord of safeOrders) {
     if (!ord) continue;
-    if (ord.status === 'အတည်ပြုပြီး' && belongsToUser(ord, params.user)) {
+    if (
+      (ord.status === 'အတည်ပြုပြီး' || ord.status === 'ပြီးစီးပါပြီ') &&
+      belongsToUser(ord, params.user)
+    ) {
       totalSpentMmk += Math.max(0, Number(ord.totalPriceMmk) || 0);
       completedOrdersCount += 1;
     }

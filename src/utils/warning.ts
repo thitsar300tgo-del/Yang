@@ -2,8 +2,8 @@ import type {
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
-} from '../types/store';
-import { normalizePhone } from './phone';
+} from '../types/store.js';
+import { normalizePhone } from './phone.js';
 
 export const QUICK_WARNING_REASONS = [
   'ပြေစာမှားယွင်းတင်ခြင်း / မသမာမှု သံသယရှိခြင်း',

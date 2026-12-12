@@ -1,5 +1,6 @@
 import type {
   BannedUserRecord,
+  CustomerWalletRecord,
   GameItem,
   OrderRecord,
   OrderStatus,
@@ -11,6 +12,7 @@ import type {
   SpinWheelSegment,
   SpinWheelSettings,
   SupportContactSettings,
+  TelegramWebhookStatus,
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
@@ -164,7 +166,12 @@ export function formatDbTimestamp(isoOrStr: string | null | undefined): string {
 function normalizeStatus(raw: string | null | undefined): OrderStatus {
   const str = typeof raw === 'string' ? raw : '';
   const lower = str.trim().toLowerCase();
-  if (str === 'အတည်ပြုပြီး' || lower === 'approved' || lower === 'completed') {
+  if (
+    str === 'အတည်ပြုပြီး' ||
+    str === 'ပြီးစီးပါပြီ' ||
+    lower === 'approved' ||
+    lower === 'completed'
+  ) {
     return 'အတည်ပြုပြီး';
   }
   if (
@@ -296,6 +303,7 @@ export function mapUserWarningRowToRecord(row: DbUserWarningRow): UserWarningRec
 }
 
 export interface CloudSnapshot {
+  hasAuthenticatedSession?: boolean;
   orders: OrderRecord[];
   recharges: RechargeRecord[];
   shopSettings?: Partial<ShopSettings>;
@@ -309,15 +317,41 @@ export interface CloudSnapshot {
   userSpinsUsedToday?: number;
 }
 
-function buildSafeOwnerOrFilter(user: {
-  userId?: string;
-  phone?: string;
-  email?: string;
-}): string | null {
+function collectUserIds(
+  user: { userId?: string; phone?: string } | null | undefined,
+  extraUserIds?: string[],
+): string[] {
+  const set = new Set<string>();
+  const addId = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const clean = raw.trim();
+    if (clean && /^[a-zA-Z0-9_-]{2,120}$/.test(clean)) {
+      set.add(clean);
+    }
+  };
+  addId(user?.userId);
+  const cleanPhone = normalizePhone(user?.phone || '');
+  if (cleanPhone) {
+    addId(deriveUserIdFromPhone(cleanPhone));
+    addId(`usr-${cleanPhone}`);
+  }
+  if (Array.isArray(extraUserIds)) {
+    for (const id of extraUserIds) addId(id);
+  }
+  return Array.from(set);
+}
+
+function buildSafeOwnerOrFilter(
+  user: {
+    userId?: string;
+    phone?: string;
+    email?: string;
+  },
+  extraUserIds?: string[],
+): string | null {
   const clauses: string[] = [];
-  const cleanUserId = typeof user.userId === 'string' ? user.userId.trim() : '';
-  if (cleanUserId && /^[a-zA-Z0-9_-]{2,120}$/.test(cleanUserId)) {
-    clauses.push(`user_id.eq.${cleanUserId}`);
+  for (const uid of collectUserIds(user, extraUserIds)) {
+    clauses.push(`user_id.eq.${uid}`);
   }
   const cleanPhone = normalizePhone(user.phone || '');
   if (cleanPhone && /^[0-9+]{5,20}$/.test(cleanPhone)) {
@@ -329,6 +363,47 @@ function buildSafeOwnerOrFilter(user: {
     /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanEmail)
   ) {
     clauses.push(`user_email.ilike.${cleanEmail}`);
+  }
+  return clauses.length > 0 ? clauses.join(',') : null;
+}
+
+function matchesVerifiedCustomer(
+  record: { userId?: string; userPhone?: string; userEmail?: string } | null | undefined,
+  filterAccount: UserAccount,
+  extraUserIds: string[],
+): boolean {
+  if (!record) return false;
+  if (belongsToUser(record, filterAccount)) return true;
+  if (
+    typeof record.userId === 'string' &&
+    record.userId.trim() &&
+    extraUserIds.includes(record.userId.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildSafeActivityOrFilter(user: {
+  userId?: string;
+  phone?: string;
+  email?: string;
+}): string | null {
+  const clauses: string[] = [];
+  const cleanUserId = typeof user.userId === 'string' ? user.userId.trim() : '';
+  if (cleanUserId && /^[a-zA-Z0-9_-]{2,120}$/.test(cleanUserId)) {
+    clauses.push(`user_id.eq.${cleanUserId}`);
+  }
+  const cleanPhone = normalizePhone(user.phone || '');
+  if (cleanPhone && /^[0-9+]{5,20}$/.test(cleanPhone)) {
+    clauses.push(`phone_number.eq.${cleanPhone}`);
+  }
+  const cleanEmail = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
+  if (
+    cleanEmail &&
+    /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanEmail)
+  ) {
+    clauses.push(`email.ilike.${cleanEmail}`);
   }
   return clauses.length > 0 ? clauses.join(',') : null;
 }
@@ -473,6 +548,81 @@ export async function fetchCloudMyWarnings(params?: {
   return [];
 }
 
+async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
+  ok: boolean;
+  serviceRoleConfigured?: boolean;
+  orders: OrderRecord[];
+  recharges: RechargeRecord[];
+  vipClaims: VipClaimRecord[];
+  banStatus: BannedUserRecord | null;
+  warnings: UserWarningRecord[];
+  userWalletBalance?: number;
+  resolvedUserIds?: string[];
+}> {
+  try {
+    const res = await fetch('/api/customer/history', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      serviceRoleConfigured?: boolean;
+      orders?: DbOrderRow[];
+      recharges?: DbRechargeRow[];
+      vipClaims?: DbVipClaimRow[];
+      banStatus?: DbBannedUserRow | null;
+      warnings?: DbUserWarningRow[];
+      userWalletBalance?: number;
+      resolvedUserIds?: string[];
+    };
+
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        serviceRoleConfigured: data.serviceRoleConfigured,
+        orders: [],
+        recharges: [],
+        vipClaims: [],
+        banStatus: null,
+        warnings: [],
+      };
+    }
+
+    return {
+      ok: true,
+      serviceRoleConfigured: data.serviceRoleConfigured,
+      orders: Array.isArray(data.orders) ? data.orders.map(mapOrderRowToRecord) : [],
+      recharges: Array.isArray(data.recharges)
+        ? data.recharges.map(mapRechargeRowToRecord)
+        : [],
+      vipClaims: Array.isArray(data.vipClaims)
+        ? data.vipClaims.map(mapVipClaimRowToRecord)
+        : [],
+      banStatus: data.banStatus ? mapBannedUserRowToRecord(data.banStatus) : null,
+      warnings: Array.isArray(data.warnings)
+        ? data.warnings.map(mapUserWarningRowToRecord).filter((w) => w.isActive)
+        : [],
+      userWalletBalance:
+        typeof data.userWalletBalance === 'number' && Number.isFinite(data.userWalletBalance)
+          ? data.userWalletBalance
+          : undefined,
+      resolvedUserIds: Array.isArray(data.resolvedUserIds) ? data.resolvedUserIds : undefined,
+    };
+  } catch {
+    return {
+      ok: false,
+      orders: [],
+      recharges: [],
+      vipClaims: [],
+      banStatus: null,
+      warnings: [],
+    };
+  }
+}
+
 export async function fetchCloudSnapshot(
   user?: {
     userId: string;
@@ -484,95 +634,191 @@ export async function fetchCloudSnapshot(
 ): Promise<CloudSnapshot | null> {
   if (!isSupabaseConfigured || !supabase) return null;
 
-  const ownerOrFilter = user?.userId ? buildSafeOwnerOrFilter(user) : null;
-  const hasAuthenticatedCustomer = Boolean(user?.userId && ownerOrFilter);
-  const filterAccount = user?.userId ? toFilterUserAccount(user) : null;
+  let session = (await supabase.auth.getSession().catch(() => ({ data: { session: null } })))?.data
+    ?.session ?? null;
 
-  const [ordersRes, rechargesRes, settingsRes, userRes, vipClaimsRes, banStatus, warnings] = await Promise.all([
-    hasAuthenticatedCustomer && ownerOrFilter
-      ? supabase
-          .from('orders')
-          .select('*')
-          .or(ownerOrFilter)
-          .order('created_at', { ascending: false })
-          .limit(200)
-      : Promise.resolve({ data: [] as DbOrderRow[], error: null }),
-    hasAuthenticatedCustomer && ownerOrFilter
-      ? supabase
-          .from('recharges')
-          .select('*')
-          .or(ownerOrFilter)
-          .order('created_at', { ascending: false })
-          .limit(200)
-      : Promise.resolve({ data: [] as DbRechargeRow[], error: null }),
-    supabase
-      .from('shop_settings')
-      .select('*')
-      .eq('id', 'default')
-      .maybeSingle(),
-    hasAuthenticatedCustomer && user?.userId
-      ? Promise.resolve(
-          supabase
-            .from('users_activity')
-            .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
-            .eq('user_id', user.userId)
-            .maybeSingle(),
-        ).catch(() => ({ data: null, error: null }))
-      : Promise.resolve({ data: null, error: null }),
-    hasAuthenticatedCustomer && ownerOrFilter
-      ? Promise.resolve(
-          supabase
-            .from('vip_claims')
-            .select('*')
-            .or(ownerOrFilter)
-            .order('claimed_at', { ascending: false })
-            .limit(100),
-        ).catch(() => ({ data: null, error: null }))
-      : Promise.resolve({ data: [] as DbVipClaimRow[], error: null }),
-    hasAuthenticatedCustomer && user
-      ? checkCloudBanStatus({
-          userId: user.userId,
-          phone: user.phone,
-          email: user.email,
-        }).catch(() => null)
-      : Promise.resolve(null),
-    hasAuthenticatedCustomer && user
-      ? fetchCloudMyWarnings({
-          userId: user.userId,
-          phone: user.phone,
-          email: user.email,
-        }).catch(() => [] as UserWarningRecord[])
-      : Promise.resolve([] as UserWarningRecord[]),
-  ]);
-
-  if (ordersRes.error || rechargesRes.error) {
-    throw ordersRes.error || rechargesRes.error;
+  if (!session && user?.userId) {
+    const refreshed = await supabase.auth.refreshSession().catch(() => ({
+      data: { session: null },
+    }));
+    session = refreshed?.data?.session ?? null;
   }
 
-  const mappedOrders = ((ordersRes.data || []) as DbOrderRow[]).map(mapOrderRowToRecord);
-  const mappedRecharges = ((rechargesRes.data || []) as DbRechargeRow[]).map(
-    mapRechargeRowToRecord,
-  );
+  const hasAuthenticatedSession = Boolean(session?.access_token && session?.user);
+  const authUser = session?.user;
+  const authMeta = (authUser?.user_metadata || {}) as Record<string, unknown>;
+  const mergedPhone =
+    normalizePhone(user?.phone || '') ||
+    normalizePhone(
+      authMeta.normalized_phone ?? authMeta.phone_number ?? authUser?.phone ?? '',
+    );
+  const mergedEmail =
+    (typeof user?.email === 'string' && user.email.trim().toLowerCase()) ||
+    (typeof authUser?.email === 'string' && authUser.email.trim().toLowerCase()) ||
+    '';
 
-  // Defense-in-depth client isolation on top of DB filtering & RLS
-  const orders = filterAccount
-    ? mappedOrders.filter((ord) => belongsToUser(ord, filterAccount))
+  const effectiveIdentity = user?.userId
+    ? {
+        userId: user.userId,
+        phone: mergedPhone,
+        email: mergedEmail,
+        name: user.name,
+        verifiedAt: user.verifiedAt,
+      }
+    : null;
+
+  const extraUserIds = effectiveIdentity
+    ? collectUserIds(effectiveIdentity, authUser?.id ? [authUser.id] : [])
     : [];
-  const recharges = filterAccount
-    ? mappedRecharges.filter((rec) => belongsToUser(rec, filterAccount))
-    : [];
+  const ownerOrFilter = effectiveIdentity
+    ? buildSafeOwnerOrFilter(effectiveIdentity, extraUserIds)
+    : null;
+  const activityOrFilter = effectiveIdentity
+    ? buildSafeActivityOrFilter(effectiveIdentity)
+    : null;
+  const hasAuthenticatedCustomer = Boolean(
+    effectiveIdentity?.userId && hasAuthenticatedSession && ownerOrFilter,
+  );
+  const filterAccount = effectiveIdentity ? toFilterUserAccount(effectiveIdentity) : null;
+
+  const settingsPromise = supabase
+    .from('shop_settings')
+    .select('*')
+    .eq('id', 'default')
+    .maybeSingle();
+
+  let orders: OrderRecord[] = [];
+  let recharges: RechargeRecord[] = [];
+  let vipClaims: VipClaimRecord[] = [];
+  let banStatus: BannedUserRecord | null = null;
+  let warnings: UserWarningRecord[] = [];
+  let userWalletBalance: number | undefined;
+  let settingsRes: { data: unknown; error: unknown };
+
+  const serverHistoryPromise =
+    hasAuthenticatedCustomer && session?.access_token
+      ? fetchCustomerHistoryFromServer(session.access_token)
+      : Promise.resolve(null);
+
+  const [serverHistory, fetchedSettingsRes] = await Promise.all([
+    serverHistoryPromise,
+    settingsPromise,
+  ]);
+  settingsRes = fetchedSettingsRes;
+
+  if (serverHistory && serverHistory.ok && filterAccount) {
+    const serverIds = collectUserIds(effectiveIdentity, [
+      ...extraUserIds,
+      ...(serverHistory.resolvedUserIds || []),
+    ]);
+    orders = serverHistory.orders.filter((ord) =>
+      matchesVerifiedCustomer(ord, filterAccount, serverIds),
+    );
+    recharges = serverHistory.recharges.filter((rec) =>
+      matchesVerifiedCustomer(rec, filterAccount, serverIds),
+    );
+    vipClaims = serverHistory.vipClaims.filter((claim) =>
+      matchesVerifiedCustomer(claim, filterAccount, serverIds),
+    );
+    banStatus = serverHistory.banStatus;
+    warnings = serverHistory.warnings;
+    userWalletBalance = serverHistory.userWalletBalance;
+  } else {
+    const [ordersRes, rechargesRes, userRes, vipClaimsRes, fetchedBan, fetchedWarnings] =
+      await Promise.all([
+        hasAuthenticatedCustomer && ownerOrFilter
+          ? supabase
+              .from('orders')
+              .select('*')
+              .or(ownerOrFilter)
+              .order('created_at', { ascending: false })
+              .limit(500)
+          : Promise.resolve({ data: [] as DbOrderRow[], error: null }),
+        hasAuthenticatedCustomer && ownerOrFilter
+          ? supabase
+              .from('recharges')
+              .select('*')
+              .or(ownerOrFilter)
+              .order('created_at', { ascending: false })
+              .limit(500)
+          : Promise.resolve({ data: [] as DbRechargeRow[], error: null }),
+        hasAuthenticatedCustomer && activityOrFilter
+          ? Promise.resolve(
+              supabase
+                .from('users_activity')
+                .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+                .or(activityOrFilter)
+                .order('last_login_at', { ascending: false })
+                .limit(1)
+                .maybeSingle(),
+            ).catch(() => ({ data: null, error: null }))
+          : Promise.resolve({ data: null, error: null }),
+        hasAuthenticatedCustomer && ownerOrFilter
+          ? Promise.resolve(
+              supabase
+                .from('vip_claims')
+                .select('*')
+                .or(ownerOrFilter)
+                .order('claimed_at', { ascending: false })
+                .limit(200),
+            ).catch(() => ({ data: null, error: null }))
+          : Promise.resolve({ data: [] as DbVipClaimRow[], error: null }),
+        effectiveIdentity
+          ? checkCloudBanStatus({
+              userId: effectiveIdentity.userId,
+              phone: effectiveIdentity.phone,
+              email: effectiveIdentity.email,
+            }).catch(() => null)
+          : Promise.resolve(null),
+        effectiveIdentity
+          ? fetchCloudMyWarnings({
+              userId: effectiveIdentity.userId,
+              phone: effectiveIdentity.phone,
+              email: effectiveIdentity.email,
+            }).catch(() => [] as UserWarningRecord[])
+          : Promise.resolve([] as UserWarningRecord[]),
+      ]);
+
+    if (ordersRes.error || rechargesRes.error) {
+      throw ordersRes.error || rechargesRes.error;
+    }
+
+    const mappedOrders = ((ordersRes.data || []) as DbOrderRow[]).map(mapOrderRowToRecord);
+    const mappedRecharges = ((rechargesRes.data || []) as DbRechargeRow[]).map(
+      mapRechargeRowToRecord,
+    );
+
+    orders = filterAccount
+      ? mappedOrders.filter((ord) =>
+          matchesVerifiedCustomer(ord, filterAccount, extraUserIds),
+        )
+      : [];
+    recharges = filterAccount
+      ? mappedRecharges.filter((rec) =>
+          matchesVerifiedCustomer(rec, filterAccount, extraUserIds),
+        )
+      : [];
+
+    if (filterAccount && !vipClaimsRes.error && Array.isArray(vipClaimsRes.data)) {
+      vipClaims = (vipClaimsRes.data as DbVipClaimRow[])
+        .map(mapVipClaimRowToRecord)
+        .filter((claim) => matchesVerifiedCustomer(claim, filterAccount, extraUserIds));
+    }
+
+    banStatus = fetchedBan;
+    warnings = fetchedWarnings;
+    userWalletBalance =
+      !userRes.error &&
+      userRes.data &&
+      typeof (userRes.data as { wallet_balance?: unknown }).wallet_balance === 'number'
+        ? (userRes.data as { wallet_balance: number }).wallet_balance
+        : undefined;
+  }
 
   let shopSettings: Partial<ShopSettings> | undefined;
   let games: GameItem[] | undefined;
   let paymentAccounts: PaymentAccount[] | undefined;
   let promoSlides: PromoSlide[] | undefined;
-  let vipClaims: VipClaimRecord[] = [];
-
-  if (filterAccount && !vipClaimsRes.error && Array.isArray(vipClaimsRes.data)) {
-    vipClaims = (vipClaimsRes.data as DbVipClaimRow[])
-      .map(mapVipClaimRowToRecord)
-      .filter((claim) => belongsToUser(claim, filterAccount));
-  }
 
   if (settingsRes.data) {
     const s = settingsRes.data as DbShopSettingsRow;
@@ -703,14 +949,8 @@ export async function fetchCloudSnapshot(
     }
   }
 
-  const userWalletBalance =
-    !userRes.error &&
-    userRes.data &&
-    typeof (userRes.data as { wallet_balance?: unknown }).wallet_balance === 'number'
-      ? (userRes.data as { wallet_balance: number }).wallet_balance
-      : undefined;
-
   return {
+    hasAuthenticatedSession,
     orders,
     recharges,
     shopSettings,
@@ -1385,15 +1625,23 @@ export async function createCloudOrder(params: {
     throw new Error(formatAccountBannedMessage(activeBan.reason));
   }
 
+  const normalizedUserPhone = normalizePhone(params.user?.phone || '') || params.user?.phone || null;
+  const normalizedUserEmail =
+    typeof params.user?.email === 'string' && params.user.email.trim()
+      ? params.user.email.trim().toLowerCase()
+      : null;
+  const resolvedUserId =
+    params.user?.userId || (normalizedUserPhone ? deriveUserIdFromPhone(normalizedUserPhone) : null);
+
   let strategy = cachedOrderRpcStrategy || 'full19';
 
   if (strategy === 'full19') {
     const rpcRes = await supabase.rpc('place_order_atomic', {
       p_id: params.id,
-      p_user_id: params.user?.userId || null,
+      p_user_id: resolvedUserId,
       p_user_name: params.user?.name || null,
-      p_user_phone: params.user?.phone || null,
-      p_user_email: params.user?.email || null,
+      p_user_phone: normalizedUserPhone,
+      p_user_email: normalizedUserEmail,
       p_game_id: params.gameId,
       p_game_title: params.gameTitle,
       p_pack_id: params.packageId,
@@ -1441,10 +1689,10 @@ export async function createCloudOrder(params: {
   if (strategy === 'legacy15') {
     const rpcRes = await supabase.rpc('place_order_atomic', {
       p_id: params.id,
-      p_user_id: params.user?.userId || null,
+      p_user_id: resolvedUserId,
       p_user_name: params.user?.name || null,
-      p_user_phone: params.user?.phone || null,
-      p_user_email: params.user?.email || null,
+      p_user_phone: normalizedUserPhone,
+      p_user_email: normalizedUserEmail,
       p_game_id: params.gameId,
       p_game_title: params.gameTitle,
       p_pack_id: params.packageId,
@@ -1484,10 +1732,10 @@ export async function createCloudOrder(params: {
   // Fallback if SQL RPC hasn't been installed yet: direct insert using sequence default
   const baseInsert = {
     id: params.id,
-    user_id: params.user?.userId || null,
+    user_id: resolvedUserId,
     user_name: params.user?.name || null,
-    user_phone: params.user?.phone || null,
-    user_email: params.user?.email || null,
+    user_phone: normalizedUserPhone,
+    user_email: normalizedUserEmail,
     game_id: params.gameId,
     game_title: params.gameTitle,
     pack_id: params.packageId,
@@ -1634,14 +1882,22 @@ export async function createCloudRecharge(params: {
     }
   }
 
+  const normalizedUserPhone = normalizePhone(params.user?.phone || '') || params.user?.phone || null;
+  const normalizedUserEmail =
+    typeof params.user?.email === 'string' && params.user.email.trim()
+      ? params.user.email.trim().toLowerCase()
+      : null;
+  const resolvedUserId =
+    params.user?.userId || (normalizedUserPhone ? deriveUserIdFromPhone(normalizedUserPhone) : null);
+
   // 1. Primary path: SECURITY DEFINER RPC submit_recharge_request (bypasses RLS insert+select edge cases safely)
   if (!cachedRechargeRpcMissing) {
     const rpcRes = await supabase.rpc('submit_recharge_request', {
       p_id: params.id,
-      p_user_id: params.user?.userId || null,
+      p_user_id: resolvedUserId,
       p_user_name: params.user?.name || null,
-      p_user_phone: params.user?.phone || null,
-      p_user_email: params.user?.email || null,
+      p_user_phone: normalizedUserPhone,
+      p_user_email: normalizedUserEmail,
       p_payment_method: params.provider,
       p_account_number: params.accountNumber,
       p_amount: Math.round(params.amountMmk),
@@ -1673,10 +1929,10 @@ export async function createCloudRecharge(params: {
   // 2. Fallback direct insert (and insert without .select() if SELECT RLS denies readback)
   const insertPayload = {
     id: params.id,
-    user_id: params.user?.userId || null,
+    user_id: resolvedUserId,
     user_name: params.user?.name || null,
-    user_phone: params.user?.phone || null,
-    user_email: params.user?.email || null,
+    user_phone: normalizedUserPhone,
+    user_email: normalizedUserEmail,
     payment_method: params.provider,
     account_number: params.accountNumber,
     amount: Math.round(params.amountMmk),
@@ -2349,6 +2605,26 @@ export async function playCloudSpinWheel(params: {
   return data;
 }
 
+interface DbCustomerWalletRow {
+  user_id: string;
+  account_name?: string | null;
+  phone_number?: string | null;
+  email?: string | null;
+  wallet_balance?: number | null;
+  last_login_at?: string | null;
+}
+
+function mapCustomerWalletRowToRecord(row: DbCustomerWalletRow): CustomerWalletRecord {
+  return {
+    userId: row.user_id,
+    userName: row.account_name || undefined,
+    userPhone: row.phone_number || undefined,
+    userEmail: row.email || undefined,
+    walletBalance: Math.max(0, Math.round(Number(row.wallet_balance) || 0)),
+    lastLoginAt: row.last_login_at ? formatDbTimestamp(row.last_login_at) : undefined,
+  };
+}
+
 export interface AdminCloudSnapshotResponse {
   ok: boolean;
   serviceRoleConfigured?: boolean;
@@ -2357,6 +2633,7 @@ export interface AdminCloudSnapshotResponse {
   vipClaims: VipClaimRecord[];
   bannedUsers: BannedUserRecord[];
   userWarnings: UserWarningRecord[];
+  customerWallets: CustomerWalletRecord[];
   error?: string;
 }
 
@@ -2377,6 +2654,7 @@ export async function fetchAdminCloudSnapshot(
       vipClaims?: DbVipClaimRow[];
       bannedUsers?: DbBannedUserRow[];
       userWarnings?: DbUserWarningRow[];
+      customerWallets?: DbCustomerWalletRow[];
       error?: string;
     };
 
@@ -2389,6 +2667,7 @@ export async function fetchAdminCloudSnapshot(
         vipClaims: [],
         bannedUsers: [],
         userWarnings: [],
+        customerWallets: [],
         error: data.error || `Admin snapshot error (HTTP ${res.status})`,
       };
     }
@@ -2409,6 +2688,9 @@ export async function fetchAdminCloudSnapshot(
       userWarnings: Array.isArray(data.userWarnings)
         ? data.userWarnings.map(mapUserWarningRowToRecord)
         : [],
+      customerWallets: Array.isArray(data.customerWallets)
+        ? data.customerWallets.map(mapCustomerWalletRowToRecord)
+        : [],
     };
   } catch (err) {
     return {
@@ -2418,6 +2700,7 @@ export async function fetchAdminCloudSnapshot(
       vipClaims: [],
       bannedUsers: [],
       userWarnings: [],
+      customerWallets: [],
       error:
         err instanceof Error
           ? err.message
@@ -2437,7 +2720,10 @@ export type AdminActionKind =
   | 'ban_user'
   | 'unban_user'
   | 'send_warning'
-  | 'clear_warning';
+  | 'clear_warning'
+  | 'deduct_wallet'
+  | 'get_telegram_status'
+  | 'sync_telegram_webhook';
 
 export async function performAdminCloudAction(params: {
   adminPin: string;
@@ -2450,12 +2736,20 @@ export async function performAdminCloudAction(params: {
   userName?: string;
   warningLevel?: UserWarningLevel;
   customMessage?: string;
+  amount?: number;
+  origin?: string;
 }): Promise<{
   ok: boolean;
+  serviceRoleConfigured?: boolean;
   order?: OrderRecord;
   recharge?: RechargeRecord;
   bannedUser?: BannedUserRecord;
   userWarning?: UserWarningRecord;
+  customerWallet?: CustomerWalletRecord;
+  previousBalance?: number;
+  newBalance?: number;
+  actualDeducted?: number;
+  telegramStatus?: TelegramWebhookStatus;
   error?: string;
 }> {
   try {
@@ -2473,17 +2767,26 @@ export async function performAdminCloudAction(params: {
         userName: params.userName,
         warningLevel: params.warningLevel,
         customMessage: params.customMessage,
+        amount: params.amount,
+        origin: params.origin,
       }),
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      serviceRoleConfigured?: boolean;
       row?: Record<string, unknown>;
+      customerWallet?: DbCustomerWalletRow | null;
+      previousBalance?: number;
+      newBalance?: number;
+      actualDeducted?: number;
+      telegramStatus?: TelegramWebhookStatus;
       error?: string;
     };
 
     if (!res.ok || !data.ok) {
       return {
         ok: false,
+        serviceRoleConfigured: data.serviceRoleConfigured,
         error: data.error || `Admin action error (HTTP ${res.status})`,
       };
     }
@@ -2506,6 +2809,16 @@ export async function performAdminCloudAction(params: {
       order: isOrder && row ? mapOrderRowToRecord(row as unknown as DbOrderRow) : undefined,
       bannedUser: isBan && row ? mapBannedUserRowToRecord(row as unknown as DbBannedUserRow) : undefined,
       userWarning: isWarning && row ? mapUserWarningRowToRecord(row as unknown as DbUserWarningRow) : undefined,
+      customerWallet: data.customerWallet
+        ? mapCustomerWalletRowToRecord(data.customerWallet)
+        : undefined,
+      previousBalance:
+        typeof data.previousBalance === 'number' ? data.previousBalance : undefined,
+      newBalance:
+        typeof data.newBalance === 'number' ? data.newBalance : undefined,
+      actualDeducted:
+        typeof data.actualDeducted === 'number' ? data.actualDeducted : undefined,
+      telegramStatus: data.telegramStatus,
     };
   } catch (err) {
     return {

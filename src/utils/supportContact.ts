@@ -1,5 +1,5 @@
-import { SHOP_CONTACT } from '../data/catalog';
-import type { ShopSettings, SupportContactSettings } from '../types/store';
+import { SHOP_CONTACT } from '../data/catalog.js';
+import type { ShopSettings, SupportContactSettings } from '../types/store.js';
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set([
   'https:',

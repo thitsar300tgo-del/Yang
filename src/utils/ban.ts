@@ -1,5 +1,5 @@
-import type { BannedUserRecord, UserAccount } from '../types/store';
-import { normalizePhone } from './phone';
+import type { BannedUserRecord, UserAccount } from '../types/store.js';
+import { normalizePhone } from './phone.js';
 
 export const DEFAULT_BAN_REASON = 'Suspicious activity detected';
 

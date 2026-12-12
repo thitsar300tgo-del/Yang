@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   handleAdminAction,
   handleAdminSnapshot,
+  handleCustomerHistory,
   handleHealth,
   handleNotifyOrder,
   handleNotifyRecharge,
@@ -13,7 +14,7 @@ import {
   handleTelegramWebhook,
   startTelegramPolling,
   stopTelegramPolling,
-} from './api/_lib/shopServerCore';
+} from './api/_lib/shopServerCore.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -57,6 +58,18 @@ async function bootstrapServer() {
 
   app.post('/api/admin/action', async (req: Request, res: Response) => {
     const result = await handleAdminAction(req.body);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.get('/api/customer/history', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization') || '';
+    const result = await handleCustomerHistory(authHeader);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.post('/api/customer/history', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization') || '';
+    const result = await handleCustomerHistory(authHeader);
     res.status(result.statusCode).json(result.payload);
   });
 

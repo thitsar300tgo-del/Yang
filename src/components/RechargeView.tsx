@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Ban,
@@ -11,6 +11,8 @@ import {
   History,
   ImagePlus,
   Loader2,
+  RefreshCw,
+  Search,
   Trash2,
   Upload,
   Wallet,
@@ -25,6 +27,7 @@ import type { TelegramNotifyResult } from '../lib/supabaseStore';
 import type {
   BannedUserRecord,
   PaymentAccount,
+  RechargeFilter,
   RechargeRecord,
   UserAccount,
 } from '../types/store';
@@ -38,6 +41,8 @@ interface RechargeViewProps {
   recharges: RechargeRecord[];
   paymentAccounts: PaymentAccount[];
   initialShowHistory?: boolean;
+  isRefreshing?: boolean;
+  onRefresh?: () => Promise<boolean> | void;
   onSubmitRecharge: (params: {
     amountMmk: number;
     provider: string;
@@ -55,6 +60,13 @@ interface RechargeViewProps {
 
 const PRESET_AMOUNTS = [5000, 10000, 20000, 50000, 100000];
 
+const RECHARGE_FILTERS: RechargeFilter[] = [
+  'အားလုံး',
+  'စစ်ဆေးဆဲ',
+  'အတည်ပြုပြီး',
+  'ပယ်ဖျက်ပြီး',
+];
+
 export function RechargeView({
   user,
   banStatus = null,
@@ -62,6 +74,8 @@ export function RechargeView({
   recharges,
   paymentAccounts,
   initialShowHistory = false,
+  isRefreshing = false,
+  onRefresh,
   onSubmitRecharge,
   onOpenPaymentGuide,
   onRequireLogin,
@@ -71,6 +85,8 @@ export function RechargeView({
   const safePaymentAccounts = Array.isArray(paymentAccounts) ? paymentAccounts : [];
   const activeAccounts = safePaymentAccounts.filter((acc) => acc && acc.enabled !== false);
   const [showHistory, setShowHistory] = useState(initialShowHistory);
+  const [statusFilter, setStatusFilter] = useState<RechargeFilter>('အားလုံး');
+  const [searchQuery, setSearchQuery] = useState('');
   const [currency, setCurrency] = useState<'MMK'>('MMK');
   const [amountInput, setAmountInput] = useState('10000');
   const [selectedAccountId, setSelectedAccountId] = useState(
@@ -92,6 +108,29 @@ export function RechargeView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const precompressedBlobRef = useRef<{ file: File; promise: Promise<Blob> } | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
+
+  const filteredRecharges = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return safeRecharges.filter((item) => {
+      if (!item) return false;
+      if (statusFilter !== 'အားလုံး') {
+        if (statusFilter === 'အတည်ပြုပြီး') {
+          if (item.status !== 'အတည်ပြုပြီး' && item.status !== 'ပြီးစီးပါပြီ') {
+            return false;
+          }
+        } else if (item.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        (item.rechargeNo || '').toLowerCase().includes(q) ||
+        (item.provider || '').toLowerCase().includes(q) ||
+        (item.accountNumber || '').toLowerCase().includes(q) ||
+        String(item.amountMmk || '').includes(q)
+      );
+    });
+  }, [safeRecharges, statusFilter, searchQuery]);
 
   useEffect(() => {
     return () => {
@@ -342,29 +381,112 @@ export function RechargeView({
             </div>
           )}
 
-          {safeRecharges.length === 0 ? (
+          {/* Status Filter Chips, Search & Refresh */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-1.5 p-1 bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl overflow-x-auto">
+              {RECHARGE_FILTERS.map((filter) => {
+                const active = statusFilter === filter;
+                return (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => setStatusFilter(filter)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)]'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                    }`}
+                  >
+                    {filter === 'အတည်ပြုပြီး' ? 'ပြီးစီးပါပြီ' : filter}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 sm:w-auto">
+              <div className="relative flex-1 flex items-center bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl px-3 py-2 sm:w-52 focus-within:border-[var(--border-strong)]">
+                <Search className="w-3.5 h-3.5 text-[var(--ink-soft)] mr-2 shrink-0" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="RC-0001 or Payment..."
+                  aria-label="Search recharges by code or payment method"
+                  className="w-full bg-transparent border-none outline-none text-xs text-[var(--ink-main)] placeholder:text-[var(--ink-soft)]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear recharge search"
+                    className="text-[var(--ink-muted)] hover:text-[var(--ink-main)] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onRefresh();
+                  }}
+                  disabled={isRefreshing}
+                  aria-label="Refresh recharge history"
+                  title="Recharge status ပြန်စစ်မည်"
+                  className="min-h-[34px] px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:bg-[var(--bg-subtle)] text-xs font-bold text-[var(--ink-muted)] hover:text-[var(--ink-main)] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-[var(--theme-accent-text)] ${isRefreshing ? 'animate-spin' : ''}`}
+                  />
+                  <span>{isRefreshing ? 'စစ်နေ...' : 'Refresh'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {filteredRecharges.length === 0 ? (
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-8 text-center">
               <History className="w-8 h-8 text-[var(--theme-accent-text)] mx-auto mb-2 opacity-80" />
               <p className="text-xs font-bold text-[var(--ink-main)]">
-                Recharge မှတ်တမ်း မရှိသေးပါ
+                {safeRecharges.length === 0
+                  ? 'Recharge မှတ်တမ်း မရှိသေးပါ'
+                  : 'ရွေးချယ်ထားသော စစ်ထုတ်မှုနှင့် ကိုက်ညီသော Recharge မှတ်တမ်း မတွေ့ပါ'}
               </p>
               <p className="text-[11px] text-[var(--ink-muted)] mt-1">
-                {activeAccounts.length > 0
-                  ? `${activeAccounts.map((a) => a.provider).join(', ')} ဖြင့် ငွေဖြည့်သွင်းနိုင်ပါသည်။`
-                  : 'ငွေဖြည့်သွင်းရန် Payment Account များကို မကြာမီ ထည့်သွင်းပေးပါမည်။'}
+                {safeRecharges.length === 0
+                  ? activeAccounts.length > 0
+                    ? `${activeAccounts.map((a) => a.provider).join(', ')} ဖြင့် ငွေဖြည့်သွင်းနိုင်ပါသည်။`
+                    : 'ငွေဖြည့်သွင်းရန် Payment Account များကို မကြာမီ ထည့်သွင်းပေးပါမည်။'
+                  : 'မှတ်တမ်းအားလုံးကို ပြန်ကြည့်ရန် အောက်ပါခလုတ်ကို နှိပ်ပါ။'}
               </p>
-              <button
-                type="button"
-                onClick={() => setShowHistory(false)}
-                className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
-              >
-                ငွေဖြည့်သွင်းမည်
-              </button>
+              {safeRecharges.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowHistory(false)}
+                  className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
+                >
+                  ငွေဖြည့်သွင်းမည်
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('အားလုံး');
+                    setSearchQuery('');
+                  }}
+                  className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
+                >
+                  အားလုံးပြန်ကြည့်မည်
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-2.5">
-              {safeRecharges.map((item) => {
-                const isConfirmed = item.status === 'အတည်ပြုပြီး';
+              {filteredRecharges.map((item) => {
+                const isConfirmed =
+                  item.status === 'အတည်ပြုပြီး' || item.status === 'ပြီးစီးပါပြီ';
                 const isRejected = item.status === 'ပယ်ဖျက်ပြီး';
                 return (
                   <div
@@ -430,7 +552,7 @@ export function RechargeView({
                         ) : (
                           <Clock className="w-3.5 h-3.5" />
                         )}
-                        <span>{item.status}</span>
+                        <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : item.status}</span>
                       </span>
 
                       <span
@@ -439,7 +561,7 @@ export function RechargeView({
                         }`}
                       >
                         {isConfirmed
-                          ? 'Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ'
+                          ? 'ပြီးစီးပါပြီ — Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ'
                           : isRejected
                             ? item.adminNote
                               ? `အကြောင်းပြချက်: ${item.adminNote}`
@@ -717,7 +839,8 @@ export function RechargeView({
         const detail =
           safeRecharges.find((r) => r.id === selectedRechargeDetail.id) ||
           selectedRechargeDetail;
-        const isConfirmed = detail.status === 'အတည်ပြုပြီး';
+        const isConfirmed =
+          detail.status === 'အတည်ပြုပြီး' || detail.status === 'ပြီးစီးပါပြီ';
         const isRejected = detail.status === 'ပယ်ဖျက်ပြီး';
         const numericId = (detail.rechargeNo || '').replace(/^RC-/i, '');
         const defaultRejectedText =
@@ -798,7 +921,7 @@ export function RechargeView({
                         ) : (
                           <Clock className="w-3.5 h-3.5" />
                         )}
-                        <span>{detail.status}</span>
+                        <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : detail.status}</span>
                       </span>
                     </div>
                   </div>
@@ -832,7 +955,7 @@ export function RechargeView({
                     }`}
                   >
                     {isConfirmed
-                      ? 'Wallet ထဲသို့ ငွေထည့်သွင်း အတည်ပြုပြီးပါပြီ။'
+                      ? 'ပြီးစီးပါပြီ — Wallet ထဲသို့ ငွေထည့်သွင်း ပြီးစီးပါပြီ။'
                       : isRejected
                         ? hasCustomRejectReason
                           ? `ပယ်ဖျက်ပြီး — အကြောင်းပြချက်: ${detail.adminNote}`

@@ -65,12 +65,19 @@ export function TopHeader({
           className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--theme-header-ink)] rounded-lg py-1"
         >
           <div className="w-8 h-8 rounded-[9px] bg-[var(--bg-surface)] text-[var(--theme-accent-text)] font-extrabold text-xs flex items-center justify-center shrink-0 border border-[var(--theme-header-border)] shadow-xs overflow-hidden">
-            {shopSettings.shopLogo && !logoImgFailed ? (
+            {!logoImgFailed ? (
               <img
-                src={shopSettings.shopLogo}
+                src={shopSettings.shopLogo || '/pwa-192x192.png'}
                 alt={shopSettings.shopName}
                 referrerPolicy="no-referrer"
-                onError={() => setLogoImgFailed(true)}
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (shopSettings.shopLogo && img.src !== `${window.location.origin}/pwa-192x192.png`) {
+                    img.src = '/pwa-192x192.png';
+                  } else {
+                    setLogoImgFailed(true);
+                  }
+                }}
                 className="w-full h-full object-cover"
               />
             ) : (

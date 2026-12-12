@@ -725,7 +725,10 @@ export function AccountView({
       </div>
 
       {/* Clean Opt-In App Install Card (hidden when already installed) */}
-      <PWAInstallButton />
+      <PWAInstallButton
+        shopName={shopSettings?.shopName}
+        shopLogo={shopSettings?.shopLogo}
+      />
 
       {/* Logout Button */}
       {user && (

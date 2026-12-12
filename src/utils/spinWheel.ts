@@ -3,7 +3,7 @@ import type {
   SpinDepositRule,
   SpinWheelSegment,
   SpinWheelSettings,
-} from '../types/store';
+} from '../types/store.js';
 
 export interface SpinWheelPaletteColor {
   hex: string;

@@ -1,22 +1,29 @@
-import { handleSpinWheelPlay } from '../_lib/shopServerCore';
+import { handleSpinWheelPlay } from '../_lib/shopServerCore.js';
 import {
   getHeaderValue,
   readJsonBody,
   sendJson,
   type VercelRequestLike,
   type VercelResponseLike,
-} from '../_lib/vercelHttp';
+} from '../_lib/vercelHttp.js';
 
 export default async function handler(
   req: VercelRequestLike,
   res: VercelResponseLike,
 ): Promise<void> {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
-    return;
+  try {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    const authHeader = getHeaderValue(req, 'authorization');
+    const body = await readJsonBody(req);
+    const result = await handleSpinWheelPlay(authHeader, body);
+    sendJson(res, result.statusCode, result.payload);
+  } catch (err) {
+    sendJson(res, 500, {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Internal server error',
+    });
   }
-  const authHeader = getHeaderValue(req, 'authorization');
-  const body = await readJsonBody(req);
-  const result = await handleSpinWheelPlay(authHeader, body);
-  sendJson(res, result.statusCode, result.payload);
 }

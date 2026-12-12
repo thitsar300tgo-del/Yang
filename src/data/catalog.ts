@@ -6,9 +6,9 @@ import type {
   NewsEventItem,
   PaymentAccount,
   PromoSlide,
-} from '../types/store';
+} from '../types/store.js';
 
-import { LUXURY_THEME_PALETTE } from '../utils/storeTheme';
+import { LUXURY_THEME_PALETTE } from '../utils/storeTheme.js';
 
 export const BACKGROUND_THEMES: BackgroundThemeOption[] = LUXURY_THEME_PALETTE;
 

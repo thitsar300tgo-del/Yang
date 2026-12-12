@@ -142,12 +142,32 @@ export function SpinWheelSvg({
 
         {/* Pie Slices */}
         {count === 1 ? (
-          <circle
-            cx={cx}
-            cy={cy}
-            r={wheelRadius}
-            fill={sanitizeHexColor(safeSegments[0]?.color, '#f59e0b')}
-          />
+          <g>
+            <circle
+              cx={cx}
+              cy={cy}
+              r={wheelRadius}
+              fill={sanitizeHexColor(safeSegments[0]?.color, '#f59e0b')}
+              stroke="#fffaf0"
+              strokeWidth={mini ? '2' : '2.2'}
+            />
+            {!mini && safeSegments[0]?.label && (
+              <text
+                x={cx}
+                y={cy - wheelRadius * 0.48}
+                fill={getContrastTextColor(sanitizeHexColor(safeSegments[0]?.color, '#f59e0b'))}
+                fontSize="14"
+                fontWeight="800"
+                textAnchor="middle"
+                dominantBaseline="central"
+                style={{ fontFamily: 'Plus Jakarta Sans, sans-serif' }}
+              >
+                {safeSegments[0].label.length > 14
+                  ? `${safeSegments[0].label.slice(0, 13)}…`
+                  : safeSegments[0].label}
+              </text>
+            )}
+          </g>
         ) : (
           safeSegments.map((seg, idx) => {
             const startDeg = idx * sliceDeg;
@@ -359,7 +379,14 @@ export function SpinWheelModal({
 
   useEffect(() => {
     if (!isOpen) {
+      if (finishTimerRef.current) {
+        window.clearTimeout(finishTimerRef.current);
+        finishTimerRef.current = null;
+      }
       setSpinError('');
+      setWinResult(null);
+      setIsRequesting(false);
+      setIsSpinning(false);
     }
   }, [isOpen]);
 

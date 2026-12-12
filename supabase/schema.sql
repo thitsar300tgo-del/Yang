@@ -828,10 +828,19 @@ begin
     return null;
   end if;
 
-  if v_recharge.user_id is not null and length(trim(v_recharge.user_id)) > 0 then
+  if (
+    (v_recharge.user_id is not null and length(trim(v_recharge.user_id)) > 0)
+    or (v_recharge.user_phone is not null and length(trim(v_recharge.user_phone)) > 0)
+    or (v_recharge.user_email is not null and length(trim(v_recharge.user_email)) > 0)
+  ) then
     update public.users_activity
     set wallet_balance = wallet_balance + v_recharge.amount
-    where user_id = v_recharge.user_id;
+    where (v_recharge.user_id is not null and length(trim(v_recharge.user_id)) > 0 and user_id = trim(v_recharge.user_id))
+       or (v_recharge.user_phone is not null and length(trim(v_recharge.user_phone)) > 0 and (
+         phone_number = regexp_replace(trim(v_recharge.user_phone), '[^0-9]', '', 'g')
+         or user_id = 'usr_' || regexp_replace(trim(v_recharge.user_phone), '[^0-9]', '', 'g')
+       ))
+       or (v_recharge.user_email is not null and length(trim(v_recharge.user_email)) > 0 and lower(email) = lower(trim(v_recharge.user_email)));
   end if;
 
   return v_recharge;
@@ -1057,10 +1066,19 @@ begin
     return null;
   end if;
 
-  if v_order.user_id is not null and length(trim(v_order.user_id)) > 0 then
+  if (
+    (v_order.user_id is not null and length(trim(v_order.user_id)) > 0)
+    or (v_order.user_phone is not null and length(trim(v_order.user_phone)) > 0)
+    or (v_order.user_email is not null and length(trim(v_order.user_email)) > 0)
+  ) then
     update public.users_activity
     set wallet_balance = wallet_balance + v_order.total_amount
-    where user_id = v_order.user_id;
+    where (v_order.user_id is not null and length(trim(v_order.user_id)) > 0 and user_id = trim(v_order.user_id))
+       or (v_order.user_phone is not null and length(trim(v_order.user_phone)) > 0 and (
+         phone_number = regexp_replace(trim(v_order.user_phone), '[^0-9]', '', 'g')
+         or user_id = 'usr_' || regexp_replace(trim(v_order.user_phone), '[^0-9]', '', 'g')
+       ))
+       or (v_order.user_email is not null and length(trim(v_order.user_email)) > 0 and lower(email) = lower(trim(v_order.user_email)));
   end if;
 
   return v_order;
@@ -1448,7 +1466,26 @@ create policy "Users read own activity"
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(phone_number, '')), '') is not null
-      and nullif(trim(coalesce(phone_number, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(phone_number, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1458,6 +1495,13 @@ create policy "Users insert own activity"
   on public.users_activity for insert to authenticated
   with check (
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone_number, '')), '') is not null
+      and nullif(trim(coalesce(phone_number, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
   );
 
 drop policy if exists "Allow anon update users_activity" on public.users_activity;
@@ -1466,12 +1510,26 @@ create policy "Users update own activity"
   on public.users_activity for update to authenticated
   using (
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone_number, '')), '') is not null
+      and nullif(trim(coalesce(phone_number, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
   )
   with check (
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(phone_number, '')), '') is not null
+      and nullif(trim(coalesce(phone_number, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
   );
 
--- ORDERS: Strict per-customer isolation (customers ONLY view their own orders & insert pending orders)
+-- ORDERS: Strict per-customer isolation (customers ONLY view their own orders across ALL statuses & insert pending orders)
 drop policy if exists "Allow anon read orders" on public.orders;
 drop policy if exists "Users read own orders" on public.orders;
 create policy "Users read own orders"
@@ -1480,7 +1538,26 @@ create policy "Users read own orders"
     nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(user_phone, '')), '') is not null
-      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(user_phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1496,8 +1573,8 @@ create policy "Customers insert own pending orders"
     and status in ('စစ်ဆေးဆဲ', 'pending')
     and (
       auth.role() <> 'authenticated'
-      or user_email is null
-      or lower(trim(user_email)) = lower(coalesce(auth.jwt() ->> 'email', ''))
+      or nullif(trim(coalesce(user_email, '')), '') is null
+      or lower(trim(user_email)) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
     )
     and not exists (
       select 1
@@ -1514,7 +1591,7 @@ create policy "Customers insert own pending orders"
 
 drop policy if exists "Allow anon update orders" on public.orders;
 
--- RECHARGES: Strict per-customer isolation (customers ONLY view their own recharges & submit pending deposits)
+-- RECHARGES: Strict per-customer isolation (customers ONLY view their own recharges across ALL statuses & submit pending deposits)
 drop policy if exists "Allow anon read recharges" on public.recharges;
 drop policy if exists "Users read own recharges" on public.recharges;
 create policy "Users read own recharges"
@@ -1523,7 +1600,26 @@ create policy "Users read own recharges"
     nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(user_phone, '')), '') is not null
-      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(user_phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1540,8 +1636,8 @@ create policy "Customers submit pending recharges"
     and status in ('စစ်ဆေးဆဲ', 'pending')
     and (
       auth.role() <> 'authenticated'
-      or user_email is null
-      or lower(trim(user_email)) = lower(coalesce(auth.jwt() ->> 'email', ''))
+      or nullif(trim(coalesce(user_email, '')), '') is null
+      or lower(trim(user_email)) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
     )
     and not exists (
       select 1
@@ -1580,7 +1676,26 @@ create policy "Users read own vip_claims"
     nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(user_phone, '')), '') is not null
-      and nullif(trim(coalesce(user_phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(user_phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1590,6 +1705,13 @@ create policy "Users insert own vip_claims"
   on public.vip_claims for insert to authenticated
   with check (
     nullif(lower(trim(coalesce(user_email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
+    or (
+      nullif(trim(coalesce(user_phone, '')), '') is not null
+      and nullif(trim(coalesce(user_phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
   );
 
 drop policy if exists "Allow anon delete vip_claims" on public.vip_claims;
@@ -1602,7 +1724,26 @@ create policy "Users read own ban status"
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(phone, '')), '') is not null
-      and nullif(trim(coalesce(phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1614,7 +1755,26 @@ create policy "Users read own warnings"
     nullif(lower(trim(coalesce(email, ''))), '') = nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '')
     or (
       nullif(trim(coalesce(phone, '')), '') is not null
-      and nullif(trim(coalesce(phone, '')), '') = nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), '')
+      and nullif(trim(coalesce(phone, '')), '') = coalesce(
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+        nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+      )
+    )
+    or (
+      nullif(trim(coalesce(user_id, '')), '') is not null
+      and (
+        trim(user_id) = auth.uid()::text
+        or (
+          coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          ) is not null
+          and trim(user_id) = 'usr_' || coalesce(
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'normalized_phone', '')), ''),
+            nullif(trim(coalesce(auth.jwt() -> 'user_metadata' ->> 'phone_number', '')), '')
+          )
+        )
+      )
     )
   );
 
@@ -1652,7 +1812,7 @@ create policy "Anon update receipts bucket"
   using (bucket_id = 'receipts') with check (bucket_id = 'receipts');
 
 -- ----------------------------------------------------------------------------
--- 10. ENABLE SUPABASE REALTIME FOR ORDERS & RECHARGES
+-- 10. ENABLE SUPABASE REALTIME FOR ORDERS, RECHARGES, WARNINGS, BANS & VIP
 -- ----------------------------------------------------------------------------
 do $$
 begin
@@ -1671,6 +1831,27 @@ end $$;
 do $$
 begin
   alter publication supabase_realtime add table public.user_warnings;
+exception when duplicate_object or undefined_object then
+  null;
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.banned_users;
+exception when duplicate_object or undefined_object then
+  null;
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.vip_claims;
+exception when duplicate_object or undefined_object then
+  null;
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.users_activity;
 exception when duplicate_object or undefined_object then
   null;
 end $$;

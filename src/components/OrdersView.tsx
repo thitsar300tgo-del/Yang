@@ -52,6 +52,7 @@ const ORDER_FILTERS: OrderFilter[] = [
   'စစ်ဆေးဆဲ',
   'လုပ်ဆောင်နေပါသည်',
   'အတည်ပြုပြီး',
+  'ပယ်ဖျက်ပြီး',
 ];
 
 export function OrdersView({
@@ -108,8 +109,14 @@ export function OrdersView({
     const q = searchQuery.trim().toLowerCase();
     return safeOrders.filter((order) => {
       if (!order) return false;
-      if (statusFilter !== 'အားလုံး' && order.status !== statusFilter) {
-        return false;
+      if (statusFilter !== 'အားလုံး') {
+        if (statusFilter === 'အတည်ပြုပြီး') {
+          if (order.status !== 'အတည်ပြုပြီး' && order.status !== 'ပြီးစီးပါပြီ') {
+            return false;
+          }
+        } else if (order.status !== statusFilter) {
+          return false;
+        }
       }
       if (!q) return true;
       return (
@@ -207,7 +214,7 @@ export function OrdersView({
                         : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
                     }`}
                   >
-                    {filter}
+                    {filter === 'အတည်ပြုပြီး' ? 'ပြီးစီးပါပြီ' : filter}
                   </button>
                 );
               })}
@@ -268,13 +275,24 @@ export function OrdersView({
               <p className="text-[11px] text-[var(--ink-muted)] mt-1">
                 ဂိမ်းတစ်ခုခုကို ရွေးချယ်ပြီး Top-Up ဝယ်ယူမှု ပြုလုပ်နိုင်ပါသည်။
               </p>
-              {safeOrders.length === 0 && (
+              {safeOrders.length === 0 ? (
                 <button
                   type="button"
                   onClick={onGoShop}
                   className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
                 >
                   ဂိမ်းများကြည့်မည်
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('အားလုံး');
+                    setSearchQuery('');
+                  }}
+                  className="mt-3 px-4 py-2 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold cursor-pointer"
+                >
+                  အားလုံးပြန်ကြည့်မည်
                 </button>
               )}
             </div>
@@ -295,7 +313,8 @@ export function OrdersView({
                   </thead>
                   <tbody className="divide-y divide-[var(--border-soft)] text-xs">
                     {filteredOrders.map((order) => {
-                      const isConfirmed = order.status === 'အတည်ပြုပြီး';
+                      const isConfirmed =
+                        order.status === 'အတည်ပြုပြီး' || order.status === 'ပြီးစီးပါပြီ';
                       const isRejected = order.status === 'ပယ်ဖျက်ပြီး';
                       const isProcessing = order.status === 'လုပ်ဆောင်နေပါသည်';
                       return (
@@ -354,7 +373,7 @@ export function OrdersView({
                               ) : (
                                 <Clock className="w-3.5 h-3.5" />
                               )}
-                              <span>{order.status}</span>
+                              <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : order.status}</span>
                             </div>
                             {isProcessing && (
                               <div className="text-[10px] text-sky-700 mt-0.5">
@@ -385,7 +404,8 @@ export function OrdersView({
               {/* Mobile Compact Order Rows */}
               <div className="md:hidden divide-y divide-[var(--border-soft)]">
                 {filteredOrders.map((order) => {
-                  const isConfirmed = order.status === 'အတည်ပြုပြီး';
+                  const isConfirmed =
+                    order.status === 'အတည်ပြုပြီး' || order.status === 'ပြီးစီးပါပြီ';
                   const isRejected = order.status === 'ပယ်ဖျက်ပြီး';
                   const isProcessing = order.status === 'လုပ်ဆောင်နေပါသည်';
                   return (
@@ -426,7 +446,7 @@ export function OrdersView({
                           ) : (
                             <Clock className="w-3.5 h-3.5" />
                           )}
-                          <span>{order.status}</span>
+                          <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : order.status}</span>
                         </span>
                       </div>
 
@@ -659,7 +679,8 @@ export function OrdersView({
       {/* Large Order Detail Modal */}
       {selectedOrder && (() => {
         const detail = safeOrders.find((o) => o.id === selectedOrder.id) || selectedOrder;
-        const isConfirmed = detail.status === 'အတည်ပြုပြီး';
+        const isConfirmed =
+          detail.status === 'အတည်ပြုပြီး' || detail.status === 'ပြီးစီးပါပြီ';
         const isRejected = detail.status === 'ပယ်ဖျက်ပြီး';
         const isProcessing = detail.status === 'လုပ်ဆောင်နေပါသည်';
         const playerIdDisplay = detail.gameServerId
@@ -764,7 +785,7 @@ export function OrdersView({
                         ) : (
                           <Clock className="w-3.5 h-3.5" />
                         )}
-                        <span>{detail.status}</span>
+                        <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : detail.status}</span>
                       </span>
                     </div>
                   </div>
@@ -783,7 +804,7 @@ export function OrdersView({
                   >
                     <div className="font-bold">
                       {isConfirmed
-                        ? 'အတည်ပြုပြီး — ဂိမ်း ID ထဲသို့ ပေးပို့အတည်ပြုပြီးပါပြီ။'
+                        ? 'ပြီးစီးပါပြီ — ဂိမ်း ID ထဲသို့ ပေးပို့ပြီးစီးပါပြီ။'
                         : isRejected
                           ? hasCustomRejectReason
                             ? `ပယ်ဖျက်ပြီး — အကြောင်းပြချက်: ${detail.adminNote} (Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ)`
@@ -794,7 +815,7 @@ export function OrdersView({
                     </div>
                     {isProcessing && (
                       <div className="text-[11px] text-sky-700 mt-0.5">
-                        လက်ရှိတွင် Top-Up ဆောင်ရွက်နေပါသည်။ ပြီးစီးသည်နှင့် အတည်ပြုပြီး Status သို့ အလိုအလျောက် ပြောင်းလဲပေးပါမည်။
+                        လက်ရှိတွင် Top-Up ဆောင်ရွက်နေပါသည်။ ပြီးစီးသည်နှင့် ပြီးစီးပါပြီ Status သို့ အလိုအလျောက် ပြောင်းလဲပေးပါမည်။
                       </div>
                     )}
                     {!isConfirmed && !isRejected && !isProcessing && (

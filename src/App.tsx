@@ -18,6 +18,7 @@ import {
   SupportModal,
 } from './components/InfoModals';
 import { OrdersView } from './components/OrdersView';
+import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
 import { PurchaseModal } from './components/PurchaseModal';
 import { RechargeView } from './components/RechargeView';
 import {
@@ -93,6 +94,23 @@ export default function App() {
   useEffect(() => {
     applyStoreThemeToDocument(store.shopSettings?.bgColor);
   }, [store.shopSettings?.bgColor]);
+
+  useEffect(() => {
+    const logoUrl = store.shopSettings?.shopLogo?.trim();
+    const appleHref = logoUrl || '/apple-touch-icon.png';
+    const iconHref = logoUrl || '/pwa-192x192.png';
+
+    const appleLink = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+    if (appleLink && appleLink.getAttribute('href') !== appleHref) {
+      appleLink.setAttribute('href', appleHref);
+    }
+    const iconLinks = document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]');
+    iconLinks.forEach((linkEl) => {
+      if (linkEl.getAttribute('href') !== iconHref) {
+        linkEl.setAttribute('href', iconHref);
+      }
+    });
+  }, [store.shopSettings?.shopLogo]);
 
   const notify = useCallback(
     (message: string, tone: ToastItem['tone'] = 'info') => {
@@ -292,6 +310,7 @@ export default function App() {
 
         {activeTab === 'orders' && (
           <OrdersView
+            key={store.user?.userId || 'guest'}
             subView={ordersSubView}
             orders={safeOrders}
             messages={safeMessages}
@@ -311,13 +330,15 @@ export default function App() {
 
         {activeTab === 'recharge' && (
           <RechargeView
-            key={rechargeHistoryOpen ? 'history' : 'form'}
+            key={`${store.user?.userId || 'guest'}-${rechargeHistoryOpen ? 'history' : 'form'}`}
             user={store.user}
             banStatus={store.banStatus}
             walletBalance={store.walletBalance}
             recharges={safeRecharges}
             paymentAccounts={safePaymentAccounts}
             initialShowHistory={rechargeHistoryOpen}
+            isRefreshing={store.isSyncingCloud}
+            onRefresh={() => store.refreshCloudData(store.user)}
             onSubmitRecharge={async (params) => {
               await store.submitRecharge({
                 amountMmk: params.amountMmk,
@@ -432,6 +453,8 @@ export default function App() {
       <AdminPanelModal
         isOpen={adminModalOpen}
         isSyncingCloud={store.isSyncingCloud}
+        adminSyncError={store.adminSyncError}
+        adminServiceRoleConfigured={store.adminServiceRoleConfigured}
         recharges={store.adminRecharges}
         orders={store.adminOrders}
         shopSettings={store.shopSettings}
@@ -444,6 +467,7 @@ export default function App() {
         }}
         onRefreshCloud={store.refreshAdminSnapshot}
         onUnlockAdmin={store.unlockAdminSession}
+        onLockAdmin={store.lockAdminSession}
         onVerifyAdminPin={store.verifyAdminPin}
         onApproveRecharge={store.approveRecharge}
         onRejectRecharge={store.rejectRecharge}
@@ -484,6 +508,10 @@ export default function App() {
         onSendWarning={store.sendCustomerWarning}
         onClearWarning={store.clearCustomerWarning}
         onEscalateWarningToBan={store.escalateWarningToBan}
+        customerWallets={store.adminCustomerWallets}
+        onDeductWallet={store.deductCustomerWallet}
+        onCheckTelegramWebhook={store.checkTelegramWebhookStatus}
+        onSyncTelegramWebhook={store.syncTelegramWebhook}
         onNotify={notify}
       />
 
@@ -513,6 +541,12 @@ export default function App() {
         }}
         onPlaySpin={store.playSpinWheel}
         onCommitReward={store.commitSpinWheelRewardToWallet}
+        onNotify={notify}
+      />
+
+      <DailyPWAInstallPrompt
+        shopName={store.shopSettings?.shopName}
+        shopLogo={store.shopSettings?.shopLogo}
         onNotify={notify}
       />
 
