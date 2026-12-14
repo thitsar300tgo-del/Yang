@@ -18,7 +18,7 @@ export function BottomNav({ activeTab, unreadCount, onSelectTab }: BottomNavProp
   return (
     <nav
       aria-label="Mobile bottom navigation"
-      className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-surface)]/95 backdrop-blur-md border-t border-[var(--border-soft)] shadow-[0_-2px_12px_rgba(0,0,0,0.08)] pb-safe"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-nav-glass)] backdrop-blur-md border-t border-[var(--border-soft)] shadow-[0_-4px_20px_rgba(0,0,0,0.22)] pb-safe"
     >
       <div className="max-w-[430px] mx-auto grid grid-cols-4 items-center h-[56px]">
         {tabs.map((tab) => {

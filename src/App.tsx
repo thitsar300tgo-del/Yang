@@ -25,6 +25,7 @@ import {
   SpinWheelFloatingWidget,
   SpinWheelModal,
 } from './components/SpinWheelWidget';
+import { GlobalErrorBanner } from './components/ErrorFixHelper';
 import { ToastContainer } from './components/ToastContainer';
 import { TopHeader } from './components/TopHeader';
 import { useStoreState } from './hooks/useStoreState';
@@ -37,6 +38,7 @@ import type {
   ServerRegion,
   ToastItem,
 } from './types/store';
+import { resolveGameInputConfig } from './utils/gameInput';
 import { formatAccountBannedMessage } from './utils/ban';
 import { applyStoreThemeToDocument } from './utils/storeTheme';
 
@@ -181,12 +183,14 @@ export default function App() {
     async (params: {
       gameUserId: string;
       gameServerId?: string;
+      playerName?: string;
       quantity: number;
       saveIdChecked: boolean;
     }) => {
       if (!purchaseTarget || !purchaseGame) return;
 
-      if (params.saveIdChecked) {
+      const gameInputConfig = resolveGameInputConfig(purchaseGame);
+      if (params.saveIdChecked && gameInputConfig.hasAnyInput) {
         store.saveGameId(
           purchaseGame.id,
           params.gameUserId,
@@ -207,6 +211,7 @@ export default function App() {
           unitPriceMmk: purchaseTarget.pkg.priceMmk,
           gameUserId: params.gameUserId,
           gameServerId: params.gameServerId,
+          playerName: params.playerName,
           onTelegramResult: (tg) => {
             if (!tg.ok) {
               const msg = `Telegram Error: ${tg.error || 'Telegram Bot ဆီ Order message မပို့နိုင်ပါ။'}`;
@@ -243,7 +248,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[var(--bg-page)] text-[var(--theme-page-ink)] pb-20 md:pb-10 transition-colors duration-200">
+    <div className="luxury-app-shell relative min-h-screen bg-[var(--bg-page)] text-[var(--theme-page-ink)] pb-20 md:pb-10 transition-colors duration-200">
       <TopHeader
         activeTab={activeTab}
         walletBalance={store.walletBalance}
@@ -260,7 +265,7 @@ export default function App() {
         onSecretTrigger={() => setAdminModalOpen(true)}
       />
 
-      <main className="max-w-[430px] md:max-w-5xl mx-auto px-3 md:px-6 pt-3 md:pt-5">
+      <main className="relative z-10 max-w-[430px] md:max-w-5xl mx-auto px-3 md:px-6 pt-3 md:pt-5">
         {store.user && store.banStatus?.isActive && (
           <div
             role="alert"
@@ -385,6 +390,7 @@ export default function App() {
             shopSettings={store.shopSettings}
             vipSummary={store.vipSummary}
             onClaimVipBonus={store.claimVipBonus}
+            onChangePassword={store.changePassword}
             onOpenAuth={() => setAuthModalOpen(true)}
             onLogout={store.logoutUser}
             onNavigateTab={handleNavigateTab}
@@ -442,6 +448,7 @@ export default function App() {
       <NewsEventsModal
         isOpen={newsModalOpen}
         games={safeGames}
+        newsEvents={store.shopSettings.newsEvents}
         onClose={() => setNewsModalOpen(false)}
         onSelectGame={handleSelectGame}
       />
@@ -550,6 +557,7 @@ export default function App() {
         onNotify={notify}
       />
 
+      <GlobalErrorBanner onNotify={notify} />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );

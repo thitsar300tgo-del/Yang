@@ -263,6 +263,7 @@ create table if not exists public.orders (
   server_region text not null default 'Global',
   game_id_value text not null,
   server_id_value text,
+  player_name text,
   quantity integer not null default 1 check (quantity > 0),
   unit_amount integer not null default 0 check (unit_amount >= 0),
   original_amount integer,
@@ -307,6 +308,7 @@ begin
 end $$;
 
 -- Safe column upgrades for existing projects
+alter table public.orders add column if not exists player_name text;
 alter table public.orders add column if not exists original_amount integer;
 alter table public.orders add column if not exists discount_percent numeric(5,2) not null default 0;
 alter table public.orders add column if not exists discount_amount integer not null default 0;

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Ban,
   Check,
   CheckCircle2,
@@ -10,6 +12,7 @@ import {
   Cloud,
   CloudOff,
   Coins,
+  Copy,
   Crown,
   Disc3,
   Edit3,
@@ -25,6 +28,7 @@ import {
   Megaphone,
   MessageCircle,
   MinusCircle,
+  Newspaper,
   Palette,
   Phone,
   Plus,
@@ -54,12 +58,22 @@ import {
   isSupabaseConfigured,
   uploadReceiptToStorage,
 } from '../lib/supabaseClient';
+import { AdminErrorInspector } from './ErrorFixHelper';
+import {
+  copyTextToClipboard,
+  formatErrorForAiFix,
+  useCapturedErrors,
+} from '../utils/errorCapture';
 import type {
   BannedUserRecord,
   CustomerWalletRecord,
   CustomSupportChannel,
+  GameInputMode,
   GameItem,
+  GameLookupCode,
   GamePackage,
+  MainBannerSettings,
+  NewsEventItem,
   OrderRecord,
   PaymentAccount,
   PromoSlide,
@@ -100,12 +114,29 @@ import {
 import {
   DEFAULT_CLASSIC_THEME_HEX,
   LUXURY_THEME_PALETTE,
-  getStoreThemeContrastInk,
   getStoreThemeDisplayName,
+  getStoreThemeOption,
   normalizeStoreThemeHex,
 } from '../utils/storeTheme';
 import { resolveSupportContact, sanitizeExternalUrl } from '../utils/supportContact';
+import {
+  PRESET_SECTION_HEADINGS,
+  collectGameSectionHeadings,
+  inferPackageCategoryFromHeading,
+  resolvePackageSectionHeading,
+} from '../utils/catalogHeadings';
 import { VIP_COLOR_PRESETS, getVipColorPreset } from '../utils/vip';
+import {
+  DEFAULT_MAIN_BANNER,
+  resolveMainBannerSettings,
+  resolveNewsEvents,
+} from '../utils/newsAndBanner';
+import {
+  GAME_INPUT_MODE_OPTIONS,
+  GAME_LOOKUP_CODE_OPTIONS,
+  getDefaultLabelsForInputMode,
+  resolveGameInputConfig,
+} from '../utils/gameInput';
 import { SpinWheelSvg } from './SpinWheelWidget';
 
 interface AdminPanelModalProps {
@@ -144,6 +175,14 @@ interface AdminPanelModalProps {
         | 'iconBadge'
         | 'enabled'
         | 'isPlaceholder'
+        | 'sectionHeadings'
+        | 'inputMode'
+        | 'lookupCode'
+        | 'idLabel'
+        | 'idPlaceholder'
+        | 'hasServerId'
+        | 'serverIdLabel'
+        | 'serverIdPlaceholder'
       >
     >,
   ) => void;
@@ -154,6 +193,12 @@ interface AdminPanelModalProps {
     image?: string;
     iconBadge?: string;
     asBlankSlot?: boolean;
+    inputMode?: GameInputMode;
+    lookupCode?: GameLookupCode;
+    idLabel?: string;
+    idPlaceholder?: string;
+    serverIdLabel?: string;
+    serverIdPlaceholder?: string;
   }) => GameItem;
   onUpdatePackage: (
     gameId: string,
@@ -260,6 +305,7 @@ type AdminTab =
   | 'spinwheel'
   | 'payments'
   | 'promos'
+  | 'newsbanner'
   | 'wallets'
   | 'warnings'
   | 'banned'
@@ -414,6 +460,10 @@ export function AdminPanelModal({
   const [isUpdatingPin, setIsUpdatingPin] = useState(false);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
   const [activeTab, setActiveTab] = useState<AdminTab>('recharges');
+  const [errorLogOpen, setErrorLogOpen] = useState(false);
+  const [copiedSyncError, setCopiedSyncError] = useState(false);
+  const capturedErrors = useCapturedErrors();
+  const activeCapturedErrorCount = capturedErrors.filter((e) => !e.dismissed).length;
   const [previewSlipUrl, setPreviewSlipUrl] = useState<string | null>(null);
   const [rejectTarget, setRejectTarget] = useState<
     | { type: 'order'; item: OrderRecord }
@@ -605,12 +655,21 @@ export function AdminPanelModal({
   const [gameImageInput, setGameImageInput] = useState('');
   const [gameIconBadgeInput, setGameIconBadgeInput] = useState('');
   const [gameEnabledInput, setGameEnabledInput] = useState(true);
+  const [gameInputMode, setGameInputMode] = useState<GameInputMode>('id_server');
+  const [gameLookupCode, setGameLookupCode] = useState<GameLookupCode>('none');
+  const [gameIdLabelInput, setGameIdLabelInput] = useState('Player ID');
+  const [gameIdPlaceholderInput, setGameIdPlaceholderInput] = useState('Enter Player ID');
+  const [gameServerIdLabelInput, setGameServerIdLabelInput] = useState('Zone/Server ID');
+  const [gameServerIdPlaceholderInput, setGameServerIdPlaceholderInput] = useState('Zone/Server ID');
+
+  // Custom Section Headings Draft
+  const [customHeadingInput, setCustomHeadingInput] = useState('');
 
   // New Item Form State
   const [addItemOpen, setAddItemOpen] = useState(false);
   const [newItemName, setNewItemName] = useState('');
   const [newItemPrice, setNewItemPrice] = useState('');
-  const [newItemCategory, setNewItemCategory] = useState<'packs' | 'small_diamond'>('packs');
+  const [newItemSectionHeading, setNewItemSectionHeading] = useState('Packs');
   const [newItemSubLabel, setNewItemSubLabel] = useState('Instant Delivery');
   const [newItemBadge, setNewItemBadge] = useState('');
   const [newItemNote, setNewItemNote] = useState('');
@@ -623,7 +682,7 @@ export function AdminPanelModal({
   const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
   const [pkgNameInput, setPkgNameInput] = useState('');
   const [pkgPriceInput, setPkgPriceInput] = useState('');
-  const [pkgCategoryInput, setPkgCategoryInput] = useState<'packs' | 'small_diamond'>('packs');
+  const [pkgSectionHeadingInput, setPkgSectionHeadingInput] = useState('Packs');
   const [pkgSubLabelInput, setPkgSubLabelInput] = useState('');
   const [pkgBadgeInput, setPkgBadgeInput] = useState('');
   const [pkgNoteInput, setPkgNoteInput] = useState('');
@@ -671,6 +730,43 @@ export function AdminPanelModal({
   const [editPromoTargetGameId, setEditPromoTargetGameId] = useState('');
   const [editPromoCtaLabel, setEditPromoCtaLabel] = useState('');
   const [editPromoImage, setEditPromoImage] = useState('');
+
+  // Main Promotional Banner Editor State
+  const initialMainBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
+  const [bannerEnabledInput, setBannerEnabledInput] = useState(initialMainBanner.enabled);
+  const [bannerBadgeInput, setBannerBadgeInput] = useState(initialMainBanner.badgeText);
+  const [bannerTitleInput, setBannerTitleInput] = useState(initialMainBanner.title);
+  const [bannerAnnouncementInput, setBannerAnnouncementInput] = useState(
+    initialMainBanner.announcementText,
+  );
+  const [bannerImageInput, setBannerImageInput] = useState(
+    initialMainBanner.imageUrl || '',
+  );
+  const [isUploadingBannerImg, setIsUploadingBannerImg] = useState(false);
+
+  // Game News & Events Editor State
+  const safeNewsEvents = useMemo(
+    () => resolveNewsEvents(shopSettings?.newsEvents),
+    [shopSettings?.newsEvents],
+  );
+  const [addNewsOpen, setAddNewsOpen] = useState(false);
+  const [newNewsGameName, setNewNewsGameName] = useState('');
+  const [newNewsDateRange, setNewNewsDateRange] = useState('');
+  const [newNewsHighlight, setNewNewsHighlight] = useState('Instant Delivery');
+  const [newNewsTitle, setNewNewsTitle] = useState('');
+  const [newNewsSummary, setNewNewsSummary] = useState('');
+  const [newNewsTargetGameId, setNewNewsTargetGameId] = useState('');
+  const [newNewsCtaLabel, setNewNewsCtaLabel] = useState('');
+
+  const [editingNewsId, setEditingNewsId] = useState<string | null>(null);
+  const [confirmDeleteNewsId, setConfirmDeleteNewsId] = useState<string | null>(null);
+  const [editNewsGameName, setEditNewsGameName] = useState('');
+  const [editNewsDateRange, setEditNewsDateRange] = useState('');
+  const [editNewsHighlight, setEditNewsHighlight] = useState('');
+  const [editNewsTitle, setEditNewsTitle] = useState('');
+  const [editNewsSummary, setEditNewsSummary] = useState('');
+  const [editNewsTargetGameId, setEditNewsTargetGameId] = useState('');
+  const [editNewsCtaLabel, setEditNewsCtaLabel] = useState('');
 
   // VIP Levels Editor State
   const [addVipOpen, setAddVipOpen] = useState(false);
@@ -787,16 +883,29 @@ export function AdminPanelModal({
     setSupportFbEnabled(resolved.facebookEnabled !== false);
     setSupportHoursInput(resolved.hours || SHOP_CONTACT.hours);
     setExtraChannels(Array.isArray(resolved.extraChannels) ? resolved.extraChannels : []);
+    const resolvedBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
+    setBannerEnabledInput(resolvedBanner.enabled);
+    setBannerBadgeInput(resolvedBanner.badgeText);
+    setBannerTitleInput(resolvedBanner.title);
+    setBannerAnnouncementInput(resolvedBanner.announcementText);
+    setBannerImageInput(resolvedBanner.imageUrl || '');
   }, [shopSettings]);
 
   useEffect(() => {
     if (selectedGame) {
+      const cfg = resolveGameInputConfig(selectedGame);
       setGameTitleInput(selectedGame.title || '');
       setGameSubtitleInput(selectedGame.subtitle || '');
       setGameCurrencyInput(selectedGame.currencyName || '');
       setGameImageInput(selectedGame.image || '');
       setGameIconBadgeInput(selectedGame.iconBadge || '');
       setGameEnabledInput(selectedGame.enabled !== false);
+      setGameInputMode(cfg.inputMode);
+      setGameLookupCode(cfg.lookupCode);
+      setGameIdLabelInput(cfg.primaryLabel);
+      setGameIdPlaceholderInput(cfg.primaryPlaceholder);
+      setGameServerIdLabelInput(cfg.serverLabel);
+      setGameServerIdPlaceholderInput(cfg.serverPlaceholder);
     }
   }, [selectedGame]);
 
@@ -1624,6 +1733,34 @@ export function AdminPanelModal({
     }
   };
 
+  const handleChangeGameInputMode = (nextMode: GameInputMode) => {
+    const prevDefaults = getDefaultLabelsForInputMode(gameInputMode);
+    const nextDefaults = getDefaultLabelsForInputMode(nextMode);
+    setGameInputMode(nextMode);
+
+    if (!gameIdLabelInput.trim() || gameIdLabelInput.trim() === prevDefaults.idLabel) {
+      setGameIdLabelInput(nextDefaults.idLabel);
+    }
+    if (
+      !gameIdPlaceholderInput.trim() ||
+      gameIdPlaceholderInput.trim() === prevDefaults.idPlaceholder
+    ) {
+      setGameIdPlaceholderInput(nextDefaults.idPlaceholder);
+    }
+    if (
+      !gameServerIdLabelInput.trim() ||
+      gameServerIdLabelInput.trim() === prevDefaults.serverIdLabel
+    ) {
+      setGameServerIdLabelInput(nextDefaults.serverIdLabel);
+    }
+    if (
+      !gameServerIdPlaceholderInput.trim() ||
+      gameServerIdPlaceholderInput.trim() === prevDefaults.serverIdPlaceholder
+    ) {
+      setGameServerIdPlaceholderInput(nextDefaults.serverIdPlaceholder);
+    }
+  };
+
   const handleSaveGameDetails = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedGame) return;
@@ -1632,6 +1769,8 @@ export function AdminPanelModal({
       onNotify('ဂိမ်းနာမည် ထည့်သွင်းပေးပါ။', 'warn');
       return;
     }
+    const hasServer = gameInputMode === 'id_server' || gameInputMode === 'server_only';
+    const modeDefaults = getDefaultLabelsForInputMode(gameInputMode);
     onUpdateGame(selectedGame.id, {
       title: cleanTitle,
       shortTitle: cleanTitle,
@@ -1641,9 +1780,20 @@ export function AdminPanelModal({
       iconBadge: gameIconBadgeInput.trim() || undefined,
       enabled: gameEnabledInput,
       isPlaceholder: false,
+      inputMode: gameInputMode,
+      lookupCode: gameLookupCode,
+      hasServerId: hasServer,
+      idLabel: gameIdLabelInput.trim() || modeDefaults.idLabel,
+      idPlaceholder: gameIdPlaceholderInput.trim() || modeDefaults.idPlaceholder,
+      serverIdLabel: hasServer
+        ? gameServerIdLabelInput.trim() || modeDefaults.serverIdLabel
+        : undefined,
+      serverIdPlaceholder: hasServer
+        ? gameServerIdPlaceholderInput.trim() || modeDefaults.serverIdPlaceholder
+        : undefined,
     });
     setEditingGameOpen(false);
-    onNotify(`${cleanTitle} အချက်အလက်များကို Update လုပ်ပြီးပါပြီ။`, 'success');
+    onNotify(`${cleanTitle} အချက်အလက်များနှင့် Input Format ကို သိမ်းဆည်းပြီးပါပြီ။`, 'success');
   };
 
   const handleCreateGameSlot = (asBlankSlot: boolean) => {
@@ -1661,11 +1811,45 @@ export function AdminPanelModal({
     );
   };
 
+  const ensureHeadingOnGame = (heading: string) => {
+    if (!selectedGame) return;
+    const cleanHeading = heading.trim();
+    if (!cleanHeading) return;
+    const existingAll = collectGameSectionHeadings(selectedGame);
+    if (!existingAll.some((h) => h.toLowerCase() === cleanHeading.toLowerCase())) {
+      onUpdateGame(selectedGame.id, {
+        sectionHeadings: [...existingAll, cleanHeading],
+      });
+    }
+  };
+
+  const handleAddCustomSectionHeading = () => {
+    if (!selectedGame) return;
+    const clean = customHeadingInput.trim();
+    if (!clean) {
+      onNotify('ခေါင်းစဉ်အမည် ထည့်သွင်းပေးပါ။', 'warn');
+      return;
+    }
+    const existingAll = collectGameSectionHeadings(selectedGame);
+    if (existingAll.some((h) => h.toLowerCase() === clean.toLowerCase())) {
+      setNewItemSectionHeading(clean);
+      setCustomHeadingInput('');
+      onNotify(`"${clean}" ခေါင်းစဉ် ရှိပြီးသားဖြစ်ပါသည်။`, 'info');
+      return;
+    }
+    onUpdateGame(selectedGame.id, {
+      sectionHeadings: [...existingAll, clean],
+    });
+    setNewItemSectionHeading(clean);
+    setCustomHeadingInput('');
+    onNotify(`"${clean}" Section Heading အသစ် ထည့်သွင်းပြီးပါပြီ။`, 'success');
+  };
+
   const startEditPackage = (pkg: GamePackage) => {
     setEditingPkgId(pkg.id);
     setPkgNameInput(pkg.name);
     setPkgPriceInput(String(pkg.priceMmk));
-    setPkgCategoryInput(pkg.category);
+    setPkgSectionHeadingInput(resolvePackageSectionHeading(pkg));
     setPkgSubLabelInput(pkg.subLabel || '');
     setPkgBadgeInput(pkg.badgeText || (pkg.popular ? 'Hot' : ''));
     setPkgNoteInput(pkg.customNote || '');
@@ -1681,10 +1865,15 @@ export function AdminPanelModal({
       onNotify('Item နာမည် ထည့်သွင်းပေးပါ။', 'warn');
       return;
     }
+    const cleanHeading = pkgSectionHeadingInput.trim() || 'Packs';
+    const inferredCategory = inferPackageCategoryFromHeading(cleanHeading);
+    ensureHeadingOnGame(cleanHeading);
+
     onUpdatePackage(selectedGame.id, selectedServer, pkgId, {
       name: pkgNameInput.trim(),
       priceMmk: Number.isFinite(price) ? price : 0,
-      category: pkgCategoryInput,
+      category: inferredCategory,
+      sectionHeading: cleanHeading,
       subLabel: pkgSubLabelInput.trim() || undefined,
       badgeText: pkgBadgeInput.trim() || undefined,
       popular: pkgBadgeInput.trim().toLowerCase() === 'hot',
@@ -1695,7 +1884,7 @@ export function AdminPanelModal({
       isPlaceholder: !pkgEnabledInput && price === 0,
     });
     setEditingPkgId(null);
-    onNotify('Item စျေးနှုန်းနှင့် ပုံကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
+    onNotify('Item စျေးနှုန်း၊ ခေါင်းစဉ်နှင့် ပုံကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
   };
 
   const handleAddNewItem = (e: React.FormEvent) => {
@@ -1711,6 +1900,10 @@ export function AdminPanelModal({
       return;
     }
 
+    const cleanHeading = newItemSectionHeading.trim() || 'Packs';
+    const inferredCategory = inferPackageCategoryFromHeading(cleanHeading);
+    ensureHeadingOnGame(cleanHeading);
+
     const targets: ServerRegion[] = newItemApplyBothServers
       ? ['Global', 'Myanmar']
       : [selectedServer];
@@ -1718,7 +1911,8 @@ export function AdminPanelModal({
     onAddPackage(selectedGame.id, targets, {
       name: newItemName.trim(),
       priceMmk: price,
-      category: newItemCategory,
+      category: inferredCategory,
+      sectionHeading: cleanHeading,
       subLabel: newItemSubLabel.trim() || 'Instant Delivery',
       instantDelivery: true,
       popular: newItemBadge.trim().toLowerCase() === 'hot',
@@ -1737,7 +1931,7 @@ export function AdminPanelModal({
     setNewItemImage('');
     setAddItemOpen(false);
     onNotify(
-      `${selectedGame.title} ထဲသို့ Item အသစ်ထည့်သွင်းပြီးပါပြီ။`,
+      `${selectedGame.title} (${cleanHeading}) ထဲသို့ Item အသစ်ထည့်သွင်းပြီးပါပြီ။`,
       'success',
     );
   };
@@ -1924,6 +2118,186 @@ export function AdminPanelModal({
     setNewPromoImage(DEFAULT_PROMO_IMAGE);
     setAddPromoOpen(false);
     onNotify('Promotion Slide အသစ်ထည့်သွင်းပြီးပါပြီ။', 'success');
+  };
+
+  const handleBannerImageUpload = async (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('Image ဖိုင် (PNG/JPG/WebP) သာ ရွေးချယ်ပါ။', 'warn');
+      return;
+    }
+    setIsUploadingBannerImg(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 900);
+      let finalUrl = dataUrl;
+      if (isSupabaseConfigured) {
+        try {
+          const blob = await dataUrlToBlob(dataUrl);
+          const uploaded = await uploadReceiptToStorage(blob, {
+            folder: 'banners',
+            fileName: file.name,
+          });
+          finalUrl = uploaded.publicUrl;
+        } catch {
+          // Fallback to compressed data URL if Storage bucket is unavailable
+        }
+      }
+      setBannerImageInput(finalUrl);
+      const nextBanner: MainBannerSettings = {
+        enabled: bannerEnabledInput,
+        badgeText: bannerBadgeInput.trim(),
+        title: bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title,
+        announcementText: bannerAnnouncementInput.trim(),
+        imageUrl: finalUrl,
+      };
+      onUpdateShopSettings({ mainBanner: nextBanner });
+      onNotify('Banner ပုံကို Upload တင်ပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+    } catch {
+      onNotify('Banner ပုံ Upload တင်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
+    } finally {
+      setIsUploadingBannerImg(false);
+    }
+  };
+
+  const handleSaveMainBanner = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = bannerTitleInput.trim();
+    if (!cleanTitle) {
+      onNotify('Shop Title / Banner ခေါင်းစဉ် ထည့်သွင်းပေးပါ။', 'warn');
+      return;
+    }
+    const nextBanner = resolveMainBannerSettings({
+      enabled: bannerEnabledInput,
+      badgeText: bannerBadgeInput.trim(),
+      title: cleanTitle,
+      announcementText: bannerAnnouncementInput.trim(),
+      imageUrl: bannerImageInput.trim() || undefined,
+    });
+    onUpdateShopSettings({ mainBanner: nextBanner });
+    onNotify('Main Promotional Banner ကို Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+  };
+
+  const handleToggleMainBannerVisible = () => {
+    const nextEnabled = !bannerEnabledInput;
+    setBannerEnabledInput(nextEnabled);
+    const nextBanner = resolveMainBannerSettings({
+      enabled: nextEnabled,
+      badgeText: bannerBadgeInput.trim(),
+      title: bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title,
+      announcementText: bannerAnnouncementInput.trim(),
+      imageUrl: bannerImageInput.trim() || undefined,
+    });
+    onUpdateShopSettings({ mainBanner: nextBanner });
+    onNotify(
+      nextEnabled
+        ? 'Main Promotional Banner ကို Storefront တွင် ပြသထားပါပြီ။'
+        : 'Main Promotional Banner ကို Storefront မှ ဝှက်ထားလိုက်ပါပြီ။',
+      'info',
+    );
+  };
+
+  const handleResetMainBanner = () => {
+    setBannerEnabledInput(DEFAULT_MAIN_BANNER.enabled);
+    setBannerBadgeInput(DEFAULT_MAIN_BANNER.badgeText);
+    setBannerTitleInput(DEFAULT_MAIN_BANNER.title);
+    setBannerAnnouncementInput(DEFAULT_MAIN_BANNER.announcementText);
+    setBannerImageInput(DEFAULT_MAIN_BANNER.imageUrl || '');
+    onUpdateShopSettings({ mainBanner: { ...DEFAULT_MAIN_BANNER } });
+    onNotify('Main Promotional Banner ကို Default အတိုင်း ပြန်လည်သတ်မှတ်ပြီးပါပြီ။', 'info');
+  };
+
+  const handleAddNewsEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    const gameName = newNewsGameName.trim();
+    const title = newNewsTitle.trim();
+    if (!gameName || !title) {
+      onNotify('Game Name နှင့် Headline Title တို့ကို ဖြည့်သွင်းပါ။', 'warn');
+      return;
+    }
+    const nextItem: NewsEventItem = {
+      id: `ne-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      gameName,
+      dateRange: newNewsDateRange.trim(),
+      highlight: newNewsHighlight.trim(),
+      title,
+      summary: newNewsSummary.trim(),
+      ...(newNewsTargetGameId.trim() ? { targetGameId: newNewsTargetGameId.trim() } : {}),
+      ...(newNewsCtaLabel.trim() ? { ctaLabel: newNewsCtaLabel.trim() } : {}),
+    };
+    const nextList = [nextItem, ...safeNewsEvents];
+    onUpdateShopSettings({ newsEvents: nextList });
+    setNewNewsGameName('');
+    setNewNewsDateRange('');
+    setNewNewsHighlight('Instant Delivery');
+    setNewNewsTitle('');
+    setNewNewsSummary('');
+    setNewNewsTargetGameId('');
+    setNewNewsCtaLabel('');
+    setAddNewsOpen(false);
+    onNotify('Game News & Event ကတ်အသစ်ကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
+  };
+
+  const startEditNewsEvent = (ev: NewsEventItem) => {
+    setEditingNewsId(ev.id);
+    setConfirmDeleteNewsId(null);
+    setEditNewsGameName(ev.gameName || '');
+    setEditNewsDateRange(ev.dateRange || '');
+    setEditNewsHighlight(ev.highlight || '');
+    setEditNewsTitle(ev.title || '');
+    setEditNewsSummary(ev.summary || '');
+    setEditNewsTargetGameId(ev.targetGameId || '');
+    setEditNewsCtaLabel(ev.ctaLabel || '');
+  };
+
+  const handleSaveNewsEventEdit = (id: string) => {
+    const gameName = editNewsGameName.trim();
+    const title = editNewsTitle.trim();
+    if (!gameName || !title) {
+      onNotify('Game Name နှင့် Headline Title တို့ကို ဖြည့်သွင်းပါ။', 'warn');
+      return;
+    }
+    const nextList: NewsEventItem[] = safeNewsEvents.map((item) => {
+      if (item.id !== id) return item;
+      return {
+        id: item.id,
+        gameName,
+        dateRange: editNewsDateRange.trim(),
+        highlight: editNewsHighlight.trim(),
+        title,
+        summary: editNewsSummary.trim(),
+        ...(editNewsTargetGameId.trim() ? { targetGameId: editNewsTargetGameId.trim() } : {}),
+        ...(editNewsCtaLabel.trim() ? { ctaLabel: editNewsCtaLabel.trim() } : {}),
+      };
+    });
+    onUpdateShopSettings({ newsEvents: nextList });
+    setEditingNewsId(null);
+    onNotify('News & Event ကတ်ကို Update လုပ်ပြီးပါပြီ။', 'success');
+  };
+
+  const handleDeleteNewsEvent = (id: string) => {
+    const nextList = safeNewsEvents.filter((item) => item.id !== id);
+    onUpdateShopSettings({ newsEvents: nextList });
+    if (editingNewsId === id) setEditingNewsId(null);
+    setConfirmDeleteNewsId(null);
+    onNotify('News & Event ကတ်ကို ဖျက်လိုက်ပါပြီ။', 'info');
+  };
+
+  const handleMoveNewsEvent = (index: number, direction: 'up' | 'down') => {
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= safeNewsEvents.length) return;
+    const nextList = safeNewsEvents.slice();
+    const [moved] = nextList.splice(index, 1);
+    nextList.splice(targetIndex, 0, moved);
+    onUpdateShopSettings({ newsEvents: nextList });
+    onNotify('News & Event ကတ်အစီအစဉ်ကို ပြောင်းလဲသိမ်းဆည်းပြီးပါပြီ။', 'success');
+  };
+
+  const handleResetNewsEventsDefaults = () => {
+    const defaults = resolveNewsEvents(undefined);
+    setEditingNewsId(null);
+    setConfirmDeleteNewsId(null);
+    onUpdateShopSettings({ newsEvents: defaults });
+    onNotify('Game News & Events ကတ်များကို Default အတိုင်း ပြန်လည်ထည့်သွင်းပြီးပါပြီ။', 'info');
   };
 
   const startEditVipLevel = (tier: VipTier) => {
@@ -2237,6 +2611,24 @@ export function AdminPanelModal({
   };
 
   const currentServerPackages = selectedGame?.packages?.[selectedServer] || [];
+  const gameSectionHeadings = useMemo(
+    () => collectGameSectionHeadings(selectedGame),
+    [selectedGame],
+  );
+  const quickSectionHeadings = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    [...gameSectionHeadings, ...PRESET_SECTION_HEADINGS].forEach((h) => {
+      const clean = h.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(clean);
+      }
+    });
+    return merged;
+  }, [gameSectionHeadings]);
 
   return (
     <div
@@ -2299,6 +2691,22 @@ export function AdminPanelModal({
                     <span>{isSyncingCloud ? 'Syncing' : 'Sync'}</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setErrorLogOpen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                    activeCapturedErrorCount > 0 || errorLogOpen
+                      ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
+                      : 'bg-[var(--bg-subtle)] border-[var(--border-strong)] text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                  }`}
+                >
+                  <AlertCircle className="w-3 h-3" />
+                  <span>
+                    {activeCapturedErrorCount > 0
+                      ? `Errors (${activeCapturedErrorCount})`
+                      : 'Error Log'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={handleOpenPinSection}
@@ -2461,6 +2869,19 @@ export function AdminPanelModal({
 
               <button
                 type="button"
+                onClick={() => setActiveTab('newsbanner')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'newsbanner'
+                    ? 'bg-purple-600 text-white shadow-xs'
+                    : 'text-purple-700 hover:bg-purple-50'
+                }`}
+              >
+                <Newspaper className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">News &amp; Banner</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('wallets')}
                 className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                   activeTab === 'wallets'
@@ -2512,12 +2933,18 @@ export function AdminPanelModal({
               </button>
             </div>
 
+            <AdminErrorInspector
+              forceOpen={errorLogOpen}
+              onClosePanel={() => setErrorLogOpen(false)}
+              onNotify={onNotify}
+            />
+
             {isSupabaseConfigured && (adminSyncError || adminServiceRoleConfigured === false) && (
               <div
                 role="alert"
-                className="rounded-2xl bg-red-50 border border-red-200 p-3 flex items-start justify-between gap-2.5 text-red-900"
+                className="rounded-2xl bg-red-50 border border-red-200 p-3 flex items-start justify-between gap-2.5 flex-wrap text-red-900"
               >
-                <div className="flex items-start gap-2 min-w-0">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <div className="text-[11px] leading-relaxed min-w-0">
                     <div className="font-extrabold">
@@ -2531,16 +2958,49 @@ export function AdminPanelModal({
                     </p>
                   </div>
                 </div>
-                {onRefreshCloud && (
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={isSyncingCloud}
-                    onClick={() => void onRefreshCloud()}
-                    className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-[11px] font-bold shrink-0 hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                    onClick={async () => {
+                      const errText = formatErrorForAiFix({
+                        id: 'admin-sync',
+                        source: 'admin',
+                        action: 'Admin Cloud Sync',
+                        endpoint: '/api/admin/snapshot',
+                        route: window.location.pathname,
+                        message:
+                          adminSyncError ||
+                          'SUPABASE_SERVICE_ROLE_KEY missing on server environment.',
+                        timestamp: new Date().toISOString(),
+                        dismissed: false,
+                      });
+                      const ok = await copyTextToClipboard(errText);
+                      if (ok) {
+                        setCopiedSyncError(true);
+                        window.setTimeout(() => setCopiedSyncError(false), 2000);
+                        onNotify('Error details copied for AI Fix.', 'success');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--ink-main)] text-white text-[11px] font-bold hover:brightness-110 cursor-pointer"
                   >
-                    {isSyncingCloud ? 'Syncing...' : 'Retry'}
+                    {copiedSyncError ? (
+                      <Check className="w-3 h-3 text-emerald-300" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedSyncError ? 'Copied' : 'Copy Error for AI Fix'}</span>
                   </button>
-                )}
+                  {onRefreshCloud && (
+                    <button
+                      type="button"
+                      disabled={isSyncingCloud}
+                      onClick={() => void onRefreshCloud()}
+                      className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                    >
+                      {isSyncingCloud ? 'Syncing...' : 'Retry'}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -2827,6 +3287,11 @@ export function AdminPanelModal({
                                 ID: {order.gameUserId}
                                 {order.gameServerId ? ` (${order.gameServerId})` : ''} ·{' '}
                               </span>
+                              {order.playerName && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#15803d] text-[10px] font-bold">
+                                  Name: {order.playerName}
+                                </span>
+                              )}
                               <span className="font-bold text-[#d97706]">
                                 {formatMmk(order.totalPriceMmk)}
                               </span>
@@ -3102,6 +3567,17 @@ export function AdminPanelModal({
                         <div className="text-[11px] text-[#786446] truncate">
                           {selectedGame.subtitle} · {selectedGame.enabled === false ? 'Hidden Draft' : 'Visible'}
                         </div>
+                        {(() => {
+                          const cfg = resolveGameInputConfig(selectedGame);
+                          const modeOpt = GAME_INPUT_MODE_OPTIONS.find(
+                            (o) => o.value === cfg.inputMode,
+                          );
+                          return (
+                            <div className="text-[10px] font-semibold text-[#b45309] truncate mt-0.5">
+                              Input: {modeOpt?.shortLabel || cfg.inputMode} · Lookup: {cfg.lookupCode}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -3201,6 +3677,150 @@ export function AdminPanelModal({
                         </div>
                       </div>
 
+                      {/* Required Account Input Format & Player Name Lookup Settings */}
+                      <div className="p-2.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-[11px] font-bold text-[#292012]">
+                            Account Info Input Format &amp; Player Name Lookup
+                          </span>
+                          <span className="text-[10px] text-[#786446]">
+                            Storefront တွင် ပြသမည့် Input ပုံစံကို သတ်မှတ်ပါ
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label
+                              htmlFor="admin-game-input-mode"
+                              className="block text-[10px] font-bold text-[#786446] mb-1"
+                            >
+                              Required Account Input Format
+                            </label>
+                            <select
+                              id="admin-game-input-mode"
+                              value={gameInputMode}
+                              onChange={(e) =>
+                                handleChangeGameInputMode(e.target.value as GameInputMode)
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                            >
+                              {GAME_INPUT_MODE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <p className="text-[10px] text-[#786446] mt-1">
+                              {
+                                GAME_INPUT_MODE_OPTIONS.find((o) => o.value === gameInputMode)
+                                  ?.hint
+                              }
+                            </p>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="admin-game-lookup-code"
+                              className="block text-[10px] font-bold text-[#786446] mb-1"
+                            >
+                              Game Lookup Code (Player Name Check)
+                            </label>
+                            <select
+                              id="admin-game-lookup-code"
+                              value={gameLookupCode}
+                              onChange={(e) =>
+                                setGameLookupCode(e.target.value as GameLookupCode)
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                            >
+                              {GAME_LOOKUP_CODE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <p className="text-[10px] text-[#786446] mt-1">
+                              {
+                                GAME_LOOKUP_CODE_OPTIONS.find((o) => o.value === gameLookupCode)
+                                  ?.hint
+                              }
+                            </p>
+                          </div>
+                        </div>
+
+                        {(gameInputMode === 'id_only' ||
+                          gameInputMode === 'id_server' ||
+                          gameInputMode === 'username_only') && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                {gameInputMode === 'username_only'
+                                  ? 'Username Input Label'
+                                  : 'Primary ID Input Label'}
+                              </label>
+                              <input
+                                type="text"
+                                value={gameIdLabelInput}
+                                onChange={(e) => setGameIdLabelInput(e.target.value)}
+                                placeholder={
+                                  gameInputMode === 'username_only'
+                                    ? 'In-Game Username'
+                                    : 'Player ID'
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                {gameInputMode === 'username_only'
+                                  ? 'Username Placeholder Text'
+                                  : 'Primary ID Placeholder Text'}
+                              </label>
+                              <input
+                                type="text"
+                                value={gameIdPlaceholderInput}
+                                onChange={(e) => setGameIdPlaceholderInput(e.target.value)}
+                                placeholder={
+                                  gameInputMode === 'username_only'
+                                    ? 'Enter Roblox Username'
+                                    : 'Enter Player ID'
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {(gameInputMode === 'id_server' || gameInputMode === 'server_only') && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                Server Input Label
+                              </label>
+                              <input
+                                type="text"
+                                value={gameServerIdLabelInput}
+                                onChange={(e) => setGameServerIdLabelInput(e.target.value)}
+                                placeholder="Zone/Server ID"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                Server Placeholder Text
+                              </label>
+                              <input
+                                type="text"
+                                value={gameServerIdPlaceholderInput}
+                                onChange={(e) => setGameServerIdPlaceholderInput(e.target.value)}
+                                placeholder="Zone/Server ID"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
                       <div className="flex items-center justify-between gap-2 pt-1">
                         <label className="flex items-center gap-2 text-xs font-medium text-[#292012] cursor-pointer">
                           <input
@@ -3279,6 +3899,59 @@ export function AdminPanelModal({
                     </div>
                   </div>
 
+                  {/* Section Headings Manager */}
+                  <div className="pt-2.5 border-t border-[#f3e4c3] space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-[#292012]">
+                        Section / Category Headings (ခေါင်းစဉ်အမည်များ)
+                      </span>
+                      <span className="text-[10px] text-[#786446]">
+                        Item များကို မိမိစိတ်ကြိုက် ခေါင်းစဉ်ခွဲ၍ ပြသနိုင်ပါသည်
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {gameSectionHeadings.map((heading) => (
+                        <button
+                          key={heading}
+                          type="button"
+                          onClick={() => {
+                            setNewItemSectionHeading(heading);
+                            setAddItemOpen(true);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[11px] font-bold text-[#786446] hover:text-[#292012] hover:border-[#d97706] cursor-pointer"
+                          title={`Add new item under ${heading}`}
+                        >
+                          {heading}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={customHeadingInput}
+                        onChange={(e) => setCustomHeadingInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCustomSectionHeading();
+                          }
+                        }}
+                        placeholder="ခေါင်းစဉ်အသစ် (ဥပမာ - 2x Diamond, Big Diamond, Weekly Pass)"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddCustomSectionHeading}
+                        className="px-3 py-1.5 rounded-lg bg-[#fef3c7] text-[#b45309] text-[11px] font-bold inline-flex items-center gap-1 hover:bg-[#fde68a] cursor-pointer shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Heading</span>
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Add New Item Form */}
                   {addItemOpen && (
                     <form
@@ -3326,19 +3999,41 @@ export function AdminPanelModal({
                         </div>
                         <div>
                           <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                            Category
+                            Section Heading (ခေါင်းစဉ်အမည်)
                           </label>
-                          <select
-                            value={newItemCategory}
-                            onChange={(e) =>
-                              setNewItemCategory(e.target.value as 'packs' | 'small_diamond')
-                            }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none"
-                          >
-                            <option value="packs">Packs</option>
-                            <option value="small_diamond">Small Diamond</option>
-                          </select>
+                          <input
+                            type="text"
+                            value={newItemSectionHeading}
+                            onChange={(e) => setNewItemSectionHeading(e.target.value)}
+                            placeholder="e.g. Packs, 2x Diamond"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                          />
                         </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] font-bold text-[#786446] mr-1">
+                          Quick Select:
+                        </span>
+                        {quickSectionHeadings.map((heading) => {
+                          const active =
+                            newItemSectionHeading.trim().toLowerCase() ===
+                            heading.toLowerCase();
+                          return (
+                            <button
+                              key={heading}
+                              type="button"
+                              onClick={() => setNewItemSectionHeading(heading)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                                active
+                                  ? 'bg-[#292012] text-[#fef3c7]'
+                                  : 'bg-white border border-[#e8cfa0] text-[#786446] hover:text-[#292012]'
+                              }`}
+                            >
+                              {heading}
+                            </button>
+                          );
+                        })}
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -3509,9 +4204,7 @@ export function AdminPanelModal({
                                     {formatMmk(pkg.priceMmk)}
                                   </span>
                                   <span>·</span>
-                                  <span>
-                                    {pkg.category === 'packs' ? 'Packs' : 'Small Diamond'}
-                                  </span>
+                                  <span>{resolvePackageSectionHeading(pkg)}</span>
                                   {pkg.badgeText && (
                                     <>
                                       <span>·</span>
@@ -3578,21 +4271,41 @@ export function AdminPanelModal({
                                 </div>
                                 <div>
                                   <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                                    Category
+                                    Section Heading (ခေါင်းစဉ်အမည်)
                                   </label>
-                                  <select
-                                    value={pkgCategoryInput}
-                                    onChange={(e) =>
-                                      setPkgCategoryInput(
-                                        e.target.value as 'packs' | 'small_diamond',
-                                      )
-                                    }
-                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none"
-                                  >
-                                    <option value="packs">Packs</option>
-                                    <option value="small_diamond">Small Diamond</option>
-                                  </select>
+                                  <input
+                                    type="text"
+                                    value={pkgSectionHeadingInput}
+                                    onChange={(e) => setPkgSectionHeadingInput(e.target.value)}
+                                    placeholder="e.g. Packs, 2x Diamond"
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                                  />
                                 </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-[10px] font-bold text-[#786446] mr-1">
+                                  Heading:
+                                </span>
+                                {quickSectionHeadings.map((heading) => {
+                                  const active =
+                                    pkgSectionHeadingInput.trim().toLowerCase() ===
+                                    heading.toLowerCase();
+                                  return (
+                                    <button
+                                      key={heading}
+                                      type="button"
+                                      onClick={() => setPkgSectionHeadingInput(heading)}
+                                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                                        active
+                                          ? 'bg-[#292012] text-[#fef3c7]'
+                                          : 'bg-[#fffaf0] border border-[#e8cfa0] text-[#786446] hover:text-[#292012]'
+                                      }`}
+                                    >
+                                      {heading}
+                                    </button>
+                                  );
+                                })}
                               </div>
 
                               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -4808,6 +5521,593 @@ export function AdminPanelModal({
                         </div>
                       );
                     })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB: MAIN PROMOTIONAL BANNER & GAME NEWS/EVENTS MANAGER */}
+            {activeTab === 'newsbanner' && (
+              <div className="space-y-4">
+                {/* Section 1: Main Promotional Banner Editor */}
+                <form
+                  onSubmit={handleSaveMainBanner}
+                  className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 text-purple-600 shrink-0" />
+                        <span>Main Promotional Banner (Search Bar အောက်ရှိ ပင်မ Banner)</span>
+                      </h3>
+                      <p className="text-[11px] text-[#786446] mt-0.5">
+                        Storefront ၏ Search Bar အောက်တွင် ပြသမည့် ပင်မ Banner စာသား၊ Tag၊ ပုံ နှင့် Show/Hide ကို ချိန်ညှိနိုင်ပါသည်။
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleToggleMainBannerVisible}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                          bannerEnabledInput
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                            : 'bg-stone-100 border-stone-300 text-stone-700 hover:bg-stone-200'
+                        }`}
+                      >
+                        {bannerEnabledInput ? (
+                          <Eye className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        )}
+                        <span>{bannerEnabledInput ? 'Shown (ပြသနေသည်)' : 'Hidden (ပိတ်ထားသည်)'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleResetMainBanner}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[#786446] hover:text-[#292012] text-[11px] font-bold cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Live Pastel Lavender Card Preview */}
+                  <div className="space-y-1.5">
+                    <span className="block text-[10px] font-bold uppercase tracking-wide text-[#786446]">
+                      Live Banner Preview (Pastel Purple / Lavender Card)
+                    </span>
+                    <div
+                      className={`rounded-2xl overflow-hidden bg-gradient-to-br from-[#f5f3ff] via-[#ede9fe] to-[#e0e7ff] border border-[#d8b4fe]/80 p-3.5 flex items-center justify-between gap-3 transition-opacity ${
+                        bannerEnabledInput ? 'opacity-100' : 'opacity-50'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        {bannerBadgeInput.trim() && (
+                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] font-extrabold uppercase tracking-wide">
+                            <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                            <span className="truncate">{bannerBadgeInput.trim()}</span>
+                          </div>
+                        )}
+                        <div className="text-sm font-extrabold text-[#2e1065] leading-snug truncate">
+                          {bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title}
+                        </div>
+                        {bannerAnnouncementInput.trim() && (
+                          <p className="text-[11px] text-[#4c1d95]/90 leading-relaxed line-clamp-2">
+                            {bannerAnnouncementInput.trim()}
+                          </p>
+                        )}
+                      </div>
+                      {bannerImageInput.trim() && (
+                        <div className="w-16 h-16 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/80 shrink-0">
+                          <img
+                            src={bannerImageInput.trim()}
+                            alt="Banner preview"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                        Shop Title (ပင်မ ခေါင်းစဉ်)
+                      </label>
+                      <input
+                        type="text"
+                        value={bannerTitleInput}
+                        onChange={(e) => setBannerTitleInput(e.target.value)}
+                        placeholder="Yan Yan Gaming Shop"
+                        className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-purple-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                        Badge / Tag Text
+                      </label>
+                      <input
+                        type="text"
+                        value={bannerBadgeInput}
+                        onChange={(e) => setBannerBadgeInput(e.target.value)}
+                        placeholder="e.g. 24/7 Instant Delivery"
+                        className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                      Announcement Text (ဆိုင်ဖွင့်ချိန် / ကြေညာချက် စာသား)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={bannerAnnouncementInput}
+                      onChange={(e) => setBannerAnnouncementInput(e.target.value)}
+                      placeholder="24 နာရီပတ်လုံး Game Top-Up နှင့် Wallet ငွေဖြည့်ဝန်ဆောင်မှုများ..."
+                      className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500 resize-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                      Banner Image URL or Upload (Optional)
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={bannerImageInput}
+                        onChange={(e) => setBannerImageInput(e.target.value)}
+                        placeholder="https://... or upload an image"
+                        className="flex-1 min-w-[180px] px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                      />
+                      <label className="px-3 py-2 rounded-lg bg-purple-100 text-purple-800 hover:bg-purple-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>{isUploadingBannerImg ? 'Uploading...' : 'Upload Image'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          disabled={isUploadingBannerImg}
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleBannerImageUpload(e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      {bannerImageInput.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setBannerImageInput('')}
+                          className="px-2.5 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                        >
+                          Remove Img
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer shadow-xs"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Save Main Banner</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Section 2: Game News & Events Manager */}
+                <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
+                        <Newspaper className="w-4 h-4 text-purple-600 shrink-0" />
+                        <span>Game News &amp; Events Manager ({safeNewsEvents.length} Cards)</span>
+                      </h3>
+                      <p className="text-[11px] text-[#786446] mt-0.5">
+                        Customer များ မြင်တွေ့ရသော &ldquo;Game News &amp; Events&rdquo; ကတ်များကို Add, Edit, Delete နှင့် Reorder ပြုလုပ်နိုင်ပါသည်။
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleResetNewsEventsDefaults}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[#786446] hover:text-[#292012] text-[11px] font-bold cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset Defaults</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddNewsOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{addNewsOpen ? 'Close Form' : 'Add News / Event'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* + Add News / Event Form */}
+                  {addNewsOpen && (
+                    <form
+                      onSubmit={handleAddNewsEvent}
+                      className="p-3.5 rounded-xl bg-purple-50/60 border border-purple-200 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#292012]">
+                          + New Game News / Event Card
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAddNewsOpen(false)}
+                          className="text-[11px] font-bold text-[#786446] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Game Name
+                          </label>
+                          <input
+                            type="text"
+                            value={newNewsGameName}
+                            onChange={(e) => setNewNewsGameName(e.target.value)}
+                            placeholder="e.g. Mobile Legends"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Date / Period Label
+                          </label>
+                          <input
+                            type="text"
+                            value={newNewsDateRange}
+                            onChange={(e) => setNewNewsDateRange(e.target.value)}
+                            placeholder="e.g. Dec 08 - Dec 15"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Badge Tag (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={newNewsHighlight}
+                            onChange={(e) => setNewNewsHighlight(e.target.value)}
+                            placeholder="e.g. Instant Delivery"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Headline Title
+                        </label>
+                        <input
+                          type="text"
+                          value={newNewsTitle}
+                          onChange={(e) => setNewNewsTitle(e.target.value)}
+                          placeholder="e.g. Collector & Aspirants Phase Event"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs font-bold text-[#292012] outline-none focus:border-purple-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Description Text
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={newNewsSummary}
+                          onChange={(e) => setNewNewsSummary(e.target.value)}
+                          placeholder="Event အကြောင်းအရာ စာသားထည့်သွင်းပါ..."
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-500 resize-none"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Target Game Link
+                          </label>
+                          <select
+                            value={newNewsTargetGameId}
+                            onChange={(e) => setNewNewsTargetGameId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs font-bold text-[#292012] outline-none"
+                          >
+                            <option value="">Auto-match by Game Name</option>
+                            <option value="none">No Game Link (Info Only)</option>
+                            {editableGames.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                Go to {g.shortTitle} Top-Up ({g.title})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Link Button Text (Optional override)
+                          </label>
+                          <input
+                            type="text"
+                            value={newNewsCtaLabel}
+                            onChange={(e) => setNewNewsCtaLabel(e.target.value)}
+                            placeholder="e.g. Go to Mobile Legends Top-Up"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg bg-[#292012] text-[#fef3c7] text-xs font-bold cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add Card &amp; Save</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* News & Events List */}
+                  {safeNewsEvents.length === 0 ? (
+                    <div className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-5 text-center space-y-2">
+                      <p className="text-xs font-bold text-[#292012]">
+                        News &amp; Events ကတ်များ မရှိသေးပါ။
+                      </p>
+                      <p className="text-[11px] text-[#786446]">
+                        &ldquo;Add News / Event&rdquo; ကိုနှိပ်ပြီး ကတ်အသစ်ထည့်သွင်းနိုင်ပါသည်။
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {safeNewsEvents.map((ev, index) => {
+                        const isEditing = editingNewsId === ev.id;
+                        const isConfirmingDelete = confirmDeleteNewsId === ev.id;
+                        const linkedGame =
+                          ev.targetGameId === 'none'
+                            ? undefined
+                            : (ev.targetGameId
+                                ? editableGames.find((g) => g.id === ev.targetGameId)
+                                : undefined) ||
+                              editableGames.find(
+                                (g) =>
+                                  (g.title || '').toLowerCase() ===
+                                  (ev.gameName || '').trim().toLowerCase(),
+                              );
+                        const dateMeta = [ev.dateRange, ev.highlight]
+                          .map((p) => (p || '').trim())
+                          .filter(Boolean)
+                          .join(' · ');
+
+                        return (
+                          <div
+                            key={ev.id}
+                            className="bg-[#fffaf0] border border-[#e8cfa0] rounded-xl p-3 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                  <span className="font-mono-num font-bold text-[#786446]">
+                                    #{index + 1}
+                                  </span>
+                                  <span className="font-extrabold text-purple-800">
+                                    {ev.gameName}
+                                  </span>
+                                  {dateMeta && (
+                                    <span className="text-[#786446]">{dateMeta}</span>
+                                  )}
+                                </div>
+                                <div className="text-xs font-bold text-[#292012]">
+                                  {ev.title}
+                                </div>
+                                {ev.summary && (
+                                  <p className="text-[11px] text-[#786446] leading-relaxed">
+                                    {ev.summary}
+                                  </p>
+                                )}
+                                <div className="text-[10px] font-bold text-[#9a7b4f]">
+                                  Link:{' '}
+                                  {linkedGame
+                                    ? ev.ctaLabel?.trim() ||
+                                      `Go to ${linkedGame.shortTitle} Top-Up`
+                                    : 'No game link'}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => handleMoveNewsEvent(index, 'up')}
+                                  aria-label="Move card up"
+                                  title="Move Up"
+                                  className="w-7 h-7 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] hover:text-[#292012] flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={index === safeNewsEvents.length - 1}
+                                  onClick={() => handleMoveNewsEvent(index, 'down')}
+                                  aria-label="Move card down"
+                                  title="Move Down"
+                                  className="w-7 h-7 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] hover:text-[#292012] flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isEditing ? setEditingNewsId(null) : startEditNewsEvent(ev)
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[11px] font-bold text-[#292012] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                  <span>{isEditing ? 'Close' : 'Edit'}</span>
+                                </button>
+
+                                {isConfirmingDelete ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteNewsEvent(ev.id)}
+                                      className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteNewsId(null)}
+                                      className="px-2 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] text-[10px] font-bold cursor-pointer"
+                                    >
+                                      No
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteNewsId(ev.id)}
+                                    aria-label="Delete news event card"
+                                    className="px-2 py-1 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div className="p-3 rounded-xl bg-white border border-purple-200 space-y-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Game Name
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editNewsGameName}
+                                      onChange={(e) => setEditNewsGameName(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Date / Period Label
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editNewsDateRange}
+                                      onChange={(e) => setEditNewsDateRange(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Badge Tag (Optional)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editNewsHighlight}
+                                      onChange={(e) => setEditNewsHighlight(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Headline Title
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={editNewsTitle}
+                                    onChange={(e) => setEditNewsTitle(e.target.value)}
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-purple-500"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Description Text
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editNewsSummary}
+                                    onChange={(e) => setEditNewsSummary(e.target.value)}
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500 resize-none"
+                                  />
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Target Game Link
+                                    </label>
+                                    <select
+                                      value={editNewsTargetGameId}
+                                      onChange={(e) => setEditNewsTargetGameId(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none"
+                                    >
+                                      <option value="">Auto-match by Game Name</option>
+                                      <option value="none">No Game Link (Info Only)</option>
+                                      {editableGames.map((g) => (
+                                        <option key={g.id} value={g.id}>
+                                          Go to {g.shortTitle} Top-Up ({g.title})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Link Button Text (Optional override)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editNewsCtaLabel}
+                                      onChange={(e) => setEditNewsCtaLabel(e.target.value)}
+                                      placeholder="e.g. Go to Mobile Legends Top-Up"
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="flex justify-end gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingNewsId(null)}
+                                    className="px-3 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#786446] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveNewsEventEdit(ev.id)}
+                                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer"
+                                  >
+                                    <Save className="w-3.5 h-3.5" />
+                                    <span>Save Card</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               </div>
@@ -6328,10 +7628,11 @@ export function AdminPanelModal({
             {/* TAB 6: STORE THEME, SHOP LOGO, NAME, BIO & ADMIN PIN SECURITY */}
             {activeTab === 'shop' && (
               <div className="space-y-3.5">
-                {/* Store Theme / Background Color (20 Preset Luxury Colors) */}
+                {/* Store Theme / 10 Premium Luxury Luminous Themes */}
                 {(() => {
                   const activeThemeHex = normalizeStoreThemeHex(shopBgColorInput);
                   const isDefaultClassic = activeThemeHex === DEFAULT_CLASSIC_THEME_HEX;
+                  const activeLuxuryOption = getStoreThemeOption(activeThemeHex);
 
                   return (
                     <section className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-3">
@@ -6340,20 +7641,23 @@ export function AdminPanelModal({
                           <div className="flex items-center gap-1.5">
                             <Palette className="w-4 h-4 text-[var(--theme-accent-text)] shrink-0" />
                             <h3 className="text-xs font-bold text-[var(--ink-main)]">
-                              Store Theme / Background Color (20 Luxury Colors)
+                              Store Theme / 10 Premium Luxury Color Themes
                             </h3>
                           </div>
                           <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
-                            နှိပ်ရုံဖြင့် ဆိုင်တစ်ခုလုံး၏ Background, Top Header, Banner နှင့်
-                            Button Accent များ တစ်ပြိုင်နက် Exact Hex အတိုင်း ပြောင်းလဲပါမည်။
+                            နှိပ်ရုံဖြင့် ဆိုင်တစ်ခုလုံး၏ Luxury Gradient Background, Glassmorphism Cards,
+                            Neon Glow နှင့် Button Accent များ တစ်ပြိုင်နက် ပြောင်းလဲပါမည်။
                           </p>
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)]">
                             <span
-                              style={{ backgroundColor: activeThemeHex }}
-                              className="w-3.5 h-3.5 rounded border border-black/20 shrink-0"
+                              style={{
+                                backgroundColor: activeThemeHex,
+                                backgroundImage: activeLuxuryOption?.accentGradient,
+                              }}
+                              className="w-3.5 h-3.5 rounded border border-white/25 shrink-0"
                             />
                             <span className="text-[11px] font-bold text-[var(--ink-main)]">
                               {getStoreThemeDisplayName(activeThemeHex)}
@@ -6383,10 +7687,9 @@ export function AdminPanelModal({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {LUXURY_THEME_PALETTE.map((theme, idx) => {
                           const active = activeThemeHex === theme.color.toUpperCase();
-                          const checkInk = getStoreThemeContrastInk(theme.color);
                           return (
                             <button
                               key={theme.id}
@@ -6395,42 +7698,56 @@ export function AdminPanelModal({
                                 setShopBgColorInput(theme.color);
                                 onUpdateShopSettings({ bgColor: theme.color });
                                 onNotify(
-                                  `Store Theme ကို ${theme.label} (${theme.color}) သို့ ပြောင်းလဲပြီးပါပြီ။`,
+                                  `Store Theme ကို Theme ${idx + 1}: ${theme.label} သို့ ပြောင်းလဲပြီးပါပြီ။`,
                                   'success',
                                 );
                               }}
-                              className={`min-h-[48px] p-2 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-2 ${
-                                active
-                                  ? 'bg-[var(--bg-surface)] border-[var(--ink-main)] ring-2 ring-[var(--ink-main)]/20 shadow-xs'
-                                  : 'bg-[var(--bg-subtle)] border-[var(--border-soft)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]'
-                              }`}
+                              style={{
+                                backgroundImage: theme.bgGradient,
+                                borderColor: active ? theme.color : theme.cardBorder,
+                                boxShadow: active
+                                  ? `${theme.accentGlowShadow}, 0 0 0 1px ${theme.color}`
+                                  : theme.glowShadow,
+                              }}
+                              className="min-h-[58px] p-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-3 hover:brightness-110 active:scale-[0.99]"
                             >
                               <span
-                                style={{ backgroundColor: theme.color }}
-                                className="w-7 h-7 rounded-lg border border-black/20 shrink-0 flex items-center justify-center shadow-2xs"
+                                style={{
+                                  backgroundImage: theme.accentGradient,
+                                  boxShadow: theme.accentGlowShadow,
+                                  color: theme.accentInk,
+                                }}
+                                className="w-9 h-9 rounded-lg border border-white/25 shrink-0 flex items-center justify-center font-mono-num text-xs font-extrabold"
                               >
                                 {active ? (
-                                  <Check
-                                    className="w-3.5 h-3.5"
-                                    style={{ color: checkInk }}
-                                  />
+                                  <Check className="w-4 h-4 stroke-[3]" />
                                 ) : (
-                                  <span
-                                    style={{ color: checkInk }}
-                                    className="font-mono-num text-[9px] font-bold opacity-65"
-                                  >
-                                    {idx + 1}
-                                  </span>
+                                  <span>{idx + 1}</span>
                                 )}
                               </span>
                               <div className="min-w-0 flex-1">
-                                <div className="text-[11px] font-bold text-[var(--ink-main)] truncate leading-tight">
-                                  {theme.label}
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-extrabold text-white truncate leading-tight">
+                                    {idx + 1}. {theme.label}
+                                  </span>
+                                  {active && (
+                                    <span
+                                      style={{ color: theme.accentText }}
+                                      className="text-[10px] font-extrabold uppercase tracking-wider shrink-0"
+                                    >
+                                      Active
+                                    </span>
+                                  )}
                                 </div>
-                                <div className="flex items-center gap-1 text-[9px] text-[var(--ink-muted)] truncate mt-0.5">
-                                  <span className="font-mono-num font-semibold">{theme.color}</span>
-                                  <span>·</span>
-                                  <span className="truncate">{theme.myanmarLabel}</span>
+                                <div
+                                  style={{ color: theme.accentText }}
+                                  className="flex items-center gap-1.5 text-[10px] font-medium truncate mt-0.5"
+                                >
+                                  <span className="font-mono-num font-bold">{theme.color}</span>
+                                  <span>→</span>
+                                  <span className="font-mono-num font-bold">{theme.accentEnd}</span>
+                                  <span className="text-white/60">·</span>
+                                  <span className="truncate text-white/85">{theme.myanmarLabel}</span>
                                 </div>
                               </div>
                             </button>

@@ -122,6 +122,7 @@ export function OrdersView({
       return (
         (order.orderNo || '').toLowerCase().includes(q) ||
         (order.gameUserId || '').toLowerCase().includes(q) ||
+        (order.playerName || '').toLowerCase().includes(q) ||
         (order.gameTitle || '').toLowerCase().includes(q) ||
         (order.packageName || '').toLowerCase().includes(q)
       );
@@ -346,8 +347,15 @@ export function OrdersView({
                             </div>
                           </td>
                           <td className="py-3 px-4 font-mono-num text-[var(--ink-main)]">
-                            {order.gameUserId}
-                            {order.gameServerId ? ` (${order.gameServerId})` : ''}
+                            <div>
+                              {order.gameUserId}
+                              {order.gameServerId ? ` (${order.gameServerId})` : ''}
+                            </div>
+                            {order.playerName && (
+                              <div className="text-[10px] font-bold text-[#15803d] mt-0.5">
+                                {order.playerName}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right font-mono-num font-extrabold text-[var(--theme-accent-text)]">
                             {formatMmk(order.totalPriceMmk)}
@@ -458,6 +466,7 @@ export function OrdersView({
                         <span className="font-mono-num truncate">
                           ID: {order.gameUserId}
                           {order.gameServerId ? ` (${order.gameServerId})` : ''}
+                          {order.playerName ? ` · ${order.playerName}` : ''}
                         </span>
                         <span className="font-mono-num font-extrabold text-[var(--theme-accent-text)] shrink-0">
                           {formatMmk(order.totalPriceMmk)}
@@ -819,7 +828,7 @@ export function OrdersView({
                       </div>
                     )}
                     {!isConfirmed && !isRejected && !isProcessing && (
-                      <div className="text-[11px] text-[#786446] mt-0.5">
+                      <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
                         Shop Owner စစ်ဆေးအတည်ပြုပြီးသည်နှင့် ဂိမ်းအကောင့်ထဲသို့ ထည့်သွင်းပေးပါမည်။
                       </div>
                     )}
@@ -911,6 +920,11 @@ export function OrdersView({
                       <div className="font-mono-num text-sm font-extrabold text-[var(--ink-main)] mt-0.5 break-all">
                         {playerIdDisplay}
                       </div>
+                      {detail.playerName && (
+                        <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-[#15803d]">
+                          <span>Player Name: {detail.playerName}</span>
+                        </div>
+                      )}
                     </div>
 
                     <button

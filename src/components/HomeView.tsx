@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { GameItem, NavTab, PromoSlide, ShopSettings } from '../types/store';
+import { resolveMainBannerSettings } from '../utils/newsAndBanner';
 import { GameArtwork } from './GameArtwork';
 
 interface HomeViewProps {
@@ -40,9 +41,11 @@ export function HomeView({
   const [searchQuery, setSearchQuery] = useState('');
   const [slideIndex, setSlideIndex] = useState(0);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
+  const [mainBannerImgFailed, setMainBannerImgFailed] = useState(false);
 
   const safePromoSlides = Array.isArray(promoSlides) ? promoSlides : [];
   const safeGames = Array.isArray(games) ? games : [];
+  const mainBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
 
   const safeSlideIndex =
     safePromoSlides.length > 0 ? slideIndex % safePromoSlides.length : 0;
@@ -51,6 +54,10 @@ export function HomeView({
   useEffect(() => {
     setBannerImgFailed(false);
   }, [activeSlide?.image]);
+
+  useEffect(() => {
+    setMainBannerImgFailed(false);
+  }, [mainBanner.imageUrl]);
 
   useEffect(() => {
     if (safePromoSlides.length <= 1) return;
@@ -145,8 +152,49 @@ export function HomeView({
         )}
       </div>
 
-      {/* Promo Banner (Admin Controlled) */}
-      {activeSlide ? (
+      {/* Main Promotional Banner (Admin Controlled Pastel Lavender Gaming Card) */}
+      {mainBanner.enabled && (
+        <section
+          aria-label="Main promotional banner"
+          className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#f5f3ff] via-[#ede9fe] to-[#e0e7ff] border border-[#d8b4fe]/80 shadow-[0_8px_24px_rgba(109,40,217,0.10)]"
+        >
+          <div className="relative z-10 p-4 md:p-5 flex items-center justify-between gap-3.5 md:gap-5">
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {mainBanner.badgeText && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{mainBanner.badgeText}</span>
+                </div>
+              )}
+
+              <h1 className="text-base md:text-xl font-extrabold leading-snug text-[#2e1065] text-balance">
+                {mainBanner.title}
+              </h1>
+
+              {mainBanner.announcementText && (
+                <p className="text-[11px] md:text-[13px] leading-relaxed text-[#4c1d95]/90 max-w-xl">
+                  {mainBanner.announcementText}
+                </p>
+              )}
+            </div>
+
+            {mainBanner.imageUrl && !mainBannerImgFailed && (
+              <div className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-24 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/75 shrink-0 shadow-xs">
+                <img
+                  src={mainBanner.imageUrl}
+                  alt={mainBanner.title}
+                  referrerPolicy="no-referrer"
+                  onError={() => setMainBannerImgFailed(true)}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Promo Slides Carousel (Admin Controlled) */}
+      {activeSlide && (
         <section
           aria-label="Featured promotions"
           className="relative rounded-2xl overflow-hidden bg-[var(--theme-banner-bg)] text-[var(--theme-banner-ink)] border border-[var(--theme-banner-border)] shadow-[0_6px_20px_rgba(0,0,0,0.16)]"
@@ -168,9 +216,9 @@ export function HomeView({
                   {activeSlide.kicker}
                 </p>
               )}
-              <h1 className="text-base md:text-xl font-bold leading-snug text-[var(--theme-banner-ink)] max-w-lg text-balance">
+              <h2 className="text-base md:text-xl font-bold leading-snug text-[var(--theme-banner-ink)] max-w-lg text-balance">
                 {activeSlide.title}
-              </h1>
+              </h2>
               {activeSlide.subtitle && (
                 <p className="mt-1 text-[11px] md:text-xs text-[var(--theme-banner-ink-muted)] max-w-md leading-relaxed">
                   {activeSlide.subtitle}
@@ -210,28 +258,6 @@ export function HomeView({
             </div>
           </div>
         </section>
-      ) : (
-        <section
-          aria-label="Store welcome banner"
-          className="relative rounded-2xl overflow-hidden bg-[var(--theme-banner-bg)] text-[var(--theme-banner-ink)] border border-[var(--theme-banner-border)] p-4 md:p-5 flex items-center justify-between gap-3 shadow-[0_6px_20px_rgba(0,0,0,0.16)]"
-        >
-          <div className="min-w-0">
-            <h1 className="text-base md:text-lg font-bold text-[var(--theme-banner-ink)] truncate">
-              {shopSettings?.shopName || 'Yan Yan Gaming Shop'}
-            </h1>
-            <p className="mt-0.5 text-[11px] md:text-xs text-[var(--theme-banner-ink-muted)]">
-              {shopSettings?.shopBio || 'Instant Delivery · 24/7 MMK Top-Up'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigateTab('recharge')}
-            className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[var(--theme-header-pill-bg)] text-[var(--theme-header-pill-ink)] text-xs font-extrabold shrink-0 cursor-pointer"
-          >
-            <span>Recharge</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </section>
       )}
 
       {/* 4 Quick-Action Tiles */}
@@ -248,7 +274,7 @@ export function HomeView({
               <div className="relative w-8 h-8 rounded-lg bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] flex items-center justify-center shadow-xs">
                 <Icon className="w-4 h-4 stroke-[2.2]" />
                 {action.badge > 0 && (
-                  <span className="absolute -top-1.5 -right-2 min-w-[17px] h-[17px] px-1 rounded-full bg-[var(--ink-main)] text-white text-[9px] font-bold font-mono-num flex items-center justify-center border border-white">
+                  <span className="absolute -top-1.5 -right-2 min-w-[17px] h-[17px] px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold font-mono-num flex items-center justify-center border border-white/90 shadow-xs">
                     {action.badge > 9 ? '9+' : action.badge}
                   </span>
                 )}
@@ -268,7 +294,7 @@ export function HomeView({
       <section aria-label="Games catalog">
         <div className="flex items-center justify-between mb-2.5">
           <div>
-            <h2 className="text-sm md:text-base font-bold text-[var(--theme-page-ink)]">
+            <h2 className="luxury-metallic-title text-sm md:text-base font-bold text-[var(--theme-page-ink)]">
               {shopSettings?.shopName || 'Yan Yan Gaming Shop'} · Popular Games
             </h2>
             <p className="text-[11px] text-[var(--theme-page-ink-muted)]">

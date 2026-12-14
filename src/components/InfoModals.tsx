@@ -8,11 +8,14 @@ import {
   Phone,
   X,
 } from 'lucide-react';
-import {
-  NEWS_EVENTS,
-  TOPUP_GUIDE_STEPS,
-} from '../data/catalog';
-import type { GameItem, PaymentAccount, ShopSettings } from '../types/store';
+import { TOPUP_GUIDE_STEPS } from '../data/catalog';
+import type {
+  GameItem,
+  NewsEventItem,
+  PaymentAccount,
+  ShopSettings,
+} from '../types/store';
+import { resolveNewsEvents } from '../utils/newsAndBanner';
 import {
   buildTelHref,
   buildViberHref,
@@ -270,62 +273,96 @@ export function SupportModal({
 export function NewsEventsModal({
   isOpen,
   games,
+  newsEvents,
   onClose,
   onSelectGame,
 }: {
   isOpen: boolean;
   games: GameItem[];
+  newsEvents?: NewsEventItem[];
   onClose: () => void;
   onSelectGame: (game: GameItem) => void;
 }) {
   if (!isOpen) return null;
+  const resolvedEvents = resolveNewsEvents(newsEvents);
+  const activeGames = (Array.isArray(games) ? games : []).filter(
+    (g) => g && g.enabled !== false && !g.isNewsCard,
+  );
+
   return (
     <ModalFrame
       title="Game News & Events"
       subtitle="Latest game promos & recharge updates"
       onClose={onClose}
     >
-      <div className="space-y-2.5">
-        {NEWS_EVENTS.map((ev) => {
-          const matchedGame = (Array.isArray(games) ? games : []).find(
-            (g) =>
-              g &&
-              g.enabled !== false &&
-              (g.title || '').toLowerCase() === ev.gameName.toLowerCase(),
-          );
-          return (
-            <div
-              key={ev.id}
-              className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3.5 space-y-2"
-            >
-              <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-                <span className="inline-flex items-center gap-1 font-bold text-[var(--theme-accent-text)]">
-                  <Newspaper className="w-3.5 h-3.5" />
-                  {ev.gameName}
-                </span>
-                <span>
-                  {ev.dateRange} · {ev.highlight}
-                </span>
+      {resolvedEvents.length === 0 ? (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-6 text-center space-y-1.5">
+          <Newspaper className="w-6 h-6 text-[var(--theme-accent-text)] mx-auto" />
+          <p className="text-xs font-bold text-[var(--ink-main)]">
+            လက်ရှိတွင် News &amp; Event Update အသစ်မရှိသေးပါ။
+          </p>
+          <p className="text-[11px] text-[var(--ink-muted)]">
+            Event အသစ်များ ထည့်သွင်းပြီးပါက ဤနေရာတွင် ချက်ချင်းမြင်တွေ့ရပါမည်။
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {resolvedEvents.map((ev) => {
+            const matchedGame =
+              ev.targetGameId === 'none'
+                ? undefined
+                : (ev.targetGameId
+                    ? activeGames.find((g) => g.id === ev.targetGameId)
+                    : undefined) ||
+                  activeGames.find(
+                    (g) =>
+                      (g.title || '').toLowerCase() ===
+                      (ev.gameName || '').trim().toLowerCase(),
+                  );
+
+            const dateMeta = [ev.dateRange, ev.highlight]
+              .map((part) => (part || '').trim())
+              .filter(Boolean)
+              .join(' · ');
+
+            return (
+              <div
+                key={ev.id}
+                className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                  <span className="inline-flex items-center gap-1 font-bold text-[var(--theme-accent-text)] truncate">
+                    <Newspaper className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{ev.gameName}</span>
+                  </span>
+                  {dateMeta && <span className="shrink-0 text-right">{dateMeta}</span>}
+                </div>
+                <h3 className="text-xs font-bold text-[var(--ink-main)]">{ev.title}</h3>
+                {ev.summary && (
+                  <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                    {ev.summary}
+                  </p>
+                )}
+                {matchedGame && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onSelectGame(matchedGame);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--theme-accent-text)] hover:underline cursor-pointer"
+                  >
+                    <span>
+                      {ev.ctaLabel?.trim() || `Go to ${matchedGame.shortTitle} Top-Up`}
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
-              <h3 className="text-xs font-bold text-[var(--ink-main)]">{ev.title}</h3>
-              <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">{ev.summary}</p>
-              {matchedGame && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onSelectGame(matchedGame);
-                  }}
-                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--theme-accent-text)] hover:underline cursor-pointer"
-                >
-                  <span>Go to {matchedGame.shortTitle} Top-Up</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </ModalFrame>
   );
 }

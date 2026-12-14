@@ -1,15 +1,22 @@
 import { useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Ban,
   Bookmark,
   Check,
+  CheckCircle2,
   ChevronRight,
   ClipboardList,
   Copy,
   Crown,
+  Eye,
+  EyeOff,
   Gift,
   History,
+  KeyRound,
+  Loader2,
+  Lock,
   LogIn,
   LogOut,
   Mail,
@@ -62,6 +69,10 @@ interface AccountViewProps {
   onClaimVipBonus: (
     tierId: string,
   ) => Promise<{ ok: boolean; bonusAmountMmk: number; error?: string }>;
+  onChangePassword?: (params: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<void>;
   onOpenAuth: () => void;
   onLogout: () => void;
   onNavigateTab: (tab: NavTab) => void;
@@ -83,6 +94,7 @@ export function AccountView({
   games,
   shopSettings,
   onClaimVipBonus,
+  onChangePassword,
   onOpenAuth,
   onLogout,
   onNavigateTab,
@@ -91,11 +103,30 @@ export function AccountView({
   onNotify,
 }: AccountViewProps) {
   const [claimingTierId, setClaimingTierId] = useState<string | null>(null);
+  const [selectedVipTierId, setSelectedVipTierId] = useState<string>('');
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [showCurrentPwd, setShowCurrentPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [showConfirmPwd, setShowConfirmPwd] = useState(false);
+  const [isChangingPwd, setIsChangingPwd] = useState(false);
+  const [pwdError, setPwdError] = useState('');
+  const [pwdSuccess, setPwdSuccess] = useState('');
+
   const savedEntries = Object.values(savedIds || {});
   const safeGames = Array.isArray(games) ? games : [];
   const activeTiers = Array.isArray(vipSummary?.activeTiers) ? vipSummary.activeTiers : [];
   const claimableTiers = Array.isArray(vipSummary?.claimableTiers) ? vipSummary.claimableTiers : [];
   const claimedTierIds = Array.isArray(vipSummary?.claimedTierIds) ? vipSummary.claimedTierIds : [];
+  const selectedVipTier =
+    activeTiers.find((t) => t.id === selectedVipTierId) ||
+    (vipSummary?.currentTier
+      ? activeTiers.find((t) => t.id === vipSummary.currentTier?.id)
+      : undefined) ||
+    activeTiers[0] ||
+    null;
   const support = resolveSupportContact(shopSettings);
   const enabledExtraChannels = (support.extraChannels || []).filter(
     (ch) => ch && ch.enabled !== false,
@@ -257,17 +288,14 @@ export function AccountView({
             </button>
           </div>
 
-          {/* Customer VIP Membership & Discount Progress Card */}
+          {/* Customer VIP Membership & Interactive Level Tabs */}
           {(() => {
             const currentPreset = vipSummary.currentTier
               ? getVipColorPreset(vipSummary.currentTier.badgeColor)
               : null;
-            const nextPreset = vipSummary.nextTier
-              ? getVipColorPreset(vipSummary.nextTier.badgeColor)
-              : null;
 
             return (
-              <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] p-3.5 space-y-2.5">
+              <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] p-3.5 space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <div
@@ -286,17 +314,12 @@ export function AccountView({
                             ? vipSummary.currentTier.name
                             : 'Standard Member'}
                         </span>
-                        {vipSummary.currentTier ? (
-                          <span
-                            className={`px-2 py-0.5 rounded-full border text-[10px] font-extrabold ${currentPreset?.badgeClass}`}
-                          >
-                            {vipSummary.currentTier.discountPercent}% OFF Order တိုင်း
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-soft)] text-[10px] font-bold text-[var(--ink-muted)]">
-                            0% Discount
-                          </span>
-                        )}
+                        <span className="text-[11px] font-bold text-[var(--theme-accent-text)]">
+                          ·{' '}
+                          {vipSummary.currentTier
+                            ? `${vipSummary.currentTier.discountPercent}% OFF Order တိုင်း`
+                            : '0% Discount'}
+                        </span>
                       </div>
                       <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
                         ပြီးစီးသည့် Order စုစုပေါင်း (Total Spent):{' '}
@@ -316,91 +339,180 @@ export function AccountView({
                   <p className="text-[11px] text-[var(--ink-muted)]">
                     လက်ရှိတွင် VIP Level များ ခေတ္တပိတ်ထားပါသည်။
                   </p>
-                ) : vipSummary?.nextTier ? (
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-bold text-[var(--ink-main)]">
-                        Next: {vipSummary.nextTier.badgeIcon || '⭐'} {vipSummary.nextTier.name} ({vipSummary.nextTier.discountPercent}% OFF)
-                      </span>
-                      <span className="font-mono-num font-bold text-[var(--theme-accent-text)]">
-                        {formatMmk(vipSummary.qualifyingAmountMmk)} / {formatMmk(vipSummary.nextTier.requiredAmountMmk)}
-                      </span>
-                    </div>
-
-                    <div className="w-full h-2 rounded-full bg-[var(--border-soft)] overflow-hidden">
-                      <div
-                        style={{ width: `${vipSummary.progressPercent}%` }}
-                        className={`h-full rounded-full transition-all duration-300 ${
-                          nextPreset?.barClass || 'bg-[var(--theme-accent-bg)]'
-                        }`}
-                      />
-                    </div>
-
-                    <p className="text-[11px] font-semibold text-[var(--ink-muted)]">
-                      နောက် VIP Level ({vipSummary.nextTier.name}) ရောက်ရန် Completed Order စုစုပေါင်း{' '}
-                      <span className="font-mono-num font-extrabold text-[var(--ink-main)]">
-                        {formatMmk(vipSummary.remainingToNextMmk)}
-                      </span>{' '}
-                      ထပ်မံဝယ်ယူရန် လိုပါသေးသည်။
-                    </p>
-                  </div>
                 ) : (
-                  <div className="flex items-center gap-1.5 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] font-bold text-[#15803d]">
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      အမြင့်ဆုံး VIP Level ({vipSummary?.currentTier?.name} · {vipSummary?.currentTier?.discountPercent}% Discount) သို့ ရောက်ရှိနေပါပြီ!
-                    </span>
-                  </div>
-                )}
-
-                {/* VIP Claim Bonus Rewards */}
-                {activeTiers.some((t) => (Number(t.bonusAmountMmk) || 0) > 0) && (
-                  <div className="pt-2 border-t border-[#f3e4c3] space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-[#292012]">
+                  <div className="pt-2 border-t border-[var(--border-soft)] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-[var(--ink-main)]">
                       <span className="inline-flex items-center gap-1">
                         <Gift className="w-3.5 h-3.5 text-[#d97706]" />
-                        <span>VIP Bonus Rewards (ဘောနပ်စ် ရယူရန်)</span>
+                        <span>VIP Bonus Rewards (Level ရွေးချယ်ကြည့်ရန်)</span>
                       </span>
                       {claimableTiers.length > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-[#15803d] text-[10px] font-extrabold">
-                          {claimableTiers.length} Ready
+                        <span className="text-[10px] font-extrabold text-[#15803d]">
+                          {claimableTiers.length} Bonus Ready
                         </span>
                       )}
                     </div>
-                    <div className="space-y-1.5">
-                      {activeTiers
-                        .filter((tier) => (Number(tier.bonusAmountMmk) || 0) > 0)
-                        .map((tier) => {
-                          const bonusMmk = Math.round(Number(tier.bonusAmountMmk) || 0);
-                          const isUnlocked = (vipSummary?.totalSpentMmk || 0) >= (Number(tier.requiredAmountMmk) || 0);
-                          const isClaimed = claimedTierIds.includes(tier.id);
-                          const isClaiming = claimingTierId === tier.id;
-                          const tierPreset = getVipColorPreset(tier.badgeColor);
 
-                          return (
-                            <div
-                              key={tier.id}
-                              className="flex items-center justify-between gap-2 rounded-xl bg-white border border-[#f3e4c3] px-2.5 py-2"
-                            >
+                    {/* Interactive VIP Level Tabs */}
+                    <div
+                      role="tablist"
+                      aria-label="VIP Levels"
+                      className="grid gap-1.5"
+                      style={{
+                        gridTemplateColumns: `repeat(${Math.min(activeTiers.length, 4)}, minmax(0, 1fr))`,
+                      }}
+                    >
+                      {activeTiers.map((tier) => {
+                        const isSelected = selectedVipTier?.id === tier.id;
+                        const isCurrentUserTier = vipSummary?.currentTier?.id === tier.id;
+                        const hasReadyBonus =
+                          (Number(tier.bonusAmountMmk) || 0) > 0 &&
+                          (vipSummary?.totalSpentMmk || 0) >=
+                            (Number(tier.requiredAmountMmk) || 0) &&
+                          !claimedTierIds.includes(tier.id);
+
+                        return (
+                          <button
+                            key={tier.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isSelected}
+                            onClick={() => setSelectedVipTierId(tier.id)}
+                            className={`relative px-2 py-2 rounded-xl border text-[11px] font-extrabold transition-all flex items-center justify-center gap-1 cursor-pointer min-w-0 ${
+                              isSelected
+                                ? 'bg-[var(--theme-accent-bg)] border-transparent text-[var(--theme-accent-ink)] shadow-xs'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-soft)] text-[var(--ink-muted)] hover:text-[var(--ink-main)] hover:border-[var(--border-strong)]'
+                            }`}
+                          >
+                            <span className="shrink-0">{tier.badgeIcon || '⭐'}</span>
+                            <span className="truncate">{tier.name}</span>
+                            {hasReadyBonus && (
+                              <span
+                                aria-label="Bonus ready"
+                                className="w-2 h-2 rounded-full bg-[#16a34a] shrink-0"
+                              />
+                            )}
+                            {!hasReadyBonus && isCurrentUserTier && (
+                              <span
+                                aria-label="Current level"
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  isSelected ? 'bg-current' : 'bg-[#d97706]'
+                                }`}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Single Selected VIP Level Details Panel */}
+                    {selectedVipTier && (() => {
+                      const tier = selectedVipTier;
+                      const reqMmk = Math.max(0, Math.round(Number(tier.requiredAmountMmk) || 0));
+                      const qualifyingMmk = Math.max(
+                        0,
+                        Math.round(Number(vipSummary?.qualifyingAmountMmk) || 0),
+                      );
+                      const bonusMmk = Math.max(0, Math.round(Number(tier.bonusAmountMmk) || 0));
+                      const isCurrentLevel = vipSummary?.currentTier?.id === tier.id;
+                      const isUnlocked = qualifyingMmk >= reqMmk;
+                      const isClaimed = claimedTierIds.includes(tier.id);
+                      const isClaiming = claimingTierId === tier.id;
+                      const remainingForTier = Math.max(0, reqMmk - qualifyingMmk);
+                      const tierProgressPct =
+                        reqMmk > 0
+                          ? Math.min(100, Math.round((qualifyingMmk / reqMmk) * 100))
+                          : 100;
+                      const tierPreset = getVipColorPreset(tier.badgeColor);
+
+                      return (
+                        <div
+                          role="tabpanel"
+                          className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-3 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-extrabold ${tierPreset.badgeClass}`}
+                                >
+                                  <span>{tier.badgeIcon || '⭐'}</span>
+                                  <span>{tier.name}</span>
+                                </span>
+                                {isCurrentLevel ? (
+                                  <span className="text-[10px] font-extrabold text-[var(--success-text)]">
+                                    Current Level
+                                  </span>
+                                ) : isUnlocked ? (
+                                  <span className="text-[10px] font-bold text-[var(--success-text)]">
+                                    Unlocked
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-bold text-[var(--ink-soft)]">
+                                    Locked
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <span className="font-mono-num text-xs font-extrabold text-[var(--theme-accent-text)] shrink-0">
+                              {Number(tier.discountPercent) || 0}% OFF Order တိုင်း
+                            </span>
+                          </div>
+
+                          {/* Spending Requirement & Progress for the selected VIP tier */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-[var(--ink-muted)] font-semibold">
+                                Spending Requirement
+                              </span>
+                              <span className="font-mono-num font-bold text-[var(--ink-main)]">
+                                {formatMmk(qualifyingMmk)} / {formatMmk(reqMmk)}
+                              </span>
+                            </div>
+
+                            <div className="w-full h-2 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-soft)] overflow-hidden">
+                              <div
+                                style={{ width: `${tierProgressPct}%` }}
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  isUnlocked ? 'bg-[#16a34a]' : tierPreset.barClass
+                                }`}
+                              />
+                            </div>
+
+                            <p className="text-[11px] text-[var(--ink-muted)] font-medium">
+                              {isUnlocked ? (
+                                <span className="text-[var(--success-text)] font-bold inline-flex items-center gap-1">
+                                  <Sparkles className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    {tier.name} သတ်မှတ်ချက် ({formatMmk(reqMmk)}) ပြည့်မီပြီး ဖြစ်ပါသည်။
+                                  </span>
+                                </span>
+                              ) : (
+                                <>
+                                  {tier.name} ရရှိရန် Completed Order စုစုပေါင်း{' '}
+                                  <span className="font-mono-num font-extrabold text-[var(--ink-main)]">
+                                    {formatMmk(remainingForTier)}
+                                  </span>{' '}
+                                  ထပ်မံဝယ်ယူရန် လိုပါသေးသည်။
+                                </>
+                              )}
+                            </p>
+                          </div>
+
+                          {/* Bonus Claim Card ONLY for selected VIP tier */}
+                          {bonusMmk > 0 ? (
+                            <div className="pt-2 border-t border-[var(--border-soft)] flex items-center justify-between gap-2">
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span
-                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-extrabold ${tierPreset.badgeClass}`}
-                                  >
-                                    <span>{tier.badgeIcon || '⭐'}</span>
-                                    <span>{tier.name}</span>
-                                  </span>
-                                  <span className="font-mono-num text-[11px] font-extrabold text-[#d97706]">
-                                    +{formatMmk(bonusMmk)} Bonus
-                                  </span>
+                                <div className="text-[10px] font-bold text-[var(--ink-muted)]">
+                                  {tier.name} Welcome Bonus
                                 </div>
-                                <div className="text-[10px] text-[#786446] mt-0.5 font-mono-num">
-                                  Completed Spend ≥ {formatMmk(tier.requiredAmountMmk)}
+                                <div className="font-mono-num text-xs font-extrabold text-[var(--theme-accent-text)]">
+                                  +{formatMmk(bonusMmk)} Wallet Bonus
                                 </div>
                               </div>
 
                               {isClaimed ? (
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[#15803d] text-[10px] font-extrabold shrink-0">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--success-bg)] border border-[var(--border-soft)] text-[var(--success-text)] text-[10px] font-extrabold shrink-0">
                                   <Check className="w-3 h-3" />
                                   <span>ရယူပြီးပါပြီ</span>
                                 </span>
@@ -437,45 +549,19 @@ export function AccountView({
                                   </span>
                                 </button>
                               ) : (
-                                <span className="px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#f3e4c3] text-[#9c8665] text-[10px] font-bold shrink-0">
+                                <span className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-[var(--ink-soft)] text-[10px] font-bold shrink-0">
                                   Locked
                                 </span>
                               )}
                             </div>
-                          );
-                        })}
-                    </div>
-                  </div>
-                )}
-
-                {activeTiers.length > 0 && (
-                  <div className="pt-1.5 border-t border-[#f3e4c3] flex flex-wrap gap-1.5">
-                    {activeTiers.map((tier) => {
-                      const preset = getVipColorPreset(tier.badgeColor);
-                      const isCurrent = vipSummary?.currentTier?.id === tier.id;
-                      const reqMmk = Number(tier.requiredAmountMmk) || 0;
-                      const unlocked =
-                        (vipSummary?.qualifyingAmountMmk || 0) >= reqMmk;
-                      return (
-                        <span
-                          key={tier.id}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold ${
-                            isCurrent
-                              ? `${preset.badgeClass} ring-1 ring-[#d97706]/40`
-                              : unlocked
-                                ? 'bg-white border-emerald-200 text-[#15803d]'
-                                : 'bg-white/70 border-[#f3e4c3] text-[#786446]'
-                          }`}
-                        >
-                          <span>{tier.badgeIcon || '⭐'}</span>
-                          <span>{tier.name}:</span>
-                          <span className="font-mono-num">
-                            {reqMmk.toLocaleString('en-US')}+
-                          </span>
-                          <span>→ {Number(tier.discountPercent) || 0}%</span>
-                        </span>
+                          ) : (
+                            <div className="pt-2 border-t border-[var(--border-soft)] text-[11px] text-[var(--ink-muted)]">
+                              {tier.name} တွင် Order တိုင်း {Number(tier.discountPercent) || 0}% Discount အလိုအလျောက် ရရှိပါမည်။
+                            </div>
+                          )}
+                        </div>
                       );
-                    })}
+                    })()}
                   </div>
                 )}
               </div>
@@ -539,6 +625,234 @@ export function AccountView({
           );
         })}
       </div>
+
+      {/* Account Settings: Change Password (when signed in) */}
+      {user && onChangePassword && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl overflow-hidden shadow-[var(--theme-card-shadow)]">
+          <button
+            type="button"
+            onClick={() => {
+              setChangePwdOpen((prev) => !prev);
+              setPwdError('');
+              setPwdSuccess('');
+            }}
+            className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] flex items-center justify-center shrink-0">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[var(--ink-main)]">
+                  Change Password (စကားဝှက်ပြောင်းရန်)
+                </div>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  အကောင့်လုံခြုံရေးအတွက် စကားဝှက်အသစ် ပြောင်းလဲပါ
+                </div>
+              </div>
+            </div>
+            <ChevronRight
+              className={`w-4 h-4 text-[var(--ink-soft)] shrink-0 transition-transform ${
+                changePwdOpen ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+
+          {changePwdOpen && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (isChangingPwd) return;
+                setPwdError('');
+                setPwdSuccess('');
+
+                if (!currentPwd) {
+                  setPwdError('လက်ရှိ Password ကို ထည့်သွင်းပါ။');
+                  return;
+                }
+                if (newPwd.trim().length < 6) {
+                  setPwdError('စကားဝှက်အသစ်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်။');
+                  return;
+                }
+                if (newPwd !== confirmPwd) {
+                  setPwdError('New Password နှင့် Confirm New Password မတူညီပါ။');
+                  return;
+                }
+
+                setIsChangingPwd(true);
+                try {
+                  await onChangePassword({
+                    currentPassword: currentPwd,
+                    newPassword: newPwd,
+                  });
+                  setCurrentPwd('');
+                  setNewPwd('');
+                  setConfirmPwd('');
+                  const msg = 'စကားဝှက်အသစ် ပြောင်းလဲသိမ်းဆည်းပြီးပါပြီ။';
+                  setPwdSuccess(msg);
+                  onNotify(msg, 'success');
+                } catch (err) {
+                  const msg =
+                    err instanceof Error && err.message
+                      ? err.message
+                      : 'စကားဝှက်ပြောင်းလဲရာတွင် အမှားဖြစ်ပေါ်ပါသည်။';
+                  setPwdError(msg);
+                  onNotify(msg, 'error');
+                } finally {
+                  setIsChangingPwd(false);
+                }
+              }}
+              className="p-4 pt-3 border-t border-[var(--border-soft)] bg-[var(--bg-subtle)] space-y-3"
+            >
+              {pwdError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 font-medium"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{pwdError}</span>
+                </div>
+              )}
+
+              {pwdSuccess && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-[#15803d] font-medium"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{pwdSuccess}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="acct-current-password"
+                  className="block text-[11px] font-bold text-[var(--ink-muted)] mb-1"
+                >
+                  Current Password (လက်ရှိ စကားဝှက်)
+                </label>
+                <div className="relative flex items-center">
+                  <Lock className="w-4 h-4 text-[var(--ink-soft)] absolute left-3" />
+                  <input
+                    id="acct-current-password"
+                    type={showCurrentPwd ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={currentPwd}
+                    onChange={(e) => {
+                      setCurrentPwd(e.target.value);
+                      if (pwdError) setPwdError('');
+                    }}
+                    placeholder="••••••••"
+                    className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentPwd((p) => !p)}
+                    aria-label={showCurrentPwd ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 w-7 h-7 rounded-lg flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-main)] cursor-pointer"
+                  >
+                    {showCurrentPwd ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="acct-new-password"
+                  className="block text-[11px] font-bold text-[var(--ink-muted)] mb-1"
+                >
+                  New Password (စကားဝှက်အသစ် · အနည်းဆုံး ၆ လုံး)
+                </label>
+                <div className="relative flex items-center">
+                  <Lock className="w-4 h-4 text-[var(--ink-soft)] absolute left-3" />
+                  <input
+                    id="acct-new-password"
+                    type={showNewPwd ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={newPwd}
+                    onChange={(e) => {
+                      setNewPwd(e.target.value);
+                      if (pwdError) setPwdError('');
+                    }}
+                    placeholder="••••••••"
+                    className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPwd((p) => !p)}
+                    aria-label={showNewPwd ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 w-7 h-7 rounded-lg flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-main)] cursor-pointer"
+                  >
+                    {showNewPwd ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="acct-confirm-password"
+                  className="block text-[11px] font-bold text-[var(--ink-muted)] mb-1"
+                >
+                  Confirm New Password (စကားဝှက်အသစ် ထပ်မံအတည်ပြုပါ)
+                </label>
+                <div className="relative flex items-center">
+                  <Lock className="w-4 h-4 text-[var(--ink-soft)] absolute left-3" />
+                  <input
+                    id="acct-confirm-password"
+                    type={showConfirmPwd ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmPwd}
+                    onChange={(e) => {
+                      setConfirmPwd(e.target.value);
+                      if (pwdError) setPwdError('');
+                    }}
+                    placeholder="••••••••"
+                    className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPwd((p) => !p)}
+                    aria-label={showConfirmPwd ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 w-7 h-7 rounded-lg flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-main)] cursor-pointer"
+                  >
+                    {showConfirmPwd ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isChangingPwd}
+                className="w-full h-10 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-xs hover:brightness-95 disabled:opacity-60 cursor-pointer"
+              >
+                {isChangingPwd ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Updating Password...</span>
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Update Password (စကားဝှက်ပြောင်းမည်)</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
 
       {/* Saved Game IDs */}
       {savedEntries.length > 0 && (
@@ -738,7 +1052,7 @@ export function AccountView({
             onLogout();
             onNotify('အကောင့်မှ ထွက်ခွာပြီးပါပြီ။', 'info');
           }}
-          className="w-full h-11 rounded-xl bg-white border border-red-200 text-red-700 text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-red-50 active:scale-[0.98] transition-all cursor-pointer"
+          className="w-full h-11 rounded-xl bg-[var(--bg-surface)] border border-rose-400/40 text-rose-500 text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-rose-500/10 active:scale-[0.98] transition-all cursor-pointer"
         >
           <LogOut className="w-4 h-4" />
           <span>Logout (အကောင့်မှထွက်မည်)</span>

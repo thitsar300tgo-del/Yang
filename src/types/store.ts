@@ -31,6 +31,12 @@ export interface BackgroundThemeOption {
   label: string;
   myanmarLabel: string;
   color: string;
+  accentEnd?: string;
+  bgBase?: string;
+  bgGradient?: string;
+  cardBg?: string;
+  cardBorder?: string;
+  glowColor?: string;
 }
 
 export interface CustomSupportChannel {
@@ -113,6 +119,14 @@ export interface SpinWheelSettings {
   segments: SpinWheelSegment[];
 }
 
+export interface MainBannerSettings {
+  enabled: boolean;
+  badgeText: string;
+  title: string;
+  announcementText: string;
+  imageUrl?: string;
+}
+
 export interface ShopSettings {
   shopName: string;
   shopTagline: string;
@@ -123,7 +137,25 @@ export interface ShopSettings {
   supportContact?: SupportContactSettings;
   vipLevels?: VipTier[];
   spinWheel?: SpinWheelSettings;
+  mainBanner?: MainBannerSettings;
+  newsEvents?: NewsEventItem[];
 }
+
+export type GameInputMode =
+  | 'id_only'
+  | 'id_server'
+  | 'username_only'
+  | 'server_only'
+  | 'none';
+
+export type GameLookupCode =
+  | 'mlbb'
+  | 'pubg'
+  | 'freefire'
+  | 'hok'
+  | 'roblox'
+  | 'sausageman'
+  | 'none';
 
 export interface GamePackage {
   id: string;
@@ -131,6 +163,7 @@ export interface GamePackage {
   subLabel?: string;
   priceMmk: number;
   category: 'packs' | 'small_diamond';
+  sectionHeading?: string;
   instantDelivery: boolean;
   popular?: boolean;
   image?: string;
@@ -153,11 +186,14 @@ export interface GameItem {
   isNewsCard?: boolean;
   isPlaceholder?: boolean;
   enabled?: boolean;
+  inputMode?: GameInputMode;
+  lookupCode?: GameLookupCode;
   idLabel: string;
   idPlaceholder: string;
   hasServerId: boolean;
   serverIdLabel?: string;
   serverIdPlaceholder?: string;
+  sectionHeadings?: string[];
   packages: Record<ServerRegion, GamePackage[]>;
 }
 
@@ -213,6 +249,7 @@ export interface OrderRecord {
   totalPriceMmk: number;
   gameUserId: string;
   gameServerId?: string;
+  playerName?: string;
   status: OrderStatus;
   adminNote?: string;
   createdAt: string;
@@ -268,6 +305,8 @@ export interface NewsEventItem {
   summary: string;
   dateRange: string;
   highlight: string;
+  targetGameId?: string;
+  ctaLabel?: string;
 }
 
 export interface UserAccount {

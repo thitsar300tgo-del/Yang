@@ -8,6 +8,7 @@ import {
 } from '../data/catalog';
 import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
 import {
+  changeAccountPassword,
   claimCloudVipBonus,
   createCloudOrder,
   createCloudRecharge,
@@ -81,6 +82,16 @@ import {
   DEFAULT_CLASSIC_THEME_HEX,
   normalizeStoreThemeHex,
 } from '../utils/storeTheme';
+import {
+  DEFAULT_MAIN_BANNER,
+  resolveMainBannerSettings,
+  resolveNewsEvents,
+} from '../utils/newsAndBanner';
+import {
+  getDefaultLabelsForInputMode,
+  resolveGameInputConfig,
+} from '../utils/gameInput';
+import { captureAppError } from '../utils/errorCapture';
 
 const STORAGE_KEYS = {
   user: 'yanyan_user_v1',
@@ -122,6 +133,8 @@ const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   },
   vipLevels: DEFAULT_VIP_TIERS,
   spinWheel: DEFAULT_SPIN_WHEEL_SETTINGS,
+  mainBanner: DEFAULT_MAIN_BANNER,
+  newsEvents: resolveNewsEvents(),
 };
 
 function readArrayStorage<T>(key: string, fallback: T[]): T[] {
@@ -175,19 +188,41 @@ function readNumberStorage(key: string, fallback: number): number {
 function normalizeGamesList(list: GameItem[]): GameItem[] {
   return (Array.isArray(list) ? list : GAMES_CATALOG)
     .filter((g): g is GameItem => Boolean(g && typeof g === 'object'))
-    .map((g) => ({
-      ...g,
-      title: g.title || 'Game',
-      shortTitle: g.shortTitle || g.title || 'Game',
-      subtitle: g.subtitle || '',
-      currencyName: g.currencyName || 'Coins',
-      idLabel: g.idLabel || 'Player ID',
-      idPlaceholder: g.idPlaceholder || 'Enter Player ID',
-      packages: {
-        Global: Array.isArray(g.packages?.Global) ? g.packages.Global : [],
-        Myanmar: Array.isArray(g.packages?.Myanmar) ? g.packages.Myanmar : [],
-      },
-    }));
+    .map((g) => {
+      const resolvedInput = resolveGameInputConfig(g);
+      return {
+        ...g,
+        title: g.title || 'Game',
+        shortTitle: g.shortTitle || g.title || 'Game',
+        subtitle: g.subtitle || '',
+        currencyName: g.currencyName || 'Coins',
+        inputMode: resolvedInput.inputMode,
+        lookupCode: resolvedInput.lookupCode,
+        hasServerId: resolvedInput.showServerInput,
+        idLabel: resolvedInput.primaryLabel,
+        idPlaceholder: resolvedInput.primaryPlaceholder,
+        serverIdLabel: resolvedInput.showServerInput
+          ? resolvedInput.serverLabel
+          : g.serverIdLabel,
+        serverIdPlaceholder: resolvedInput.showServerInput
+          ? resolvedInput.serverPlaceholder
+          : g.serverIdPlaceholder,
+        sectionHeadings: Array.isArray(g.sectionHeadings)
+          ? Array.from(
+              new Set(
+                g.sectionHeadings
+                  .filter((h): h is string => typeof h === 'string')
+                  .map((h) => h.trim())
+                  .filter(Boolean),
+              ),
+            )
+          : undefined,
+        packages: {
+          Global: Array.isArray(g.packages?.Global) ? g.packages.Global : [],
+          Myanmar: Array.isArray(g.packages?.Myanmar) ? g.packages.Myanmar : [],
+        },
+      };
+    });
 }
 
 function normalizePaymentAccountsList(list: PaymentAccount[]): PaymentAccount[] {
@@ -623,6 +658,14 @@ export function useStoreState() {
                 snapshot.shopSettings?.spinWheel !== undefined
                   ? resolveSpinWheelSettings(snapshot.shopSettings.spinWheel)
                   : resolveSpinWheelSettings(prev.spinWheel),
+              mainBanner:
+                snapshot.shopSettings?.mainBanner !== undefined
+                  ? resolveMainBannerSettings(snapshot.shopSettings.mainBanner)
+                  : resolveMainBannerSettings(prev.mainBanner),
+              newsEvents:
+                snapshot.shopSettings?.newsEvents !== undefined
+                  ? resolveNewsEvents(snapshot.shopSettings.newsEvents)
+                  : resolveNewsEvents(prev.newsEvents),
             }));
           }
           if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));
@@ -935,8 +978,13 @@ export function useStoreState() {
         paymentAccounts: overrides?.paymentAccounts || latestRef.current.paymentAccounts,
         promoSlides: overrides?.promoSlides || latestRef.current.promoSlides,
       };
-      void syncShopSettingsToCloud(snap).catch(() => {
-        // Keep local state resilient if network fails temporarily
+      void syncShopSettingsToCloud(snap).catch((err) => {
+        captureAppError({
+          source: 'supabase',
+          action: 'Sync Shop Settings',
+          message: 'Shop settings ကို Supabase သို့ သိမ်းဆည်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+          error: err,
+        });
       });
     },
     [],
@@ -1002,15 +1050,29 @@ export function useStoreState() {
             setAdminServiceRoleConfigured(res.serviceRoleConfigured !== false);
             return true;
           }
-          setAdminSyncError(res.error || 'Admin snapshot fetch failed');
+          const errMsg = res.error || 'Admin snapshot fetch failed';
+          setAdminSyncError(errMsg);
           if (res.serviceRoleConfigured === false) {
             setAdminServiceRoleConfigured(false);
           }
+          captureAppError({
+            source: 'admin',
+            action: 'Admin Cloud Snapshot Sync',
+            message: errMsg,
+            endpoint: '/api/admin/snapshot',
+          });
           return false;
         } catch (err) {
-          setAdminSyncError(
-            err instanceof Error ? err.message : 'Admin snapshot fetch failed',
-          );
+          const errMsg =
+            err instanceof Error ? err.message : 'Admin snapshot fetch failed';
+          setAdminSyncError(errMsg);
+          captureAppError({
+            source: 'admin',
+            action: 'Admin Cloud Snapshot Sync',
+            error: err,
+            message: errMsg,
+            endpoint: '/api/admin/snapshot',
+          });
           return false;
         } finally {
           inFlightAdminRefreshRef.current = null;
@@ -1244,6 +1306,7 @@ export function useStoreState() {
       unitPriceMmk: number;
       gameUserId: string;
       gameServerId?: string;
+      playerName?: string;
       onTelegramResult?: (result: TelegramNotifyResult) => void;
     }): Promise<OrderRecord | null> => {
       if (latestRef.current.banStatus?.isActive) {
@@ -1260,6 +1323,10 @@ export function useStoreState() {
       const id = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const currentUser = latestRef.current.user;
       const createdAtFallback = formatNow();
+      const cleanPlayerName =
+        typeof params.playerName === 'string' && params.playerName.trim()
+          ? params.playerName.trim()
+          : undefined;
 
       const dispatchOrderTelegramInBackground = (orderRecord: OrderRecord) => {
         void notifyTelegramOrder({
@@ -1276,6 +1343,7 @@ export function useStoreState() {
           server_region: orderRecord.serverRegion,
           game_id_value: orderRecord.gameUserId,
           server_id_value: orderRecord.gameServerId ?? null,
+          player_name: orderRecord.playerName ?? cleanPlayerName ?? null,
           quantity: orderRecord.quantity,
           unit_amount: orderRecord.unitPriceMmk,
           original_amount: orderRecord.originalPriceMmk ?? null,
@@ -1287,9 +1355,23 @@ export function useStoreState() {
           created_at: new Date().toISOString(),
         })
           .then((res) => {
+            if (!res.ok && !res.skipped) {
+              captureAppError({
+                source: 'api',
+                action: 'Order Telegram Notification',
+                message: res.error || 'Telegram notification failed',
+                endpoint: '/api/telegram/notify-order',
+              });
+            }
             params.onTelegramResult?.(res);
           })
           .catch((err) => {
+            captureAppError({
+              source: 'api',
+              action: 'Order Telegram Notification',
+              error: err,
+              endpoint: '/api/telegram/notify-order',
+            });
             params.onTelegramResult?.({
               ok: false,
               error: err instanceof Error ? err.message : 'Telegram notification failed',
@@ -1322,6 +1404,7 @@ export function useStoreState() {
           totalPriceMmk,
           gameUserId: params.gameUserId,
           gameServerId: params.gameServerId,
+          playerName: cleanPlayerName,
           status: 'စစ်ဆေးဆဲ',
           createdAt: createdAtFallback,
         };
@@ -1355,6 +1438,7 @@ export function useStoreState() {
             totalPriceMmk,
             gameUserId: params.gameUserId,
             gameServerId: params.gameServerId,
+            playerName: cleanPlayerName,
           });
         } catch (err) {
           recentlyLocalOrderIdsRef.current.delete(id);
@@ -1401,6 +1485,7 @@ export function useStoreState() {
         totalPriceMmk,
         gameUserId: params.gameUserId,
         gameServerId: params.gameServerId,
+        playerName: cleanPlayerName,
         status: 'စစ်ဆေးဆဲ',
         createdAt: createdAtFallback,
       };
@@ -1442,7 +1527,14 @@ export function useStoreState() {
           setAdminServiceRoleConfigured(false);
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
-        throw new Error(apiRes.error || 'Order cannot be approved');
+        const errMsg = apiRes.error || 'Order cannot be approved';
+        captureAppError({
+          source: 'admin',
+          action: 'Approve Order',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        throw new Error(errMsg);
       }
       updatedRecord = apiRes.order;
     }
@@ -1479,7 +1571,14 @@ export function useStoreState() {
           setAdminServiceRoleConfigured(false);
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
-        throw new Error(apiRes.error || 'Order cannot be moved to processing');
+        const errMsg = apiRes.error || 'Order cannot be moved to processing';
+        captureAppError({
+          source: 'admin',
+          action: 'Move Order to Processing',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        throw new Error(errMsg);
       }
       updatedRecord = apiRes.order;
     }
@@ -1529,7 +1628,14 @@ export function useStoreState() {
           setAdminServiceRoleConfigured(false);
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
-        throw new Error(apiRes.error || 'Order cannot be rejected');
+        const errMsg = apiRes.error || 'Order cannot be rejected';
+        captureAppError({
+          source: 'admin',
+          action: 'Reject Order',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        throw new Error(errMsg);
       }
       updatedRecord = apiRes.order;
     }
@@ -1610,9 +1716,23 @@ export function useStoreState() {
           created_at: new Date().toISOString(),
         })
           .then((res) => {
+            if (!res.ok && !res.skipped) {
+              captureAppError({
+                source: 'api',
+                action: 'Recharge Telegram Notification',
+                message: res.error || 'Telegram notification failed',
+                endpoint: '/api/telegram/notify-recharge',
+              });
+            }
             params.onTelegramResult?.(res);
           })
           .catch((err) => {
+            captureAppError({
+              source: 'api',
+              action: 'Recharge Telegram Notification',
+              error: err,
+              endpoint: '/api/telegram/notify-recharge',
+            });
             params.onTelegramResult?.({
               ok: false,
               error: err instanceof Error ? err.message : 'Telegram notification failed',
@@ -1680,7 +1800,14 @@ export function useStoreState() {
           setAdminServiceRoleConfigured(false);
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
-        throw new Error(apiRes.error || 'Recharge cannot be approved');
+        const errMsg = apiRes.error || 'Recharge cannot be approved';
+        captureAppError({
+          source: 'admin',
+          action: 'Approve Recharge',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        throw new Error(errMsg);
       }
       if (apiRes.recharge.reviewedAtIso) {
         reviewedAtIso = apiRes.recharge.reviewedAtIso;
@@ -1741,7 +1868,14 @@ export function useStoreState() {
           setAdminServiceRoleConfigured(false);
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
-        throw new Error(apiRes.error || 'Recharge cannot be rejected');
+        const errMsg = apiRes.error || 'Recharge cannot be rejected';
+        captureAppError({
+          source: 'admin',
+          action: 'Reject Recharge',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        throw new Error(errMsg);
       }
       updatedRecord = apiRes.recharge;
     }
@@ -1830,6 +1964,14 @@ export function useStoreState() {
           | 'iconBadge'
           | 'enabled'
           | 'isPlaceholder'
+          | 'sectionHeadings'
+          | 'inputMode'
+          | 'lookupCode'
+          | 'idLabel'
+          | 'idPlaceholder'
+          | 'hasServerId'
+          | 'serverIdLabel'
+          | 'serverIdPlaceholder'
         >
       >,
     ) => {
@@ -1850,11 +1992,20 @@ export function useStoreState() {
       image?: string;
       iconBadge?: string;
       asBlankSlot?: boolean;
+      inputMode?: GameItem['inputMode'];
+      lookupCode?: GameItem['lookupCode'];
+      idLabel?: string;
+      idPlaceholder?: string;
+      serverIdLabel?: string;
+      serverIdPlaceholder?: string;
     }) => {
       const isBlank = Boolean(params?.asBlankSlot);
       const id = `custom-game-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       const title =
         params?.title?.trim() || (isBlank ? 'New Game Slot (Draft)' : 'New Game');
+      const inputMode = params?.inputMode || 'id_server';
+      const defaults = getDefaultLabelsForInputMode(inputMode);
+      const hasServerId = inputMode === 'id_server' || inputMode === 'server_only';
       const newGame: GameItem = {
         id,
         title,
@@ -1866,11 +2017,17 @@ export function useStoreState() {
         accentColor: '#d97706',
         isPlaceholder: isBlank,
         enabled: !isBlank,
-        idLabel: 'Player ID',
-        idPlaceholder: 'Enter Player ID',
-        hasServerId: true,
-        serverIdLabel: 'Server ID',
-        serverIdPlaceholder: 'Server',
+        inputMode,
+        lookupCode: params?.lookupCode || 'none',
+        idLabel: params?.idLabel?.trim() || defaults.idLabel,
+        idPlaceholder: params?.idPlaceholder?.trim() || defaults.idPlaceholder,
+        hasServerId,
+        serverIdLabel: hasServerId
+          ? params?.serverIdLabel?.trim() || defaults.serverIdLabel
+          : undefined,
+        serverIdPlaceholder: hasServerId
+          ? params?.serverIdPlaceholder?.trim() || defaults.serverIdPlaceholder
+          : undefined,
         packages: {
           Global: [],
           Myanmar: [],
@@ -2899,7 +3056,14 @@ export function useStoreState() {
             setAdminServiceRoleConfigured(false);
             setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
           }
-          return { ok: false, error: res.error || 'Wallet balance deduction failed' };
+          const errMsg = res.error || 'Wallet balance deduction failed';
+          captureAppError({
+            source: 'admin',
+            action: 'Deduct Customer Wallet Balance',
+            message: errMsg,
+            endpoint: '/api/admin/action',
+          });
+          return { ok: false, error: errMsg };
         }
 
         const updatedWallet = res.customerWallet;
@@ -2999,7 +3163,14 @@ export function useStoreState() {
         origin: origin || (typeof window !== 'undefined' ? window.location.origin : undefined),
       });
       if (!res.ok) {
-        return { ok: false, error: res.error || 'Failed to check Telegram status' };
+        const errMsg = res.error || 'Failed to check Telegram status';
+        captureAppError({
+          source: 'admin',
+          action: 'Check Telegram Webhook Status',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        return { ok: false, error: errMsg };
       }
       return { ok: true, status: res.telegramStatus };
     },
@@ -3022,7 +3193,14 @@ export function useStoreState() {
         origin: origin || (typeof window !== 'undefined' ? window.location.origin : undefined),
       });
       if (!res.ok) {
-        return { ok: false, error: res.error || 'Failed to sync Telegram webhook' };
+        const errMsg = res.error || 'Failed to sync Telegram webhook';
+        captureAppError({
+          source: 'admin',
+          action: 'Sync Telegram Webhook',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        return { ok: false, error: errMsg };
       }
       return { ok: true, status: res.telegramStatus };
     },
@@ -3088,6 +3266,25 @@ export function useStoreState() {
 
   const unreadCount = isolatedMessages.filter((m) => !m.read).length;
 
+  const changePassword = useCallback(
+    async (params: {
+      currentPassword: string;
+      newPassword: string;
+    }): Promise<void> => {
+      const activeUser = latestRef.current.user;
+      if (!activeUser) {
+        throw new Error('စကားဝှက်ပြောင်းလဲရန် အကောင့်ဝင်ထားရန် လိုအပ်ပါသည်။');
+      }
+      await changeAccountPassword({
+        email: activeUser.email,
+        phone: activeUser.phone,
+        currentPassword: params.currentPassword,
+        newPassword: params.newPassword,
+      });
+    },
+    [],
+  );
+
   return {
     user,
     banStatus: effectiveBanStatus,
@@ -3123,6 +3320,7 @@ export function useStoreState() {
     lockAdminSession,
     loginUser,
     logoutUser,
+    changePassword,
     saveGameId,
     removeSavedGameId,
     placeOrder,

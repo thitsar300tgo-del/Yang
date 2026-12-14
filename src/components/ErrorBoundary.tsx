@@ -1,5 +1,11 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Copy, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  captureAppError,
+  copyTextToClipboard,
+  formatErrorForAiFix,
+  type CapturedAppError,
+} from '../utils/errorCapture';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -8,6 +14,8 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
+  capturedError: CapturedAppError | null;
+  copied: boolean;
 }
 
 const APP_CACHE_KEYS = [
@@ -31,9 +39,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   state: ErrorBoundaryState = {
     hasError: false,
     errorMessage: '',
+    capturedError: null,
+    copied: false,
   };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return {
       hasError: true,
       errorMessage:
@@ -45,7 +55,36 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Application render error:', error, errorInfo);
+    const captured = captureAppError({
+      source: 'react',
+      action: 'React Render Error',
+      error,
+      component: 'ErrorBoundary',
+      details: errorInfo.componentStack || undefined,
+    });
+    if (captured) {
+      this.setState({ capturedError: captured });
+    }
   }
+
+  handleCopyForAi = async () => {
+    const fallback: CapturedAppError = this.state.capturedError || {
+      id: 'render-crash',
+      source: 'react',
+      action: 'React Render Error',
+      message: this.state.errorMessage || 'Unexpected application error occurred.',
+      route: typeof window !== 'undefined' ? window.location.pathname : '/',
+      timestamp: new Date().toISOString(),
+      dismissed: false,
+    };
+    const ok = await copyTextToClipboard(formatErrorForAiFix(fallback));
+    if (ok) {
+      this.setState({ copied: true });
+      window.setTimeout(() => {
+        this.setState({ copied: false });
+      }, 2200);
+    }
+  };
 
   handleReload = () => {
     window.location.reload();
@@ -79,7 +118,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 စာမျက်နှာ ဖွင့်ရာတွင် အမှားဖြစ်ပေါ်နေပါသည်
               </h1>
               <p className="text-xs text-[var(--ink-muted)] mt-1 leading-relaxed">
-                Application encountered an unexpected error. You can reload or clear cached browser data to recover cleanly.
+                Application encountered an unexpected error. You can copy the error report for AI Fix, reload, or clear cached browser data.
               </p>
             </div>
           </div>
@@ -90,7 +129,25 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => void this.handleCopyForAi()}
+            className="w-full h-10 rounded-xl bg-[var(--ink-main)] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:brightness-110 cursor-pointer"
+          >
+            {this.state.copied ? (
+              <>
+                <Check className="w-4 h-4 text-emerald-300" />
+                <span>Copied Error for AI Fix</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4" />
+                <span>Copy Error for AI Fix</span>
+              </>
+            )}
+          </button>
+
+          <div className="flex flex-col sm:flex-row gap-2">
             <button
               type="button"
               onClick={this.handleReload}
@@ -102,7 +159,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <button
               type="button"
               onClick={this.handleClearCacheAndReload}
-              className="flex-1 h-11 rounded-xl bg-[var(--ink-main)] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:brightness-110 cursor-pointer"
+              className="flex-1 h-11 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-[var(--ink-main)] text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[var(--bg-pill)] cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
               <span>Clear Cache &amp; Reload</span>

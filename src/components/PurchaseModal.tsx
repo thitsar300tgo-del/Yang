@@ -1,13 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
   BookmarkCheck,
   Check,
+  CheckCircle2,
   Crown,
   Loader2,
   Minus,
   Plus,
+  Search,
+  ShieldCheck,
   Wallet,
   X,
   Zap,
@@ -23,7 +26,15 @@ import type {
   VipTier,
 } from '../types/store';
 import { formatAccountBannedMessage } from '../utils/ban';
+import { resolveGameInputConfig } from '../utils/gameInput';
 import { calculateVipDiscount, getVipColorPreset } from '../utils/vip';
+
+type LookupState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'found'; playerName: string }
+  | { status: 'not_found'; message: string }
+  | { status: 'unavailable'; message: string };
 
 interface PurchaseModalProps {
   isOpen: boolean;
@@ -42,6 +53,7 @@ interface PurchaseModalProps {
   onConfirmPurchase: (params: {
     gameUserId: string;
     gameServerId?: string;
+    playerName?: string;
     quantity: number;
     saveIdChecked: boolean;
   }) => Promise<void> | void;
@@ -75,17 +87,137 @@ export function PurchaseModal({
   const [saveIdChecked, setSaveIdChecked] = useState(true);
   const [confirmedChecked, setConfirmedChecked] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [lookupState, setLookupState] = useState<LookupState>({ status: 'idle' });
+  const [lookupNonce, setLookupNonce] = useState(0);
+  const manualLookupImmediateRef = useRef(false);
+
+  const inputConfig = useMemo(() => resolveGameInputConfig(game), [game]);
 
   useEffect(() => {
     if (isOpen && game) {
-      setGameUserId(savedId?.userId || '');
-      setGameServerId(savedId?.serverId || '');
+      const resolved = resolveGameInputConfig(game);
+      setGameUserId(resolved.showPrimaryInput ? savedId?.userId || '' : '');
+      setGameServerId(
+        resolved.showServerInput
+          ? savedId?.serverId ||
+              (resolved.inputMode === 'server_only' ? savedId?.userId || '' : '')
+          : '',
+      );
       setQuantity(1);
       setSaveIdChecked(true);
       setConfirmedChecked(false);
       setIsSubmitting(false);
+      setLookupState({ status: 'idle' });
+      manualLookupImmediateRef.current = false;
     }
   }, [isOpen, game, savedId]);
+
+  const trimmedUserId = gameUserId.trim();
+  const trimmedServerId = gameServerId.trim();
+
+  const isLookupReady = useMemo(() => {
+    if (!inputConfig.supportsLookup) return false;
+    if (inputConfig.showPrimaryInput && inputConfig.showServerInput) {
+      return trimmedUserId.length >= 2 && trimmedServerId.length >= 1;
+    }
+    if (inputConfig.showPrimaryInput) {
+      return trimmedUserId.length >= 2;
+    }
+    if (inputConfig.showServerInput) {
+      return trimmedServerId.length >= 1;
+    }
+    return false;
+  }, [inputConfig, trimmedUserId, trimmedServerId]);
+
+  useEffect(() => {
+    if (!isOpen || !game || !inputConfig.supportsLookup || !isLookupReady) {
+      return;
+    }
+
+    const immediate = manualLookupImmediateRef.current;
+    manualLookupImmediateRef.current = false;
+    const delayMs = immediate ? 0 : 500;
+    const controller = new AbortController();
+
+    const timer = window.setTimeout(() => {
+      setLookupState({ status: 'loading' });
+      void fetch('/api/player-lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gameCode: inputConfig.lookupCode,
+          userId:
+            inputConfig.inputMode === 'server_only'
+              ? trimmedServerId
+              : trimmedUserId,
+          serverId: inputConfig.showServerInput ? trimmedServerId : '',
+          region: server,
+        }),
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            found?: boolean;
+            playerName?: string;
+            unavailable?: boolean;
+            message?: string;
+          };
+          if (controller.signal.aborted) return;
+
+          if (data.found && typeof data.playerName === 'string' && data.playerName.trim()) {
+            setLookupState({
+              status: 'found',
+              playerName: data.playerName.trim(),
+            });
+            return;
+          }
+
+          if (data.unavailable || !res.ok) {
+            setLookupState({
+              status: 'unavailable',
+              message:
+                data.message ||
+                'Live nickname check is currently unavailable. Please double-check your ID and proceed.',
+            });
+            return;
+          }
+
+          setLookupState({
+            status: 'not_found',
+            message:
+              data.message ||
+              'Player not found. Please double-check your entered ID.',
+          });
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          setLookupState({
+            status: 'unavailable',
+            message:
+              'Unable to check nickname right now. You can still submit your order normally.',
+          });
+        });
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    isOpen,
+    game,
+    server,
+    inputConfig.supportsLookup,
+    inputConfig.lookupCode,
+    inputConfig.inputMode,
+    inputConfig.showServerInput,
+    isLookupReady,
+    trimmedUserId,
+    trimmedServerId,
+    lookupNonce,
+  ]);
 
   if (!isOpen || !game || !pkg) return null;
 
@@ -98,16 +230,34 @@ export function PurchaseModal({
   const isSufficient = (Number(walletBalance) || 0) >= totalMmk;
   const vipPreset = vipTier ? getVipColorPreset(vipTier.badgeColor) : null;
 
+  const handleManualLookup = () => {
+    if (inputConfig.showPrimaryInput && !trimmedUserId) {
+      onNotify(`${inputConfig.primaryLabel} ကို အရင်ထည့်သွင်းပါ။`, 'warn');
+      return;
+    }
+    if (inputConfig.showServerInput && !trimmedServerId) {
+      onNotify(`${inputConfig.serverLabel} ကို အရင်ထည့်သွင်းပါ။`, 'warn');
+      return;
+    }
+    manualLookupImmediateRef.current = true;
+    setLookupNonce((n) => n + 1);
+  };
+
   const handleSaveIdNow = () => {
-    if (!gameUserId.trim()) {
-      onNotify(`${game.idLabel || 'Player ID'} ကို အရင်ထည့်သွင်းပါ။`, 'warn');
+    if (!inputConfig.hasAnyInput) return;
+    if (inputConfig.showPrimaryInput && !trimmedUserId) {
+      onNotify(`${inputConfig.primaryLabel} ကို အရင်ထည့်သွင်းပါ။`, 'warn');
       return;
     }
-    if (game.hasServerId && !gameServerId.trim()) {
-      onNotify(`${game.serverIdLabel || 'Server ID'} ကို ထည့်သွင်းပါ။`, 'warn');
+    if (inputConfig.showServerInput && !trimmedServerId) {
+      onNotify(`${inputConfig.serverLabel} ကို ထည့်သွင်းပါ။`, 'warn');
       return;
     }
-    onSaveId(game.id, gameUserId.trim(), game.hasServerId ? gameServerId.trim() : undefined);
+    onSaveId(
+      game.id,
+      inputConfig.inputMode === 'server_only' ? trimmedServerId : trimmedUserId,
+      inputConfig.showServerInput ? trimmedServerId : undefined,
+    );
     onNotify('Game ID ကို Save မှတ်သားပြီးပါပြီ။', 'success');
   };
 
@@ -125,12 +275,12 @@ export function PurchaseModal({
       onNotify(formatAccountBannedMessage(banStatus?.reason), 'error');
       return;
     }
-    if (!gameUserId.trim()) {
-      onNotify(`${game.idLabel} ကို ဖြည့်သွင်းပေးပါ။`, 'warn');
+    if (inputConfig.showPrimaryInput && !trimmedUserId) {
+      onNotify(`${inputConfig.primaryLabel} ကို ဖြည့်သွင်းပေးပါ။`, 'warn');
       return;
     }
-    if (game.hasServerId && !gameServerId.trim()) {
-      onNotify(`${game.serverIdLabel || 'Server ID'} ကို ဖြည့်သွင်းပေးပါ။`, 'warn');
+    if (inputConfig.showServerInput && !trimmedServerId) {
+      onNotify(`${inputConfig.serverLabel} ကို ဖြည့်သွင်းပေးပါ။`, 'warn');
       return;
     }
     if (!confirmedChecked) {
@@ -142,13 +292,21 @@ export function PurchaseModal({
       return;
     }
 
+    const submittedUserId = !inputConfig.hasAnyInput
+      ? 'No ID Required'
+      : inputConfig.inputMode === 'server_only'
+        ? trimmedServerId
+        : trimmedUserId;
+
     setIsSubmitting(true);
     try {
       await onConfirmPurchase({
-        gameUserId: gameUserId.trim(),
-        gameServerId: game.hasServerId ? gameServerId.trim() : undefined,
+        gameUserId: submittedUserId,
+        gameServerId: inputConfig.showServerInput ? trimmedServerId : undefined,
+        playerName:
+          lookupState.status === 'found' ? lookupState.playerName : undefined,
         quantity,
-        saveIdChecked,
+        saveIdChecked: inputConfig.hasAnyInput ? saveIdChecked : false,
       });
     } finally {
       setIsSubmitting(false);
@@ -251,64 +409,138 @@ export function PurchaseModal({
             </div>
           </div>
 
-          {/* Game ID & Server ID Inputs */}
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[var(--ink-main)]">
-                Player Account Details
-              </span>
-              <button
-                type="button"
-                onClick={handleSaveIdNow}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-pill)] text-[var(--bg-pill-ink)] text-[11px] font-bold hover:brightness-95 cursor-pointer transition-colors"
-              >
-                <BookmarkCheck className="w-3.5 h-3.5" />
-                <span>Save ID</span>
-              </button>
+          {/* Dynamic Account Input Section */}
+          {!inputConfig.hasAnyInput ? (
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 space-y-1.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--ink-main)]">
+                <ShieldCheck className="w-4 h-4 text-[#15803d] shrink-0" />
+                <span>No Game ID Required — Direct / Voucher Top-Up</span>
+              </div>
+              <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                ဤပစ္စည်းအတွက် Game ID သို့မဟုတ် Server ID ထည့်သွင်းရန် မလိုအပ်ပါ။ Pack ကို စစ်ဆေးပြီး တိုက်ရိုက်ဝယ်ယူနိုင်ပါသည်။
+              </p>
             </div>
-
-            <div className={`grid gap-2.5 ${game.hasServerId ? 'grid-cols-2' : 'grid-cols-1'}`}>
-              <div>
-                <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
-                  {game.idLabel}
-                </label>
-                <input
-                  type="text"
-                  value={gameUserId}
-                  onChange={(e) => setGameUserId(e.target.value)}
-                  placeholder={game.idPlaceholder}
-                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] font-mono-num text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
-                />
+          ) : (
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[var(--ink-main)]">
+                  Player Account Details
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {inputConfig.supportsLookup && (
+                    <button
+                      type="button"
+                      onClick={handleManualLookup}
+                      disabled={lookupState.status === 'loading'}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-strong)] text-[var(--ink-main)] text-[11px] font-bold hover:border-[var(--theme-accent-text)] disabled:opacity-60 cursor-pointer transition-colors"
+                    >
+                      {lookupState.status === 'loading' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Search className="w-3 h-3 text-[var(--theme-accent-text)]" />
+                      )}
+                      <span>Check</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveIdNow}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-pill)] text-[var(--bg-pill-ink)] text-[11px] font-bold hover:brightness-95 cursor-pointer transition-colors"
+                  >
+                    <BookmarkCheck className="w-3.5 h-3.5" />
+                    <span>Save ID</span>
+                  </button>
+                </div>
               </div>
 
-              {game.hasServerId && (
-                <div>
-                  <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
-                    {game.serverIdLabel || 'Server ID'}
-                  </label>
-                  <input
-                    type="text"
-                    value={gameServerId}
-                    onChange={(e) => setGameServerId(e.target.value)}
-                    placeholder={game.serverIdPlaceholder || 'Server'}
-                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] font-mono-num text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
-                  />
+              <div
+                className={`grid gap-2.5 ${
+                  inputConfig.showPrimaryInput && inputConfig.showServerInput
+                    ? 'grid-cols-2'
+                    : 'grid-cols-1'
+                }`}
+              >
+                {inputConfig.showPrimaryInput && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
+                      {inputConfig.primaryLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={gameUserId}
+                      onChange={(e) => {
+                        setGameUserId(e.target.value);
+                        setLookupState({ status: 'idle' });
+                      }}
+                      placeholder={inputConfig.primaryPlaceholder}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] font-mono-num text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                    />
+                  </div>
+                )}
+
+                {inputConfig.showServerInput && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
+                      {inputConfig.serverLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={gameServerId}
+                      onChange={(e) => {
+                        setGameServerId(e.target.value);
+                        setLookupState({ status: 'idle' });
+                      }}
+                      placeholder={inputConfig.serverPlaceholder}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] font-mono-num text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Live Player Name Lookup Status */}
+              {inputConfig.supportsLookup && lookupState.status === 'loading' && (
+                <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--ink-muted)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--theme-accent-text)] shrink-0" />
+                  <span>Checking player name...</span>
                 </div>
               )}
-            </div>
 
-            <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={saveIdChecked}
-                onChange={(e) => setSaveIdChecked(e.target.checked)}
-                className="w-4 h-4 accent-[#d97706] rounded"
-              />
-              <span className="text-[11px] text-[var(--ink-muted)]">
-                နောက်တစ်ကြိမ်အတွက် Save ID မှတ်ထားမည်
-              </span>
-            </label>
-          </div>
+              {inputConfig.supportsLookup && lookupState.status === 'found' && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center gap-2 text-xs text-[#15803d]">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    Player Name:{' '}
+                    <span className="font-extrabold">{lookupState.playerName}</span>
+                  </span>
+                </div>
+              )}
+
+              {inputConfig.supportsLookup && lookupState.status === 'not_found' && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-start gap-2 text-[11px] text-[#92400e]">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#d97706]" />
+                  <span>{lookupState.message}</span>
+                </div>
+              )}
+
+              {inputConfig.supportsLookup && lookupState.status === 'unavailable' && (
+                <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2 text-[10px] text-[var(--ink-muted)] leading-relaxed">
+                  {lookupState.message}
+                </div>
+              )}
+
+              <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={saveIdChecked}
+                  onChange={(e) => setSaveIdChecked(e.target.checked)}
+                  className="w-4 h-4 accent-[#d97706] rounded"
+                />
+                <span className="text-[11px] text-[var(--ink-muted)]">
+                  နောက်တစ်ကြိမ်အတွက် Save ID မှတ်ထားမည်
+                </span>
+              </label>
+            </div>
+          )}
 
           {/* Quantity Selector */}
           <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 flex items-center justify-between">
@@ -446,8 +678,13 @@ export function PurchaseModal({
               className="mt-0.5 w-4 h-4 accent-[#d97706] rounded shrink-0"
             />
             <span className="text-[11px] text-[var(--ink-main)] leading-snug">
-              Game ID, Server ID နှင့် ရွေးချယ်ထားသော Pack မှန်ကန်ကြောင်း
-              အတည်ပြုပါသည်။
+              {!inputConfig.hasAnyInput
+                ? 'ရွေးချယ်ထားသော Pack နှင့် အချက်အလက်များ မှန်ကန်ကြောင်း အတည်ပြုပါသည်။'
+                : inputConfig.showPrimaryInput && inputConfig.showServerInput
+                  ? `${inputConfig.primaryLabel}, ${inputConfig.serverLabel} နှင့် ရွေးချယ်ထားသော Pack မှန်ကန်ကြောင်း အတည်ပြုပါသည်။`
+                  : inputConfig.showServerInput
+                    ? `${inputConfig.serverLabel} နှင့် ရွေးချယ်ထားသော Pack မှန်ကန်ကြောင်း အတည်ပြုပါသည်။`
+                    : `${inputConfig.primaryLabel} နှင့် ရွေးချယ်ထားသော Pack မှန်ကန်ကြောင်း အတည်ပြုပါသည်။`}
             </span>
           </label>
 

@@ -2,6 +2,8 @@ import type {
   BannedUserRecord,
   CustomerWalletRecord,
   GameItem,
+  MainBannerSettings,
+  NewsEventItem,
   OrderRecord,
   OrderStatus,
   PaymentAccount,
@@ -28,6 +30,10 @@ import { DEFAULT_WARNING_REASON, normalizeWarningLevel } from '../utils/warning'
 import { hashSecret, sanitizeMediaUrl } from '../utils/crypto';
 import { compressImageToBlob } from '../utils/imageHelper';
 import { deriveUserIdFromPhone, normalizePhone } from '../utils/phone';
+import {
+  resolveMainBannerSettings,
+  sanitizeNewsEvents,
+} from '../utils/newsAndBanner';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -36,6 +42,7 @@ import {
   supabase,
   uploadReceiptToStorage,
 } from './supabaseClient';
+import { captureAppError } from '../utils/errorCapture';
 
 export { deriveUserIdFromPhone, normalizePhone };
 
@@ -53,6 +60,8 @@ interface DbOrderRow {
   server_region: string;
   game_id_value: string;
   server_id_value: string | null;
+  player_name?: string | null;
+  receipt_url?: string | null;
   quantity: number;
   unit_amount: number;
   original_amount?: number | null;
@@ -191,6 +200,23 @@ function normalizeServer(raw: string | null | undefined): ServerRegion {
   return raw === 'Myanmar' ? 'Myanmar' : 'Global';
 }
 
+function extractOrderPlayerName(
+  row: Pick<DbOrderRow, 'player_name' | 'receipt_url'>,
+): string | undefined {
+  if (typeof row.player_name === 'string' && row.player_name.trim()) {
+    return row.player_name.trim();
+  }
+  if (typeof row.receipt_url === 'string' && row.receipt_url.startsWith('ign:')) {
+    try {
+      const decoded = decodeURIComponent(row.receipt_url.slice(4)).trim();
+      return decoded || undefined;
+    } catch {
+      return row.receipt_url.slice(4).trim() || undefined;
+    }
+  }
+  return undefined;
+}
+
 export function mapOrderRowToRecord(row: DbOrderRow): OrderRecord {
   const baseStatus = normalizeStatus(row.status);
   const effectiveStatus: OrderStatus =
@@ -228,6 +254,7 @@ export function mapOrderRowToRecord(row: DbOrderRow): OrderRecord {
     totalPriceMmk: Number(row.total_amount) || 0,
     gameUserId: row.game_id_value || '',
     gameServerId: row.server_id_value || undefined,
+    playerName: extractOrderPlayerName(row),
     status: effectiveStatus,
     adminNote: row.admin_note || undefined,
     createdAt: formatDbTimestamp(row.created_at),
@@ -865,6 +892,36 @@ export async function fetchCloudSnapshot(
       spinWheel = resolveSpinWheelSettings(rawSupportObj.spinWheelFallback);
     }
 
+    const rawGiveawaysObj =
+      s.giveaways && typeof s.giveaways === 'object' && !Array.isArray(s.giveaways)
+        ? (s.giveaways as Record<string, unknown>)
+        : undefined;
+
+    let mainBanner: MainBannerSettings | undefined;
+    const rawMainBanner =
+      rawGiveawaysObj?.mainBanner &&
+      typeof rawGiveawaysObj.mainBanner === 'object' &&
+      !Array.isArray(rawGiveawaysObj.mainBanner)
+        ? rawGiveawaysObj.mainBanner
+        : rawSupportObj?.mainBannerFallback &&
+            typeof rawSupportObj.mainBannerFallback === 'object' &&
+            !Array.isArray(rawSupportObj.mainBannerFallback)
+          ? rawSupportObj.mainBannerFallback
+          : undefined;
+    if (rawMainBanner) {
+      mainBanner = resolveMainBannerSettings(rawMainBanner);
+    }
+
+    let newsEvents: NewsEventItem[] | undefined;
+    const rawNewsEvents = Array.isArray(rawGiveawaysObj?.newsEvents)
+      ? rawGiveawaysObj.newsEvents
+      : Array.isArray(rawSupportObj?.newsEventsFallback)
+        ? rawSupportObj.newsEventsFallback
+        : undefined;
+    if (rawNewsEvents !== undefined) {
+      newsEvents = sanitizeNewsEvents(rawNewsEvents);
+    }
+
     shopSettings = {
       shopName: s.shop_name || undefined,
       shopTagline: s.shop_tagline || undefined,
@@ -875,6 +932,8 @@ export async function fetchCloudSnapshot(
       supportContact: rawSupport,
       vipLevels,
       spinWheel,
+      mainBanner,
+      newsEvents,
     };
     if (Array.isArray(s.custom_items) && s.custom_items.length > 0) {
       games = s.custom_items
@@ -885,6 +944,16 @@ export async function fetchCloudSnapshot(
           shortTitle: g.shortTitle || g.title || 'Game',
           subtitle: g.subtitle || '',
           currencyName: g.currencyName || 'Coins',
+          sectionHeadings: Array.isArray(g.sectionHeadings)
+            ? Array.from(
+                new Set(
+                  g.sectionHeadings
+                    .filter((h): h is string => typeof h === 'string')
+                    .map((h) => h.trim())
+                    .filter(Boolean),
+                ),
+              )
+            : undefined,
           packages: {
             Global: Array.isArray(g.packages?.Global) ? g.packages.Global : [],
             Myanmar: Array.isArray(g.packages?.Myanmar) ? g.packages.Myanmar : [],
@@ -1489,6 +1558,313 @@ export async function signInWithPhonePassword(params: {
   };
 }
 
+export const RESET_ACCOUNT_MISMATCH_ERROR =
+  'ထည့်သွင်းထားသော ဖုန်းနံပါတ်နှင့် Gmail အကောင့် ကိုက်ညီသော အကောင့်မတွေ့ရှိပါ။';
+
+async function syncPasswordHashToCloud(params: {
+  accessToken?: string;
+  phone: string;
+  passwordHash: string;
+}): Promise<void> {
+  if (params.accessToken) {
+    try {
+      await fetch('/api/customer/password-action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.accessToken}`,
+        },
+        body: JSON.stringify({
+          action: 'sync_password_hash',
+          phone: params.phone,
+          passwordHash: params.passwordHash,
+        }),
+      });
+    } catch {
+      // Fallback below
+    }
+  }
+
+  if (supabase) {
+    try {
+      await supabase
+        .from('users_activity')
+        .update({
+          password_hash: params.passwordHash,
+          last_login_at: new Date().toISOString(),
+        })
+        .eq('phone_number', params.phone);
+    } catch {
+      // Non-fatal if RLS blocks direct update
+    }
+  }
+}
+
+export async function sendPasswordResetOtp(params: {
+  phone: string;
+  email: string;
+}): Promise<void> {
+  if (!isSupabaseConfigured || !supabase) {
+    throw new Error(
+      'စကားဝှက်ပြန်လည်သတ်မှတ်ရန် Supabase Auth ချိတ်ဆက်ထားရန် လိုအပ်ပါသည်။',
+    );
+  }
+
+  const normalizedPhone = normalizePhone(params.phone);
+  const cleanEmail = params.email.trim().toLowerCase();
+
+  if (!/^09\d{7,10}$/.test(normalizedPhone)) {
+    throw new Error('09 ဖြင့်စသော ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်သွင်းပါ။');
+  }
+  if (!/^[^\s@]+@gmail\.com$/i.test(cleanEmail) || cleanEmail.length < 11) {
+    throw new Error('@gmail.com အကောင့် မှန်ကန်စွာ ထည့်သွင်းပါ။');
+  }
+
+  const userId = deriveUserIdFromPhone(normalizedPhone);
+  const activeBan = await checkCloudBanStatus({
+    userId,
+    phone: normalizedPhone,
+    email: cleanEmail,
+  });
+  if (activeBan) {
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
+  let serverVerified = false;
+  try {
+    const resp = await fetch('/api/customer/password-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'verify_reset_target',
+        phone: normalizedPhone,
+        email: cleanEmail,
+      }),
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      matched?: boolean;
+      serviceRoleConfigured?: boolean;
+      error?: string;
+    };
+
+    if (resp.ok && json.ok && json.matched) {
+      serverVerified = true;
+    } else if (resp.status === 400 || resp.status === 403 || resp.status === 404) {
+      throw new Error(json.error || RESET_ACCOUNT_MISMATCH_ERROR);
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message &&
+      (err.message === RESET_ACCOUNT_MISMATCH_ERROR ||
+        err.message.includes('Banned') ||
+        err.message.includes('ဖုန်းနံပါတ်'))
+    ) {
+      throw err;
+    }
+    // Fall back to client RPC/table lookup if server route/service_role is unavailable
+  }
+
+  if (!serverVerified) {
+    const resolved = await resolveEmailAndNameByPhone(normalizedPhone);
+    if (!resolved?.email || resolved.email.toLowerCase() !== cleanEmail) {
+      throw new Error(RESET_ACCOUNT_MISMATCH_ERROR);
+    }
+  }
+
+  const { error } = await supabase.auth.signInWithOtp({
+    email: cleanEmail,
+    options: {
+      shouldCreateUser: false,
+    },
+  });
+
+  if (error) {
+    const lower = error.message?.toLowerCase() || '';
+    if (lower.includes('signups not allowed')) {
+      throw new Error(RESET_ACCOUNT_MISMATCH_ERROR);
+    }
+    throw new Error(
+      formatSupabaseAuthError(
+        error,
+        'Reset OTP Code ပေးပို့ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+      ),
+    );
+  }
+}
+
+export async function completePasswordResetWithOtp(params: {
+  phone: string;
+  email: string;
+  token: string;
+  newPassword: string;
+}): Promise<void> {
+  if (!isSupabaseConfigured || !supabase) {
+    throw new Error(
+      'စကားဝှက်ပြန်လည်သတ်မှတ်ရန် Supabase Auth ချိတ်ဆက်ထားရန် လိုအပ်ပါသည်။',
+    );
+  }
+
+  const normalizedPhone = normalizePhone(params.phone);
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanToken = params.token.trim();
+  const cleanPassword = params.newPassword;
+
+  if (!/^09\d{7,10}$/.test(normalizedPhone)) {
+    throw new Error('09 ဖြင့်စသော ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်သွင်းပါ။');
+  }
+  if (!/^\d{6}$/.test(cleanToken)) {
+    throw new Error('6-digit OTP Code (ဂဏန်း ၆ လုံး) အပြည့်အစုံ ထည့်သွင်းပါ။');
+  }
+  if (cleanPassword.trim().length < 6) {
+    throw new Error('စကားဝှက်အသစ်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်။');
+  }
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: cleanEmail,
+    token: cleanToken,
+    type: 'email',
+  });
+
+  if (error || !data?.user) {
+    throw new Error(
+      formatSupabaseAuthError(error, 'OTP Code စစ်ဆေးရာတွင် အမှားဖြစ်ပေါ်ပါသည်။'),
+    );
+  }
+
+  const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+  const metaPhone = normalizePhone(
+    meta.normalized_phone ?? meta.phone_number ?? data.user.phone ?? '',
+  );
+  const authEmail = (data.user.email || '').trim().toLowerCase();
+
+  if (authEmail !== cleanEmail || (metaPhone && metaPhone !== normalizedPhone)) {
+    await supabase.auth.signOut().catch(() => {});
+    throw new Error(RESET_ACCOUNT_MISMATCH_ERROR);
+  }
+
+  const activeBan = await checkCloudBanStatus({
+    userId: deriveUserIdFromPhone(normalizedPhone),
+    phone: normalizedPhone,
+    email: cleanEmail,
+  });
+  if (activeBan) {
+    await supabase.auth.signOut().catch(() => {});
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
+  const { error: updateErr } = await supabase.auth.updateUser({
+    password: cleanPassword,
+  });
+
+  if (updateErr) {
+    const lower = updateErr.message?.toLowerCase() || '';
+    if (lower.includes('different from the old password')) {
+      await supabase.auth.signOut().catch(() => {});
+      throw new Error('စကားဝှက်အသစ်သည် ယခင်စကားဝှက်ဟောင်းနှင့် မတူညီအောင် ရွေးချယ်ပါ။');
+    }
+    await supabase.auth.signOut().catch(() => {});
+    throw new Error(
+      formatSupabaseAuthError(
+        updateErr,
+        'စကားဝှက်အသစ် သတ်မှတ်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+      ),
+    );
+  }
+
+  const passwordHash = await hashSecret(cleanPassword);
+  await syncPasswordHashToCloud({
+    accessToken: data.session?.access_token,
+    phone: normalizedPhone,
+    passwordHash,
+  });
+
+  // Sign out cleanly so customer signs in using their newly set password
+  await supabase.auth.signOut().catch(() => {});
+}
+
+export async function changeAccountPassword(params: {
+  email?: string;
+  phone: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<void> {
+  if (!isSupabaseConfigured || !supabase) {
+    throw new Error(
+      'စကားဝှက်ပြောင်းရန် Supabase Auth ချိတ်ဆက်ထားရန် လိုအပ်ပါသည်။',
+    );
+  }
+
+  const normalizedPhone = normalizePhone(params.phone);
+  const currentPassword = params.currentPassword;
+  const newPassword = params.newPassword;
+
+  if (!currentPassword) {
+    throw new Error('လက်ရှိ Password ကို ထည့်သွင်းပါ။');
+  }
+  if (newPassword.trim().length < 6) {
+    throw new Error('စကားဝှက်အသစ်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်။');
+  }
+  if (currentPassword === newPassword) {
+    throw new Error('စကားဝှက်အသစ်သည် ယခင်စကားဝှက်ဟောင်းနှင့် မတူညီအောင် ရွေးချယ်ပါ။');
+  }
+
+  let cleanEmail = (params.email || '').trim().toLowerCase();
+  if (!cleanEmail && normalizedPhone) {
+    const resolved = await resolveEmailAndNameByPhone(normalizedPhone);
+    cleanEmail = resolved?.email?.trim().toLowerCase() || '';
+  }
+
+  if (!cleanEmail) {
+    throw new Error('အကောင့် Gmail အချက်အလက် မတွေ့ရှိပါ။');
+  }
+
+  // Re-authenticate to verify current password
+  const { data: verifyData, error: verifyErr } =
+    await supabase.auth.signInWithPassword({
+      email: cleanEmail,
+      password: currentPassword,
+    });
+
+  if (verifyErr || !verifyData?.user) {
+    const lower = verifyErr?.message?.toLowerCase() || '';
+    if (lower.includes('rate limit') || lower.includes('too many requests')) {
+      throw new Error(
+        formatSupabaseAuthError(
+          verifyErr,
+          'လက်ရှိ Password မှားယွင်းနေပါသည်။',
+        ),
+      );
+    }
+    throw new Error('လက်ရှိ Password (Current Password) မှားယွင်းနေပါသည်။');
+  }
+
+  const { error: updateErr } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+
+  if (updateErr) {
+    const lower = updateErr.message?.toLowerCase() || '';
+    if (lower.includes('different from the old password')) {
+      throw new Error('စကားဝှက်အသစ်သည် ယခင်စကားဝှက်ဟောင်းနှင့် မတူညီအောင် ရွေးချယ်ပါ။');
+    }
+    throw new Error(
+      formatSupabaseAuthError(
+        updateErr,
+        'စကားဝှက်ပြောင်းလဲရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+      ),
+    );
+  }
+
+  const passwordHash = await hashSecret(newPassword);
+  await syncPasswordHashToCloud({
+    accessToken: verifyData.session?.access_token,
+    phone: normalizedPhone,
+    passwordHash,
+  });
+}
+
 export async function syncShopSettingsToCloud(params: {
   shopSettings: ShopSettings;
   games: GameItem[];
@@ -1512,10 +1888,11 @@ export async function syncShopSettingsToCloud(params: {
   };
 
   let existingSupportObj: Record<string, unknown> = {};
+  let existingGiveawaysObj: Record<string, unknown> = {};
   try {
     const { data: existingRow } = await supabase
       .from('shop_settings')
-      .select('support_contact')
+      .select('support_contact, giveaways')
       .eq('id', 'default')
       .maybeSingle();
     if (
@@ -1524,6 +1901,13 @@ export async function syncShopSettingsToCloud(params: {
       !Array.isArray(existingRow.support_contact)
     ) {
       existingSupportObj = existingRow.support_contact as Record<string, unknown>;
+    }
+    if (
+      existingRow?.giveaways &&
+      typeof existingRow.giveaways === 'object' &&
+      !Array.isArray(existingRow.giveaways)
+    ) {
+      existingGiveawaysObj = existingRow.giveaways as Record<string, unknown>;
     }
   } catch {
     // Non-fatal
@@ -1535,6 +1919,30 @@ export async function syncShopSettingsToCloud(params: {
   const spinWheelPayload = params.shopSettings.spinWheel
     ? resolveSpinWheelSettings(params.shopSettings.spinWheel)
     : undefined;
+  const mainBannerPayload = params.shopSettings.mainBanner
+    ? resolveMainBannerSettings(params.shopSettings.mainBanner)
+    : existingSupportObj.mainBannerFallback
+      ? resolveMainBannerSettings(existingSupportObj.mainBannerFallback)
+      : existingGiveawaysObj.mainBanner
+        ? resolveMainBannerSettings(existingGiveawaysObj.mainBanner)
+        : undefined;
+  const newsEventsPayload =
+    params.shopSettings.newsEvents !== undefined
+      ? sanitizeNewsEvents(params.shopSettings.newsEvents)
+      : Array.isArray(existingSupportObj.newsEventsFallback)
+        ? sanitizeNewsEvents(existingSupportObj.newsEventsFallback)
+        : Array.isArray(existingGiveawaysObj.newsEvents)
+          ? sanitizeNewsEvents(existingGiveawaysObj.newsEvents)
+          : undefined;
+
+  const giveawaysPayload =
+    mainBannerPayload !== undefined || newsEventsPayload !== undefined
+      ? {
+          ...existingGiveawaysObj,
+          ...(mainBannerPayload !== undefined ? { mainBanner: mainBannerPayload } : {}),
+          ...(newsEventsPayload !== undefined ? { newsEvents: newsEventsPayload } : {}),
+        }
+      : undefined;
 
   const supportWithFallback: Record<string, unknown> = {
     ...(existingSupportObj.vipClaimsFallback !== undefined
@@ -1546,11 +1954,14 @@ export async function syncShopSettingsToCloud(params: {
     ...(params.shopSettings.supportContact || {}),
     ...(vipPayload ? { vipLevelsFallback: vipPayload } : {}),
     ...(spinWheelPayload ? { spinWheelFallback: spinWheelPayload } : {}),
+    ...(mainBannerPayload !== undefined ? { mainBannerFallback: mainBannerPayload } : {}),
+    ...(newsEventsPayload !== undefined ? { newsEventsFallback: newsEventsPayload } : {}),
   };
 
   const fullPayload = {
     ...basePayload,
     support_contact: supportWithFallback,
+    ...(giveawaysPayload ? { giveaways: giveawaysPayload } : {}),
     ...(vipPayload ? { vip_levels: vipPayload } : {}),
     ...(spinWheelPayload ? { spin_wheel: spinWheelPayload } : {}),
   };
@@ -1561,9 +1972,16 @@ export async function syncShopSettingsToCloud(params: {
 
   if (
     error &&
-    (error.message?.includes('spin_wheel') || error.message?.includes('vip_levels'))
+    (error.message?.includes('spin_wheel') ||
+      error.message?.includes('vip_levels') ||
+      error.message?.includes('giveaways'))
   ) {
-    const { spin_wheel: _omitSpin, vip_levels: _omitVip, ...compatPayload } = fullPayload;
+    const {
+      spin_wheel: _omitSpin,
+      vip_levels: _omitVip,
+      giveaways: _omitGiveaways,
+      ...compatPayload
+    } = fullPayload;
     const retryCompat = await supabase
       .from('shop_settings')
       .upsert(compatPayload, { onConflict: 'id' });
@@ -1598,6 +2016,27 @@ function isRpcSignatureOrMissingError(message: string | undefined): boolean {
   );
 }
 
+async function persistOrderPlayerNameBestEffort(
+  orderId: string,
+  playerName: string | undefined,
+): Promise<void> {
+  if (!supabase || !playerName) return;
+  try {
+    const res = await supabase
+      .from('orders')
+      .update({ player_name: playerName })
+      .eq('id', orderId);
+    if (res.error && res.error.message?.toLowerCase().includes('player_name')) {
+      await supabase
+        .from('orders')
+        .update({ receipt_url: `ign:${encodeURIComponent(playerName)}` })
+        .eq('id', orderId);
+    }
+  } catch {
+    // Non-fatal; server notify-order handler also persists playerName via service role
+  }
+}
+
 export async function createCloudOrder(params: {
   id: string;
   user: UserAccount | null;
@@ -1615,11 +2054,13 @@ export async function createCloudOrder(params: {
   totalPriceMmk: number;
   gameUserId: string;
   gameServerId?: string;
+  playerName?: string;
 }): Promise<OrderRecord> {
   if (!isSupabaseConfigured || !supabase) {
     throw new Error('Supabase is not configured');
   }
 
+  const cleanPlayerName = params.playerName?.trim() || undefined;
   const activeBan = await checkCloudBanStatus(params.user);
   if (activeBan) {
     throw new Error(formatAccountBannedMessage(activeBan.reason));
@@ -1661,8 +2102,12 @@ export async function createCloudOrder(params: {
     if (!rpcRes.error && rpcRes.data) {
       cachedOrderRpcStrategy = 'full19';
       const mapped = mapOrderRowToRecord(rpcRes.data as DbOrderRow);
+      if (cleanPlayerName && !mapped.playerName) {
+        void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+      }
       return {
         ...mapped,
+        playerName: mapped.playerName ?? cleanPlayerName,
         originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
         discountPercent: mapped.discountPercent ?? params.discountPercent,
         discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
@@ -1708,8 +2153,12 @@ export async function createCloudOrder(params: {
     if (!rpcRes.error && rpcRes.data) {
       cachedOrderRpcStrategy = 'legacy15';
       const mapped = mapOrderRowToRecord(rpcRes.data as DbOrderRow);
+      if (cleanPlayerName && !mapped.playerName) {
+        void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+      }
       return {
         ...mapped,
+        playerName: mapped.playerName ?? cleanPlayerName,
         originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
         discountPercent: mapped.discountPercent ?? params.discountPercent,
         discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
@@ -1835,8 +2284,12 @@ export async function createCloudOrder(params: {
   }
 
   const mapped = mapOrderRowToRecord(inserted as DbOrderRow);
+  if (cleanPlayerName && !mapped.playerName) {
+    void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+  }
   return {
     ...mapped,
+    playerName: mapped.playerName ?? cleanPlayerName,
     originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
     discountPercent: mapped.discountPercent ?? params.discountPercent,
     discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
@@ -2052,10 +2505,20 @@ export async function notifyTelegramRecharge(
     };
 
     if (!res.ok || !data.ok) {
+      const errMsg = data.error || data.reason || `Telegram API HTTP ${res.status}`;
+      if (!data.skipped && res.status !== 403) {
+        captureAppError({
+          source: 'api',
+          action: 'Recharge Telegram Notification',
+          message: errMsg,
+          endpoint: '/api/telegram/notify-recharge',
+          details: `HTTP Status: ${res.status}`,
+        });
+      }
       return {
         ok: false,
         skipped: data.skipped,
-        error: data.error || data.reason || `Telegram API HTTP ${res.status}`,
+        error: errMsg,
       };
     }
 
@@ -2065,6 +2528,12 @@ export async function notifyTelegramRecharge(
       warning: data.warning,
     };
   } catch (err) {
+    captureAppError({
+      source: 'api',
+      action: 'Recharge Telegram Notification',
+      error: err,
+      endpoint: '/api/telegram/notify-recharge',
+    });
     return {
       ok: false,
       error:
@@ -2089,6 +2558,7 @@ export interface TelegramOrderPayload {
   server_region: string;
   game_id_value: string;
   server_id_value?: string | null;
+  player_name?: string | null;
   quantity: number;
   unit_amount: number;
   original_amount?: number | null;
@@ -2125,6 +2595,7 @@ export async function notifyTelegramOrder(
         server_region: payload.server_region,
         game_id_value: payload.game_id_value,
         server_id_value: payload.server_id_value ?? null,
+        player_name: payload.player_name ?? null,
         quantity: payload.quantity,
         unit_amount: payload.unit_amount,
         original_amount: payload.original_amount ?? null,
@@ -2144,15 +2615,31 @@ export async function notifyTelegramOrder(
     };
 
     if (!res.ok || !data.ok) {
+      const errMsg = data.error || data.reason || `Telegram API HTTP ${res.status}`;
+      if (!data.skipped && res.status !== 403) {
+        captureAppError({
+          source: 'api',
+          action: 'Order Telegram Notification',
+          message: errMsg,
+          endpoint: '/api/telegram/notify-order',
+          details: `HTTP Status: ${res.status}`,
+        });
+      }
       return {
         ok: false,
         skipped: data.skipped,
-        error: data.error || data.reason || `Telegram API HTTP ${res.status}`,
+        error: errMsg,
       };
     }
 
     return { ok: true };
   } catch (err) {
+    captureAppError({
+      source: 'api',
+      action: 'Order Telegram Notification',
+      error: err,
+      endpoint: '/api/telegram/notify-order',
+    });
     return {
       ok: false,
       error:
@@ -2784,10 +3271,20 @@ export async function performAdminCloudAction(params: {
     };
 
     if (!res.ok || !data.ok) {
+      const errMsg = data.error || `Admin action error (HTTP ${res.status})`;
+      if (res.status !== 401) {
+        captureAppError({
+          source: 'admin',
+          action: `Admin Action (${params.action})`,
+          message: errMsg,
+          endpoint: '/api/admin/action',
+          details: `HTTP Status: ${res.status}`,
+        });
+      }
       return {
         ok: false,
         serviceRoleConfigured: data.serviceRoleConfigured,
-        error: data.error || `Admin action error (HTTP ${res.status})`,
+        error: errMsg,
       };
     }
 
@@ -2821,6 +3318,12 @@ export async function performAdminCloudAction(params: {
       telegramStatus: data.telegramStatus,
     };
   } catch (err) {
+    captureAppError({
+      source: 'admin',
+      action: `Admin Action (${params.action})`,
+      error: err,
+      endpoint: '/api/admin/action',
+    });
     return {
       ok: false,
       error:

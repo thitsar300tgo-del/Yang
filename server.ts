@@ -3,10 +3,12 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { handlePlayerLookup } from './api/_lib/playerLookup.js';
 import {
   handleAdminAction,
   handleAdminSnapshot,
   handleCustomerHistory,
+  handleCustomerPasswordAction,
   handleHealth,
   handleNotifyOrder,
   handleNotifyRecharge,
@@ -70,6 +72,27 @@ async function bootstrapServer() {
   app.post('/api/customer/history', async (req: Request, res: Response) => {
     const authHeader = req.header('authorization') || '';
     const result = await handleCustomerHistory(authHeader);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.post('/api/customer/password-action', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization') || '';
+    const result = await handleCustomerPasswordAction(authHeader, req.body);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.get('/api/player-lookup', async (req: Request, res: Response) => {
+    const result = await handlePlayerLookup({
+      gameCode: req.query.gameCode ?? req.query.game ?? req.query.lookupCode,
+      userId: req.query.userId ?? req.query.playerId ?? req.query.id,
+      serverId: req.query.serverId ?? req.query.zoneId ?? req.query.server,
+      region: req.query.region,
+    });
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.post('/api/player-lookup', async (req: Request, res: Response) => {
+    const result = await handlePlayerLookup(req.body);
     res.status(result.statusCode).json(result.payload);
   });
 

@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import { ArrowLeft, Crown, Home, Search, ShieldCheck, Zap } from 'lucide-react';
 import { formatMmk } from '../data/catalog';
 import type { GameItem, GamePackage, SavedGameId, ServerRegion, VipTier } from '../types/store';
+import { groupPackagesBySectionHeading } from '../utils/catalogHeadings';
+import { resolveGameInputConfig } from '../utils/gameInput';
 import { calculateVipDiscount, getVipColorPreset } from '../utils/vip';
 import { GameArtwork } from './GameArtwork';
 
@@ -30,17 +32,27 @@ export function GameDetailView({
   const [showQuickSearch, setShowQuickSearch] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
 
+  const inputConfig = useMemo(() => resolveGameInputConfig(game), [game]);
+
+  const savedIdSummary = useMemo(() => {
+    if (!savedId || !inputConfig.hasAnyInput) return '';
+    if (inputConfig.inputMode === 'server_only') {
+      return savedId.serverId || savedId.userId || '';
+    }
+    if (!savedId.userId) return '';
+    if (inputConfig.showServerInput && savedId.serverId) {
+      return `${savedId.userId} (${savedId.serverId})`;
+    }
+    return savedId.userId;
+  }, [savedId, inputConfig]);
+
   const serverPackages = useMemo(
     () => (game?.packages?.[server] || []).filter((p) => p && p.enabled !== false),
     [game?.packages, server],
   );
-  const packsList = useMemo(
-    () => serverPackages.filter((p) => p.category === 'packs'),
-    [serverPackages],
-  );
-  const smallDiamondList = useMemo(
-    () => serverPackages.filter((p) => p.category === 'small_diamond'),
-    [serverPackages],
+  const sectionGroups = useMemo(
+    () => groupPackagesBySectionHeading(serverPackages, game?.sectionHeadings),
+    [game?.sectionHeadings, serverPackages],
   );
 
   const switchableGames = useMemo(
@@ -143,17 +155,22 @@ export function GameDetailView({
           <p className="mt-1 text-xs text-[var(--ink-muted)]">
             {game.currencyName} · ⚡ Instant Delivery · Official Top-Up
           </p>
-          {savedId ? (
+          {!inputConfig.hasAnyInput ? (
+            <p className="mt-1.5 text-[11px] text-[#15803d] font-medium">
+              No ID Required · Package ရွေးချယ်ပြီး ချက်ချင်း ဝယ်ယူနိုင်ပါသည်။
+            </p>
+          ) : savedIdSummary ? (
             <div className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#15803d]">
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               <span className="font-mono-num truncate">
-                Saved ID: {savedId.userId}
-                {savedId.serverId ? ` (${savedId.serverId})` : ''}
+                Saved: {savedIdSummary}
               </span>
             </div>
           ) : (
             <p className="mt-1.5 text-[11px] text-[var(--ink-soft)]">
-              ပစ္စည်းရွေးချယ်ပြီး Game ID ထည့်သွင်းဝယ်ယူနိုင်ပါသည်။
+              ပစ္စည်းရွေးချယ်ပြီး{' '}
+              {inputConfig.showPrimaryInput ? inputConfig.primaryLabel : inputConfig.serverLabel}{' '}
+              ထည့်သွင်းဝယ်ယူနိုင်ပါသည်။
             </p>
           )}
         </div>
@@ -198,17 +215,19 @@ export function GameDetailView({
         </div>
       </div>
 
-      {/* Packs 2-Column Grid */}
-      {packsList.length > 0 && (
-        <section aria-label="Packs">
+      {/* Dynamic Section Headings Grids */}
+      {sectionGroups.map((group) => (
+        <section key={group.heading} aria-label={group.heading}>
           <div className="flex items-baseline justify-between mb-2">
-            <h3 className="text-sm font-bold text-[var(--theme-page-ink)]">Packs</h3>
+            <h3 className="text-sm font-bold text-[var(--theme-page-ink)]">
+              {group.heading}
+            </h3>
             <span className="text-[11px] text-[var(--theme-page-ink-muted)]">
-              {server} Server · {packsList.length} items
+              {server} Server · {group.items.length} items
             </span>
           </div>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
-            {packsList.map((pkg) => (
+            {group.items.map((pkg) => (
               <PackageCard
                 key={pkg.id}
                 pkg={pkg}
@@ -218,31 +237,10 @@ export function GameDetailView({
             ))}
           </div>
         </section>
-      )}
+      ))}
 
-      {/* Small Diamond 2-Column Grid */}
-      {smallDiamondList.length > 0 && (
-        <section aria-label="Small Diamond">
-          <div className="flex items-baseline justify-between mb-2">
-            <h3 className="text-sm font-bold text-[var(--theme-page-ink)]">Small Diamond</h3>
-            <span className="text-[11px] text-[var(--theme-page-ink-muted)]">
-              Quick Top-Up · {smallDiamondList.length} items
-            </span>
-          </div>
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
-            {smallDiamondList.map((pkg) => (
-              <PackageCard
-                key={pkg.id}
-                pkg={pkg}
-                vipTier={vipTier}
-                onClick={() => onSelectPackage(pkg, server)}
-              />
-            ))}
-          </div>
-        </section>
-      )}
       {/* Empty state if no active packages */}
-      {packsList.length === 0 && smallDiamondList.length === 0 && (
+      {sectionGroups.length === 0 && (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-6 text-center text-xs text-[var(--ink-muted)]">
           {server} Server အတွက် Package များ မရှိသေးပါ။
         </div>
