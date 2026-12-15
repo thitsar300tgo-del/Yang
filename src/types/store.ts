@@ -119,12 +119,23 @@ export interface SpinWheelSettings {
   segments: SpinWheelSegment[];
 }
 
+export interface MainBannerCard {
+  id: string;
+  enabled: boolean;
+  badgeText: string;
+  title: string;
+  announcementText: string;
+  imageUrl?: string;
+}
+
 export interface MainBannerSettings {
   enabled: boolean;
   badgeText: string;
   title: string;
   announcementText: string;
   imageUrl?: string;
+  slideIntervalSeconds?: number;
+  cards?: MainBannerCard[];
 }
 
 export interface ShopSettings {
@@ -217,6 +228,7 @@ export interface PaymentAccount {
   brandBg: string;
   brandText: string;
   guideSteps: string[];
+  logoUrl?: string;
   enabled?: boolean;
   isCustom?: boolean;
 }

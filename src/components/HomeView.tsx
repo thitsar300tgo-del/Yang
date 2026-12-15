@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronRight,
@@ -41,11 +41,26 @@ export function HomeView({
   const [searchQuery, setSearchQuery] = useState('');
   const [slideIndex, setSlideIndex] = useState(0);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
-  const [mainBannerImgFailed, setMainBannerImgFailed] = useState(false);
+  const [mainBannerIndex, setMainBannerIndex] = useState(0);
+  const [failedMainBannerIds, setFailedMainBannerIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [isMainBannerPaused, setIsMainBannerPaused] = useState(false);
+  const [dragOffsetPx, setDragOffsetPx] = useState(0);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const safePromoSlides = Array.isArray(promoSlides) ? promoSlides : [];
   const safeGames = Array.isArray(games) ? games : [];
   const mainBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
+
+  const visibleMainCards = useMemo(
+    () => (mainBanner.cards || []).filter((card) => card && card.enabled !== false),
+    [mainBanner.cards],
+  );
+  const mainBannerIntervalMs =
+    Math.max(1, Number(mainBanner.slideIntervalSeconds) || 5) * 1000;
+  const safeMainBannerIndex =
+    visibleMainCards.length > 0 ? mainBannerIndex % visibleMainCards.length : 0;
 
   const safeSlideIndex =
     safePromoSlides.length > 0 ? slideIndex % safePromoSlides.length : 0;
@@ -56,8 +71,28 @@ export function HomeView({
   }, [activeSlide?.image]);
 
   useEffect(() => {
-    setMainBannerImgFailed(false);
-  }, [mainBanner.imageUrl]);
+    setFailedMainBannerIds({});
+    setMainBannerIndex(0);
+  }, [visibleMainCards.length]);
+
+  useEffect(() => {
+    if (
+      !mainBanner.enabled ||
+      visibleMainCards.length <= 1 ||
+      isMainBannerPaused
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setMainBannerIndex((prev) => (prev + 1) % visibleMainCards.length);
+    }, mainBannerIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [
+    mainBanner.enabled,
+    visibleMainCards.length,
+    mainBannerIntervalMs,
+    isMainBannerPaused,
+  ]);
 
   useEffect(() => {
     if (safePromoSlides.length <= 1) return;
@@ -152,44 +187,154 @@ export function HomeView({
         )}
       </div>
 
-      {/* Main Promotional Banner (Admin Controlled Pastel Lavender Gaming Card) */}
-      {mainBanner.enabled && (
+      {/* Main Promotional Banner Auto-Slide Carousel (Display-Only Informational Cards) */}
+      {mainBanner.enabled && visibleMainCards.length > 0 && (
         <section
           aria-label="Main promotional banner"
-          className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#f5f3ff] via-[#ede9fe] to-[#e0e7ff] border border-[#d8b4fe]/80 shadow-[0_8px_24px_rgba(109,40,217,0.10)]"
+          aria-roledescription="carousel"
+          className="space-y-2 select-none"
+          onMouseEnter={() => {
+            if (visibleMainCards.length > 1) setIsMainBannerPaused(true);
+          }}
+          onMouseLeave={() => {
+            setIsMainBannerPaused(false);
+            swipeStartRef.current = null;
+            setDragOffsetPx(0);
+          }}
         >
-          <div className="relative z-10 p-4 md:p-5 flex items-center justify-between gap-3.5 md:gap-5">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              {mainBanner.badgeText && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
-                  <Sparkles className="w-3 h-3 shrink-0" />
-                  <span className="truncate">{mainBanner.badgeText}</span>
-                </div>
-              )}
+          <div
+            className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#f5f3ff] via-[#ede9fe] to-[#e0e7ff] border border-[#d8b4fe]/80 shadow-[0_8px_24px_rgba(109,40,217,0.10)] touch-pan-y"
+            onPointerDown={(e) => {
+              if (visibleMainCards.length <= 1) return;
+              swipeStartRef.current = { x: e.clientX, y: e.clientY };
+              setIsMainBannerPaused(true);
+            }}
+            onPointerMove={(e) => {
+              if (!swipeStartRef.current || visibleMainCards.length <= 1) return;
+              const dx = e.clientX - swipeStartRef.current.x;
+              const dy = e.clientY - swipeStartRef.current.y;
+              if (Math.abs(dx) > Math.abs(dy)) {
+                setDragOffsetPx(Math.max(-90, Math.min(90, dx)));
+              }
+            }}
+            onPointerUp={(e) => {
+              if (!swipeStartRef.current) return;
+              const dx = e.clientX - swipeStartRef.current.x;
+              const dy = e.clientY - swipeStartRef.current.y;
+              swipeStartRef.current = null;
+              setDragOffsetPx(0);
+              setIsMainBannerPaused(false);
+              if (
+                visibleMainCards.length > 1 &&
+                Math.abs(dx) >= 36 &&
+                Math.abs(dx) > Math.abs(dy)
+              ) {
+                if (dx < 0) {
+                  setMainBannerIndex(
+                    (prev) => (prev + 1) % visibleMainCards.length,
+                  );
+                } else {
+                  setMainBannerIndex(
+                    (prev) =>
+                      (prev - 1 + visibleMainCards.length) %
+                      visibleMainCards.length,
+                  );
+                }
+              }
+            }}
+            onPointerCancel={() => {
+              swipeStartRef.current = null;
+              setDragOffsetPx(0);
+              setIsMainBannerPaused(false);
+            }}
+          >
+            <div
+              className="flex items-stretch transition-transform duration-500 ease-out will-change-transform"
+              style={{
+                transform: `translate3d(calc(-${safeMainBannerIndex * 100}% + ${dragOffsetPx}px), 0, 0)`,
+              }}
+            >
+              {visibleMainCards.map((card, cardIdx) => {
+                const imgFailed = Boolean(failedMainBannerIds[card.id]);
+                const HeadingTag = cardIdx === 0 ? 'h1' : 'h2';
+                return (
+                  <div
+                    key={card.id}
+                    aria-hidden={cardIdx !== safeMainBannerIndex}
+                    className="w-full shrink-0 p-4 md:p-5 flex items-center justify-between gap-3.5 md:gap-5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      {card.badgeText && (
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
+                          <Sparkles className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{card.badgeText}</span>
+                        </div>
+                      )}
 
-              <h1 className="text-base md:text-xl font-extrabold leading-snug text-[#2e1065] text-balance">
-                {mainBanner.title}
-              </h1>
+                      <HeadingTag className="text-base md:text-xl font-extrabold leading-snug text-[#2e1065] text-balance">
+                        {card.title}
+                      </HeadingTag>
 
-              {mainBanner.announcementText && (
-                <p className="text-[11px] md:text-[13px] leading-relaxed text-[#4c1d95]/90 max-w-xl">
-                  {mainBanner.announcementText}
-                </p>
-              )}
+                      {card.announcementText && (
+                        <p className="text-[11px] md:text-[13px] leading-relaxed text-[#4c1d95]/90 max-w-xl">
+                          {card.announcementText}
+                        </p>
+                      )}
+                    </div>
+
+                    {card.imageUrl && !imgFailed && (
+                      <div className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-24 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/75 shrink-0 shadow-xs">
+                        <img
+                          src={card.imageUrl}
+                          alt={card.title}
+                          draggable={false}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedMainBannerIds((prev) => ({
+                              ...prev,
+                              [card.id]: true,
+                            }))
+                          }
+                          className="w-full h-full object-cover pointer-events-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-
-            {mainBanner.imageUrl && !mainBannerImgFailed && (
-              <div className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-24 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/75 shrink-0 shadow-xs">
-                <img
-                  src={mainBanner.imageUrl}
-                  alt={mainBanner.title}
-                  referrerPolicy="no-referrer"
-                  onError={() => setMainBannerImgFailed(true)}
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            )}
           </div>
+
+          {visibleMainCards.length > 1 && (
+            <div
+              className="flex items-center justify-center gap-1.5"
+              role="tablist"
+              aria-label="Main banner cards"
+            >
+              {visibleMainCards.map((card, idx) => {
+                const isActive = idx === safeMainBannerIndex;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    aria-label={`Banner ${idx + 1}: ${card.title}`}
+                    onClick={() => setMainBannerIndex(idx)}
+                    className="py-1.5 px-0.5 flex items-center justify-center cursor-pointer"
+                  >
+                    <span
+                      className={`block h-2 rounded-full transition-all duration-300 ${
+                        isActive
+                          ? 'w-6 bg-[var(--theme-accent-bg)] shadow-xs'
+                          : 'w-2 bg-[var(--theme-page-ink)]/30 hover:bg-[var(--theme-page-ink)]/55'
+                      }`}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 

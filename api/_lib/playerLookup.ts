@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import net from 'node:net';
 import type { GameLookupCode } from '../../src/types/store.js';
 
@@ -295,8 +294,10 @@ async function lookupViaConfiguredApi(params: {
   const rawTemplate = params.baseUrl.toString();
   const hasPlaceholders =
     rawTemplate.includes('{userId}') ||
+    rawTemplate.includes('{playerId}') ||
     rawTemplate.includes('{game}') ||
-    rawTemplate.includes('{serverId}');
+    rawTemplate.includes('{serverId}') ||
+    rawTemplate.includes('{zoneId}');
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -305,6 +306,7 @@ async function lookupViaConfiguredApi(params: {
   if (params.apiKey) {
     headers.Authorization = `Bearer ${params.apiKey}`;
     headers['x-api-key'] = params.apiKey;
+    headers['X-RapidAPI-Key'] = params.apiKey;
   }
 
   try {
@@ -313,7 +315,9 @@ async function lookupViaConfiguredApi(params: {
       const filledUrl = rawTemplate
         .replace(/\{game\}/g, encodeURIComponent(params.gameCode))
         .replace(/\{userId\}/g, encodeURIComponent(params.userId))
+        .replace(/\{playerId\}/g, encodeURIComponent(params.userId))
         .replace(/\{serverId\}/g, encodeURIComponent(params.serverId))
+        .replace(/\{zoneId\}/g, encodeURIComponent(params.serverId))
         .replace(/\{region\}/g, encodeURIComponent(params.region));
       res = await fetchWithTimeout(filledUrl, { method: 'GET', headers }, 5500);
     } else {
@@ -335,13 +339,14 @@ async function lookupViaConfiguredApi(params: {
         5500,
       );
 
-      if (res.status === 405) {
+      if (res.status === 405 || res.status === 404) {
         const getUrl = new URL(rawTemplate);
         getUrl.searchParams.set('game', params.gameCode);
         getUrl.searchParams.set('id', params.userId);
         getUrl.searchParams.set('userId', params.userId);
         if (params.serverId) {
           getUrl.searchParams.set('server', params.serverId);
+          getUrl.searchParams.set('serverId', params.serverId);
           getUrl.searchParams.set('zoneId', params.serverId);
         }
         res = await fetchWithTimeout(getUrl.toString(), { method: 'GET', headers }, 5500);
@@ -384,161 +389,6 @@ async function lookupViaConfiguredApi(params: {
   } catch {
     return { handled: false };
   }
-}
-
-const SMILEONE_PRODUCT_MAP: Record<GameLookupCode, string> = {
-  mlbb: 'mobilelegends',
-  pubg: 'pubgmobile',
-  freefire: 'freefire',
-  hok: 'honorofkings',
-  sausageman: 'sausageman',
-  roblox: 'roblox',
-  none: '',
-};
-
-async function lookupViaSmileOne(params: {
-  smileUrl: URL | null;
-  gameCode: GameLookupCode;
-  userId: string;
-  serverId: string;
-}): Promise<{ handled: boolean; result?: PlayerLookupResult['payload'] }> {
-  const smileProduct = SMILEONE_PRODUCT_MAP[params.gameCode];
-  if (!smileProduct) return { handled: false };
-
-  const uid = (process.env.SMILEONE_UID || '').trim();
-  const email = (process.env.SMILEONE_EMAIL || '').trim();
-  const key = (process.env.SMILEONE_KEY || process.env.SMILEONE_API_KEY || '').trim();
-
-  // If custom SMILEONE_API_URL is provided, send SmileOne getrole payload (with signature if key/uid provided)
-  if (params.smileUrl) {
-    try {
-      const form = new URLSearchParams();
-      form.set('user_id', params.userId);
-      if (params.serverId) form.set('zone_id', params.serverId);
-      form.set('product', smileProduct);
-      if (uid) form.set('uid', uid);
-      if (email) form.set('email', email);
-
-      if (uid && email && key) {
-        const time = String(Math.floor(Date.now() / 1000));
-        form.set('time', time);
-        const rawEntries: Array<[string, string]> = [
-          ['email', email],
-          ['product', smileProduct],
-          ['time', time],
-          ['uid', uid],
-          ['user_id', params.userId],
-        ];
-        if (params.serverId) rawEntries.push(['zone_id', params.serverId]);
-        rawEntries.sort((a, b) => a[0].localeCompare(b[0]));
-        const queryBase = rawEntries.map(([k, v]) => `${k}=${v}`).join('&') + `&${key}`;
-        const firstHash = crypto.createHash('md5').update(queryBase).digest('hex');
-        const sign = crypto.createHash('md5').update(firstHash).digest('hex');
-        form.set('sign', sign);
-      }
-
-      const res = await fetchWithTimeout(
-        params.smileUrl.toString(),
-        {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: form.toString(),
-        },
-        5500,
-      );
-      const json = await res.json().catch(() => null);
-      if (json && typeof json === 'object') {
-        const playerName = extractPlayerNameFromJson(json);
-        if (playerName) {
-          return {
-            handled: true,
-            result: {
-              ok: true,
-              found: true,
-              playerName,
-              gameCode: params.gameCode,
-              source: 'smileone',
-            },
-          };
-        }
-        if (indicatesExplicitNotFound(json)) {
-          return {
-            handled: true,
-            result: {
-              ok: true,
-              found: false,
-              gameCode: params.gameCode,
-              source: 'smileone',
-              message: 'Player ID / Server ID not found.',
-            },
-          };
-        }
-      }
-    } catch {
-      // Fall through cleanly
-    }
-    return { handled: false };
-  }
-
-  // Best-effort public SmileOne checkrole for MLBB when no custom API URL is set
-  if (params.gameCode === 'mlbb' && params.userId && params.serverId) {
-    try {
-      const form = new URLSearchParams();
-      form.set('user_id', params.userId);
-      form.set('zone_id', params.serverId);
-      form.set('pid', '26');
-      form.set('checkrole', '1');
-      const res = await fetchWithTimeout(
-        'https://www.smile.one/merchant/mobilelegends/checkrole',
-        {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          body: form.toString(),
-        },
-        3800,
-      );
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        const playerName = extractPlayerNameFromJson(json);
-        if (playerName) {
-          return {
-            handled: true,
-            result: {
-              ok: true,
-              found: true,
-              playerName,
-              gameCode: 'mlbb',
-              source: 'smileone_public',
-            },
-          };
-        }
-        if (json && (Number(json.code) === 201 || indicatesExplicitNotFound(json))) {
-          return {
-            handled: true,
-            result: {
-              ok: true,
-              found: false,
-              gameCode: 'mlbb',
-              source: 'smileone_public',
-              message: 'MLBB Player ID / Zone ID not found. Please check and try again.',
-            },
-          };
-        }
-      }
-    } catch {
-      // Fall through cleanly to non-blocking unavailable state
-    }
-  }
-
-  return { handled: false };
 }
 
 export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLookupResult> {
@@ -604,13 +454,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     return { statusCode: 200, payload };
   };
 
-  // 1. Official Roblox Public Users API (always available, zero API key needed)
-  if (gameCode === 'roblox') {
-    const robloxRes = await lookupRobloxPlayer(userId);
-    return storeCache(robloxRes);
-  }
-
-  // 2. Configurable primary lookup API endpoint (PLAYER_LOOKUP_API_URL)
+  // 1. Configurable Player Lookup API (PLAYER_LOOKUP_API_URL + PLAYER_LOOKUP_API_KEY)
   const customLookupUrl = parseValidatedUpstreamUrl(process.env.PLAYER_LOOKUP_API_URL);
   if (customLookupUrl) {
     const customRes = await lookupViaConfiguredApi({
@@ -627,19 +471,13 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     }
   }
 
-  // 3. Configurable SmileOne lookup endpoint (SMILEONE_API_URL) or MLBB checkrole fallback
-  const smileOneUrl = parseValidatedUpstreamUrl(process.env.SMILEONE_API_URL);
-  const smileRes = await lookupViaSmileOne({
-    smileUrl: smileOneUrl,
-    gameCode,
-    userId,
-    serverId,
-  });
-  if (smileRes.handled && smileRes.result) {
-    return storeCache(smileRes.result);
+  // 2. Official Roblox Public Users API (always available for Roblox, zero API key needed)
+  if (gameCode === 'roblox') {
+    const robloxRes = await lookupRobloxPlayer(userId);
+    return storeCache(robloxRes);
   }
 
-  // 4. Graceful non-blocking unavailable status so orders can always proceed
+  // 3. Graceful non-blocking unavailable status so manual orders can always proceed
   return {
     statusCode: 200,
     payload: {
@@ -647,8 +485,9 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       found: false,
       unavailable: true,
       gameCode,
-      message:
-        'Live nickname check is currently unavailable for this game. Please double-check your ID and continue with your order.',
+      message: customLookupUrl
+        ? 'Live nickname check is currently unavailable. Please double-check your ID and continue with your order.'
+        : 'Player Lookup API is not configured yet (PLAYER_LOOKUP_API_URL). Please double-check your ID and continue with your order.',
     },
   };
 }

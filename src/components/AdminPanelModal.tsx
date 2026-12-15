@@ -32,6 +32,7 @@ import {
   Palette,
   Phone,
   Plus,
+  PlusCircle,
   RefreshCw,
   RotateCcw,
   Save,
@@ -42,6 +43,7 @@ import {
   Store,
   Target,
   Trash2,
+  UserX,
   Wallet,
   WalletCards,
   X,
@@ -72,6 +74,7 @@ import type {
   GameItem,
   GameLookupCode,
   GamePackage,
+  MainBannerCard,
   MainBannerSettings,
   NewsEventItem,
   OrderRecord,
@@ -128,6 +131,7 @@ import {
 import { VIP_COLOR_PRESETS, getVipColorPreset } from '../utils/vip';
 import {
   DEFAULT_MAIN_BANNER,
+  clampBannerIntervalSeconds,
   resolveMainBannerSettings,
   resolveNewsEvents,
 } from '../utils/newsAndBanner';
@@ -284,6 +288,37 @@ interface AdminPanelModalProps {
     customerWallet?: CustomerWalletRecord;
     error?: string;
   }>;
+  onAddWallet?: (params: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    amount: number;
+    note?: string;
+  }) => Promise<{
+    ok: boolean;
+    previousBalance?: number;
+    newBalance?: number;
+    actualAdded?: number;
+    customerWallet?: CustomerWalletRecord;
+    recharge?: RechargeRecord;
+    error?: string;
+  }>;
+  onDeleteUserAccount?: (params: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+  }) => Promise<{
+    ok: boolean;
+    deletedAccount?: {
+      userId: string;
+      userName?: string | null;
+      phone?: string | null;
+      email?: string | null;
+      walletBalance?: number;
+    } | null;
+    error?: string;
+  }>;
   onCheckTelegramWebhook?: (origin?: string) => Promise<{
     ok: boolean;
     status?: TelegramWebhookStatus;
@@ -312,6 +347,7 @@ type AdminTab =
   | 'shop';
 
 const QUICK_DEDUCT_AMOUNTS = [500, 1000, 2000, 5000] as const;
+const QUICK_ADD_AMOUNTS = [1000, 5000, 10000, 20000, 50000, 100000] as const;
 
 const DEFAULT_PROMO_IMAGE = '/src/assets/images/promo_gaming_events_1796725310668.jpg';
 
@@ -450,6 +486,8 @@ export function AdminPanelModal({
   onEscalateWarningToBan,
   customerWallets = [],
   onDeductWallet,
+  onAddWallet,
+  onDeleteUserAccount,
   onCheckTelegramWebhook,
   onSyncTelegramWebhook,
   onNotify,
@@ -571,12 +609,16 @@ export function AdminPanelModal({
         .sort((a, b) => (b.walletBalance || 0) - (a.walletBalance || 0)),
     [customerWallets],
   );
+  const [walletActionMode, setWalletActionMode] = useState<'add' | 'deduct'>('add');
   const [deductEmailInput, setDeductEmailInput] = useState('');
   const [deductPhoneInput, setDeductPhoneInput] = useState('');
   const [deductUserIdInput, setDeductUserIdInput] = useState('');
   const [deductUserNameInput, setDeductUserNameInput] = useState('');
   const [deductAmountInput, setDeductAmountInput] = useState('500');
+  const [addWalletAmountInput, setAddWalletAmountInput] = useState('5000');
+  const [addWalletNoteInput, setAddWalletNoteInput] = useState('');
   const [isSubmittingDeduct, setIsSubmittingDeduct] = useState(false);
+  const [isSubmittingAddWallet, setIsSubmittingAddWallet] = useState(false);
   const [walletSearchInput, setWalletSearchInput] = useState('');
   const [deductModalTarget, setDeductModalTarget] = useState<{
     userId?: string;
@@ -587,6 +629,25 @@ export function AdminPanelModal({
     sourceLabel: string;
   } | null>(null);
   const [deductModalAmountInput, setDeductModalAmountInput] = useState('500');
+  const [addModalTarget, setAddModalTarget] = useState<{
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    currentBalance?: number;
+    sourceLabel: string;
+  } | null>(null);
+  const [addModalAmountInput, setAddModalAmountInput] = useState('5000');
+  const [addModalNoteInput, setAddModalNoteInput] = useState('');
+  const [deleteAccountModalTarget, setDeleteAccountModalTarget] = useState<{
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    currentBalance?: number;
+    sourceLabel: string;
+  } | null>(null);
+  const [isSubmittingDeleteAccount, setIsSubmittingDeleteAccount] = useState(false);
 
   const [telegramStatus, setTelegramStatus] = useState<TelegramWebhookStatus | null>(null);
   const [telegramStatusError, setTelegramStatusError] = useState<string | null>(null);
@@ -698,6 +759,8 @@ export function AdminPanelModal({
   const [newPayHolder, setNewPayHolder] = useState('');
   const [newPayThemeId, setNewPayThemeId] = useState('emerald');
   const [newPayGuide, setNewPayGuide] = useState('');
+  const [newPayLogoUrl, setNewPayLogoUrl] = useState('');
+  const [isUploadingNewPayLogo, setIsUploadingNewPayLogo] = useState(false);
   const [newPayEnabled, setNewPayEnabled] = useState(true);
 
   const [editingPayId, setEditingPayId] = useState<string | null>(null);
@@ -708,7 +771,12 @@ export function AdminPanelModal({
   const [editPayHolder, setEditPayHolder] = useState('');
   const [editPayThemeId, setEditPayThemeId] = useState('blue');
   const [editPayGuide, setEditPayGuide] = useState('');
+  const [editPayLogoUrl, setEditPayLogoUrl] = useState('');
+  const [isUploadingEditPayLogo, setIsUploadingEditPayLogo] = useState(false);
   const [editPayEnabled, setEditPayEnabled] = useState(true);
+  const [failedAdminPayLogoIds, setFailedAdminPayLogoIds] = useState<
+    Record<string, boolean>
+  >({});
 
   // Promo Slides Editor State
   const [addPromoOpen, setAddPromoOpen] = useState(false);
@@ -731,18 +799,31 @@ export function AdminPanelModal({
   const [editPromoCtaLabel, setEditPromoCtaLabel] = useState('');
   const [editPromoImage, setEditPromoImage] = useState('');
 
-  // Main Promotional Banner Editor State
+  // Main Promotional Banner Carousel Editor State
   const initialMainBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
   const [bannerEnabledInput, setBannerEnabledInput] = useState(initialMainBanner.enabled);
-  const [bannerBadgeInput, setBannerBadgeInput] = useState(initialMainBanner.badgeText);
-  const [bannerTitleInput, setBannerTitleInput] = useState(initialMainBanner.title);
-  const [bannerAnnouncementInput, setBannerAnnouncementInput] = useState(
-    initialMainBanner.announcementText,
+  const [bannerSlideIntervalInput, setBannerSlideIntervalInput] = useState(
+    clampBannerIntervalSeconds(initialMainBanner.slideIntervalSeconds),
   );
-  const [bannerImageInput, setBannerImageInput] = useState(
-    initialMainBanner.imageUrl || '',
+  const [bannerCards, setBannerCards] = useState<MainBannerCard[]>(
+    initialMainBanner.cards || [],
   );
-  const [isUploadingBannerImg, setIsUploadingBannerImg] = useState(false);
+  const [addBannerCardOpen, setAddBannerCardOpen] = useState(false);
+  const [newBannerBadgeInput, setNewBannerBadgeInput] = useState('');
+  const [newBannerTitleInput, setNewBannerTitleInput] = useState('');
+  const [newBannerAnnouncementInput, setNewBannerAnnouncementInput] = useState('');
+  const [newBannerImageInput, setNewBannerImageInput] = useState('');
+  const [newBannerEnabledInput, setNewBannerEnabledInput] = useState(true);
+  const [isUploadingNewBannerImg, setIsUploadingNewBannerImg] = useState(false);
+
+  const [editingBannerCardId, setEditingBannerCardId] = useState<string | null>(null);
+  const [confirmDeleteBannerCardId, setConfirmDeleteBannerCardId] = useState<string | null>(null);
+  const [editBannerBadgeInput, setEditBannerBadgeInput] = useState('');
+  const [editBannerTitleInput, setEditBannerTitleInput] = useState('');
+  const [editBannerAnnouncementInput, setEditBannerAnnouncementInput] = useState('');
+  const [editBannerImageInput, setEditBannerImageInput] = useState('');
+  const [editBannerEnabledInput, setEditBannerEnabledInput] = useState(true);
+  const [isUploadingEditBannerImg, setIsUploadingEditBannerImg] = useState(false);
 
   // Game News & Events Editor State
   const safeNewsEvents = useMemo(
@@ -885,10 +966,10 @@ export function AdminPanelModal({
     setExtraChannels(Array.isArray(resolved.extraChannels) ? resolved.extraChannels : []);
     const resolvedBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
     setBannerEnabledInput(resolvedBanner.enabled);
-    setBannerBadgeInput(resolvedBanner.badgeText);
-    setBannerTitleInput(resolvedBanner.title);
-    setBannerAnnouncementInput(resolvedBanner.announcementText);
-    setBannerImageInput(resolvedBanner.imageUrl || '');
+    setBannerSlideIntervalInput(
+      clampBannerIntervalSeconds(resolvedBanner.slideIntervalSeconds),
+    );
+    setBannerCards(resolvedBanner.cards || []);
   }, [shopSettings]);
 
   useEffect(() => {
@@ -970,6 +1051,24 @@ export function AdminPanelModal({
       ),
     [safeVipLevels],
   );
+  const gameSectionHeadings = useMemo(
+    () => collectGameSectionHeadings(selectedGame),
+    [selectedGame],
+  );
+  const quickSectionHeadings = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    [...gameSectionHeadings, ...PRESET_SECTION_HEADINGS].forEach((h) => {
+      const clean = h.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(clean);
+      }
+    });
+    return merged;
+  }, [gameSectionHeadings]);
 
   if (!isOpen) return null;
 
@@ -1400,6 +1499,169 @@ export function AdminPanelModal({
       );
     } finally {
       setIsSubmittingDeduct(false);
+    }
+  };
+
+  const handleOpenQuickAddModal = (target: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    sourceLabel: string;
+  }) => {
+    const matched = findCustomerWalletRecord(target);
+    setAddModalAmountInput('5000');
+    setAddModalNoteInput('');
+    setAddModalTarget({
+      userId: matched?.userId || target.userId,
+      email: matched?.userEmail || target.email,
+      phone: matched?.userPhone || target.phone,
+      userName: matched?.userName || target.userName,
+      currentBalance: matched?.walletBalance,
+      sourceLabel: target.sourceLabel,
+    });
+  };
+
+  const handleSubmitAddWalletForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddWallet || isSubmittingAddWallet) return;
+    const email = deductEmailInput.trim();
+    const phone = deductPhoneInput.trim();
+    const userId = deductUserIdInput.trim();
+    const userName = deductUserNameInput.trim();
+    const note = addWalletNoteInput.trim();
+    const parsedAmount = Math.round(Number(addWalletAmountInput.replace(/,/g, '').trim()));
+
+    if (!email && !phone && !userId) {
+      onNotify(
+        'Phone Number, User ID, သို့မဟုတ် Email အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        'warn',
+      );
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      onNotify('ပေါင်းထည့်မည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+
+    setIsSubmittingAddWallet(true);
+    try {
+      const res = await onAddWallet({
+        email: email || undefined,
+        phone: phone || undefined,
+        userId: userId || undefined,
+        userName: userName || undefined,
+        amount: parsedAmount,
+        note: note || undefined,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Wallet balance addition failed.', 'error');
+        return;
+      }
+      const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal + parsedAmount;
+      const added = typeof res.actualAdded === 'number' ? res.actualAdded : parsedAmount;
+      setAddWalletNoteInput('');
+      onNotify(
+        `Admin Added: +${formatMmk(added)} ပေါင်းထည့်ပြီး (${formatMmk(prevBal)} → ${formatMmk(newBal)})`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingAddWallet(false);
+    }
+  };
+
+  const handleConfirmQuickAddModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addModalTarget || !onAddWallet || isSubmittingAddWallet) return;
+    const parsedAmount = Math.round(Number(addModalAmountInput.replace(/,/g, '').trim()));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      onNotify('ပေါင်းထည့်မည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+
+    setIsSubmittingAddWallet(true);
+    try {
+      const res = await onAddWallet({
+        userId: addModalTarget.userId,
+        email: addModalTarget.email,
+        phone: addModalTarget.phone,
+        userName: addModalTarget.userName,
+        amount: parsedAmount,
+        note: addModalNoteInput.trim() || undefined,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Wallet balance addition failed.', 'error');
+        return;
+      }
+      const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal + parsedAmount;
+      const added = typeof res.actualAdded === 'number' ? res.actualAdded : parsedAmount;
+      const label = addModalTarget.sourceLabel;
+      setAddModalTarget(null);
+      setAddModalAmountInput('5000');
+      setAddModalNoteInput('');
+      onNotify(
+        `${label}: +${formatMmk(added)} (Admin Added) ပေါင်းထည့်ပြီးပါပြီ (${formatMmk(prevBal)} → ${formatMmk(newBal)})`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingAddWallet(false);
+    }
+  };
+
+  const handleOpenDeleteAccountModal = (target: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    userName?: string;
+    sourceLabel: string;
+  }) => {
+    const matched = findCustomerWalletRecord(target);
+    setDeleteAccountModalTarget({
+      userId: matched?.userId || target.userId,
+      email: matched?.userEmail || target.email,
+      phone: matched?.userPhone || target.phone,
+      userName: matched?.userName || target.userName,
+      currentBalance: matched?.walletBalance,
+      sourceLabel: target.sourceLabel,
+    });
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    if (!deleteAccountModalTarget || !onDeleteUserAccount || isSubmittingDeleteAccount) return;
+    setIsSubmittingDeleteAccount(true);
+    try {
+      const res = await onDeleteUserAccount({
+        userId: deleteAccountModalTarget.userId,
+        email: deleteAccountModalTarget.email,
+        phone: deleteAccountModalTarget.phone,
+      });
+      if (!res.ok) {
+        onNotify(res.error || 'Account deletion failed.', 'error');
+        return;
+      }
+      const targetPhone = normalizePhone(deleteAccountModalTarget.phone || '');
+      const targetEmail = (deleteAccountModalTarget.email || '').trim().toLowerCase();
+      if (
+        (deleteAccountModalTarget.userId &&
+          deductUserIdInput.trim() === deleteAccountModalTarget.userId) ||
+        (targetPhone && normalizePhone(deductPhoneInput) === targetPhone) ||
+        (targetEmail && deductEmailInput.trim().toLowerCase() === targetEmail)
+      ) {
+        setDeductUserIdInput('');
+        setDeductPhoneInput('');
+        setDeductEmailInput('');
+        setDeductUserNameInput('');
+      }
+      const label = deleteAccountModalTarget.sourceLabel;
+      setDeleteAccountModalTarget(null);
+      onNotify(
+        `Account "${label}" ကို အပြီးတိုင် ဖျက်သိမ်းပြီးပါပြီ။ မူလ Phone / Email ဖြင့် အကောင့်အသစ် ပြန်ဖွင့်နိုင်ပါပြီ။`,
+        'success',
+      );
+    } finally {
+      setIsSubmittingDeleteAccount(false);
     }
   };
 
@@ -1961,6 +2223,46 @@ export function AdminPanelModal({
     return found?.id || 'blue';
   };
 
+  const handlePaymentLogoUpload = async (
+    mode: 'new' | 'edit',
+    file: File | undefined,
+  ) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('Logo Image ဖိုင် (PNG/JPG/WebP) သာ ရွေးချယ်ပါ။', 'warn');
+      return;
+    }
+    if (mode === 'new') setIsUploadingNewPayLogo(true);
+    else setIsUploadingEditPayLogo(true);
+    try {
+      const logoDataUrl = await compressLogoToDataUrl(file, 160);
+      let finalLogoUrl = logoDataUrl;
+      if (isSupabaseConfigured) {
+        try {
+          const blob = await dataUrlToBlob(logoDataUrl);
+          const uploaded = await uploadReceiptToStorage(blob, {
+            folder: 'payment-logos',
+            fileName: file.name,
+          });
+          finalLogoUrl = uploaded.publicUrl;
+        } catch {
+          // Fall back to compressed data URL if Storage upload is unavailable
+        }
+      }
+      if (mode === 'new') {
+        setNewPayLogoUrl(finalLogoUrl);
+      } else {
+        setEditPayLogoUrl(finalLogoUrl);
+      }
+      onNotify('Payment Logo ပုံကို Upload တင်ပြီးပါပြီ။ Save နှိပ်၍ သိမ်းဆည်းပါ။', 'success');
+    } catch {
+      onNotify('Payment Logo ပုံ Upload တင်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
+    } finally {
+      if (mode === 'new') setIsUploadingNewPayLogo(false);
+      else setIsUploadingEditPayLogo(false);
+    }
+  };
+
   const startEditPayment = (acc: PaymentAccount) => {
     setEditingPayId(acc.id);
     setEditPayProvider(acc.provider);
@@ -1969,6 +2271,7 @@ export function AdminPanelModal({
     setEditPayHolder(acc.accountName);
     setEditPayThemeId(resolveThemeId(acc.brandBg, acc.brandText));
     setEditPayGuide((acc.guideSteps || []).join('\n'));
+    setEditPayLogoUrl(acc.logoUrl || '');
     setEditPayEnabled(acc.enabled !== false);
   };
 
@@ -2006,8 +2309,10 @@ export function AdminPanelModal({
       brandBg: theme.brandBg,
       brandText: theme.brandText,
       guideSteps,
+      logoUrl: editPayLogoUrl.trim() || undefined,
       enabled: editPayEnabled,
     });
+    setFailedAdminPayLogoIds((prev) => ({ ...prev, [id]: false }));
     setEditingPayId(null);
     onNotify(`${provider} အချက်အလက်များကို Update လုပ်ပြီးပါပြီ။`, 'success');
   };
@@ -2048,6 +2353,7 @@ export function AdminPanelModal({
       brandBg: theme.brandBg,
       brandText: theme.brandText,
       guideSteps,
+      logoUrl: newPayLogoUrl.trim() || undefined,
       enabled: newPayEnabled,
     });
 
@@ -2056,6 +2362,7 @@ export function AdminPanelModal({
     setNewPayNumber('');
     setNewPayHolder('');
     setNewPayGuide('');
+    setNewPayLogoUrl('');
     setNewPayEnabled(true);
     setAddPayOpen(false);
     onNotify(`${provider} Payment Channel အသစ်ထည့်သွင်းပြီးပါပြီ။`, 'success');
@@ -2120,13 +2427,31 @@ export function AdminPanelModal({
     onNotify('Promotion Slide အသစ်ထည့်သွင်းပြီးပါပြီ။', 'success');
   };
 
-  const handleBannerImageUpload = async (file: File | undefined) => {
+  const persistMainBanner = (
+    nextEnabled: boolean,
+    nextIntervalSeconds: number,
+    nextCards: MainBannerCard[],
+  ) => {
+    const cleanInterval = clampBannerIntervalSeconds(nextIntervalSeconds);
+    const nextBanner: MainBannerSettings = resolveMainBannerSettings({
+      enabled: nextEnabled,
+      slideIntervalSeconds: cleanInterval,
+      cards: nextCards,
+    });
+    onUpdateShopSettings({ mainBanner: nextBanner });
+  };
+
+  const handleBannerCardImageUpload = async (
+    mode: 'new' | 'edit',
+    file: File | undefined,
+  ) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       onNotify('Image ဖိုင် (PNG/JPG/WebP) သာ ရွေးချယ်ပါ။', 'warn');
       return;
     }
-    setIsUploadingBannerImg(true);
+    if (mode === 'new') setIsUploadingNewBannerImg(true);
+    else setIsUploadingEditBannerImg(true);
     try {
       const dataUrl = await compressImageToDataUrl(file, 900);
       let finalUrl = dataUrl;
@@ -2142,52 +2467,36 @@ export function AdminPanelModal({
           // Fallback to compressed data URL if Storage bucket is unavailable
         }
       }
-      setBannerImageInput(finalUrl);
-      const nextBanner: MainBannerSettings = {
-        enabled: bannerEnabledInput,
-        badgeText: bannerBadgeInput.trim(),
-        title: bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title,
-        announcementText: bannerAnnouncementInput.trim(),
-        imageUrl: finalUrl,
-      };
-      onUpdateShopSettings({ mainBanner: nextBanner });
-      onNotify('Banner ပုံကို Upload တင်ပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+      if (mode === 'new') {
+        setNewBannerImageInput(finalUrl);
+      } else {
+        setEditBannerImageInput(finalUrl);
+      }
+      onNotify('Banner ပုံကို Upload တင်ပြီးပါပြီ။ Save နှိပ်၍ သိမ်းဆည်းပါ။', 'success');
     } catch {
       onNotify('Banner ပုံ Upload တင်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
     } finally {
-      setIsUploadingBannerImg(false);
+      if (mode === 'new') setIsUploadingNewBannerImg(false);
+      else setIsUploadingEditBannerImg(false);
     }
   };
 
-  const handleSaveMainBanner = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanTitle = bannerTitleInput.trim();
-    if (!cleanTitle) {
-      onNotify('Shop Title / Banner ခေါင်းစဉ် ထည့်သွင်းပေးပါ။', 'warn');
-      return;
-    }
-    const nextBanner = resolveMainBannerSettings({
-      enabled: bannerEnabledInput,
-      badgeText: bannerBadgeInput.trim(),
-      title: cleanTitle,
-      announcementText: bannerAnnouncementInput.trim(),
-      imageUrl: bannerImageInput.trim() || undefined,
-    });
-    onUpdateShopSettings({ mainBanner: nextBanner });
-    onNotify('Main Promotional Banner ကို Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+  const handleSaveBannerInterval = (secondsOverride?: number) => {
+    const nextInterval = clampBannerIntervalSeconds(
+      secondsOverride ?? bannerSlideIntervalInput,
+    );
+    setBannerSlideIntervalInput(nextInterval);
+    persistMainBanner(bannerEnabledInput, nextInterval, bannerCards);
+    onNotify(
+      `Banner Auto-Slide Timer ကို ${nextInterval} စက္ကန့်အဖြစ် Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။`,
+      'success',
+    );
   };
 
   const handleToggleMainBannerVisible = () => {
     const nextEnabled = !bannerEnabledInput;
     setBannerEnabledInput(nextEnabled);
-    const nextBanner = resolveMainBannerSettings({
-      enabled: nextEnabled,
-      badgeText: bannerBadgeInput.trim(),
-      title: bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title,
-      announcementText: bannerAnnouncementInput.trim(),
-      imageUrl: bannerImageInput.trim() || undefined,
-    });
-    onUpdateShopSettings({ mainBanner: nextBanner });
+    persistMainBanner(nextEnabled, bannerSlideIntervalInput, bannerCards);
     onNotify(
       nextEnabled
         ? 'Main Promotional Banner ကို Storefront တွင် ပြသထားပါပြီ။'
@@ -2196,13 +2505,114 @@ export function AdminPanelModal({
     );
   };
 
+  const handleAddBannerCard = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = newBannerTitleInput.trim();
+    if (!cleanTitle) {
+      onNotify('Banner ခေါင်းစဉ် (Title) ထည့်သွင်းပေးပါ။', 'warn');
+      return;
+    }
+    const newCard: MainBannerCard = {
+      id: `banner-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      enabled: newBannerEnabledInput,
+      badgeText: newBannerBadgeInput.trim(),
+      title: cleanTitle,
+      announcementText: newBannerAnnouncementInput.trim(),
+      ...(newBannerImageInput.trim() ? { imageUrl: newBannerImageInput.trim() } : {}),
+    };
+    const nextCards = [...bannerCards, newCard];
+    setBannerCards(nextCards);
+    persistMainBanner(bannerEnabledInput, bannerSlideIntervalInput, nextCards);
+    setNewBannerBadgeInput('');
+    setNewBannerTitleInput('');
+    setNewBannerAnnouncementInput('');
+    setNewBannerImageInput('');
+    setNewBannerEnabledInput(true);
+    setAddBannerCardOpen(false);
+    onNotify('Banner Card အသစ်ကို ထည့်သွင်းပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+  };
+
+  const startEditBannerCard = (card: MainBannerCard) => {
+    setConfirmDeleteBannerCardId(null);
+    setEditingBannerCardId(card.id);
+    setEditBannerBadgeInput(card.badgeText || '');
+    setEditBannerTitleInput(card.title || '');
+    setEditBannerAnnouncementInput(card.announcementText || '');
+    setEditBannerImageInput(card.imageUrl || '');
+    setEditBannerEnabledInput(card.enabled !== false);
+  };
+
+  const handleSaveBannerCardEdit = (cardId: string) => {
+    const cleanTitle = editBannerTitleInput.trim();
+    if (!cleanTitle) {
+      onNotify('Banner ခေါင်းစဉ် (Title) ထည့်သွင်းပေးပါ။', 'warn');
+      return;
+    }
+    const nextCards = bannerCards.map((card) =>
+      card.id === cardId
+        ? {
+            ...card,
+            enabled: editBannerEnabledInput,
+            badgeText: editBannerBadgeInput.trim(),
+            title: cleanTitle,
+            announcementText: editBannerAnnouncementInput.trim(),
+            ...(editBannerImageInput.trim()
+              ? { imageUrl: editBannerImageInput.trim() }
+              : { imageUrl: undefined }),
+          }
+        : card,
+    );
+    setBannerCards(nextCards);
+    persistMainBanner(bannerEnabledInput, bannerSlideIntervalInput, nextCards);
+    setEditingBannerCardId(null);
+    onNotify('Banner Card ကို Update လုပ်ပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
+  };
+
+  const handleToggleBannerCardEnabled = (cardId: string) => {
+    const nextCards = bannerCards.map((card) =>
+      card.id === cardId ? { ...card, enabled: !(card.enabled !== false) } : card,
+    );
+    setBannerCards(nextCards);
+    persistMainBanner(bannerEnabledInput, bannerSlideIntervalInput, nextCards);
+    const updated = nextCards.find((c) => c.id === cardId);
+    onNotify(
+      updated?.enabled
+        ? 'Banner Card ကို Carousel တွင် ပြသထားပါပြီ။'
+        : 'Banner Card ကို Carousel မှ ဝှက်ထားလိုက်ပါပြီ။',
+      'info',
+    );
+  };
+
+  const handleMoveBannerCard = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= bannerCards.length) return;
+    const nextCards = [...bannerCards];
+    const [moved] = nextCards.splice(index, 1);
+    nextCards.splice(target, 0, moved);
+    setBannerCards(nextCards);
+    persistMainBanner(bannerEnabledInput, bannerSlideIntervalInput, nextCards);
+  };
+
+  const handleDeleteBannerCard = (cardId: string) => {
+    const nextCards = bannerCards.filter((card) => card.id !== cardId);
+    setBannerCards(nextCards);
+    if (editingBannerCardId === cardId) setEditingBannerCardId(null);
+    setConfirmDeleteBannerCardId(null);
+    persistMainBanner(bannerEnabledInput, bannerSlideIntervalInput, nextCards);
+    onNotify('Banner Card ကို ဖျက်ပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'info');
+  };
+
   const handleResetMainBanner = () => {
+    const defaultCards = (DEFAULT_MAIN_BANNER.cards || []).map((c) => ({ ...c }));
+    const defaultInterval = clampBannerIntervalSeconds(
+      DEFAULT_MAIN_BANNER.slideIntervalSeconds,
+    );
     setBannerEnabledInput(DEFAULT_MAIN_BANNER.enabled);
-    setBannerBadgeInput(DEFAULT_MAIN_BANNER.badgeText);
-    setBannerTitleInput(DEFAULT_MAIN_BANNER.title);
-    setBannerAnnouncementInput(DEFAULT_MAIN_BANNER.announcementText);
-    setBannerImageInput(DEFAULT_MAIN_BANNER.imageUrl || '');
-    onUpdateShopSettings({ mainBanner: { ...DEFAULT_MAIN_BANNER } });
+    setBannerSlideIntervalInput(defaultInterval);
+    setBannerCards(defaultCards);
+    setEditingBannerCardId(null);
+    setConfirmDeleteBannerCardId(null);
+    persistMainBanner(DEFAULT_MAIN_BANNER.enabled, defaultInterval, defaultCards);
     onNotify('Main Promotional Banner ကို Default အတိုင်း ပြန်လည်သတ်မှတ်ပြီးပါပြီ။', 'info');
   };
 
@@ -2611,24 +3021,6 @@ export function AdminPanelModal({
   };
 
   const currentServerPackages = selectedGame?.packages?.[selectedServer] || [];
-  const gameSectionHeadings = useMemo(
-    () => collectGameSectionHeadings(selectedGame),
-    [selectedGame],
-  );
-  const quickSectionHeadings = useMemo(() => {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    [...gameSectionHeadings, ...PRESET_SECTION_HEADINGS].forEach((h) => {
-      const clean = h.trim();
-      if (!clean) return;
-      const key = clean.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(clean);
-      }
-    });
-    return merged;
-  }, [gameSectionHeadings]);
 
   return (
     <div
@@ -3061,8 +3453,16 @@ export function AdminPanelModal({
                               </button>
                             )}
                             <div className="min-w-0">
-                              <div className="text-xs font-bold text-[#292012] font-mono-num">
-                                {item.rechargeNo} · {item.provider}
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#292012] font-mono-num">
+                                <span>{item.rechargeNo}</span>
+                                <span>·</span>
+                                {item.provider === 'Admin Added' ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold font-sans">
+                                    Admin Added
+                                  </span>
+                                ) : (
+                                  <span>{item.provider}</span>
+                                )}
                               </div>
                               <div className="font-mono-num text-sm font-extrabold text-[#d97706]">
                                 +{formatMmk(item.amountMmk)}
@@ -3095,6 +3495,13 @@ export function AdminPanelModal({
                             <span>{isConfirmed ? 'ပြီးစီးပါပြီ' : item.status}</span>
                           </span>
                         </div>
+
+                        {item.provider === 'Admin Added' && item.adminNote && (
+                          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-1.5 text-[11px] text-emerald-800">
+                            <span className="font-bold">မှတ်ချက်: </span>
+                            <span>{item.adminNote}</span>
+                          </div>
+                        )}
 
                         {isRejected && item.adminNote && (
                           <div className="rounded-xl bg-red-50/70 border border-red-200 px-3 py-2 text-[11px] text-red-700">
@@ -4420,7 +4827,7 @@ export function AdminPanelModal({
               </div>
             )}
 
-            {/* TAB 8B: SILENT CUSTOMER WALLET DEDUCTION */}
+            {/* TAB 8B: CUSTOMER WALLETS & ACCOUNT MANAGEMENT */}
             {activeTab === 'wallets' && (() => {
               const query = walletSearchInput.trim().toLowerCase();
               const normalizedPhoneQuery = normalizePhone(walletSearchInput.trim());
@@ -4438,47 +4845,90 @@ export function AdminPanelModal({
                 }
                 return false;
               });
-              const parsedFormAmount = Math.max(
+              const isAddMode = walletActionMode === 'add';
+              const parsedAddAmount = Math.max(
+                0,
+                Math.round(Number(addWalletAmountInput.replace(/,/g, '').trim()) || 0),
+              );
+              const parsedDeductAmount = Math.max(
                 0,
                 Math.round(Number(deductAmountInput.replace(/,/g, '').trim()) || 0),
               );
-              const previewAfterDeduct = matchedFormWallet
-                ? Math.max(0, matchedFormWallet.walletBalance - parsedFormAmount)
+              const previewAfterAction = matchedFormWallet
+                ? isAddMode
+                  ? matchedFormWallet.walletBalance + parsedAddAmount
+                  : Math.max(0, matchedFormWallet.walletBalance - parsedDeductAmount)
                 : null;
+              const hasFormIdentifier = Boolean(
+                deductEmailInput.trim() || deductPhoneInput.trim() || deductUserIdInput.trim(),
+              );
 
               return (
                 <div className="space-y-3.5">
                   <form
-                    onSubmit={handleSubmitDeductForm}
-                    className="bg-white border border-emerald-200 rounded-2xl p-4 space-y-3"
+                    onSubmit={isAddMode ? handleSubmitAddWalletForm : handleSubmitDeductForm}
+                    className={`bg-white border rounded-2xl p-4 space-y-3 ${
+                      isAddMode ? 'border-emerald-300' : 'border-amber-200'
+                    }`}
                   >
-                    <div className="flex items-start gap-2.5">
-                      <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
-                        <Wallet className="w-4 h-4" />
+                    <div className="flex flex-wrap items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div
+                          className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                            isAddMode
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                              : 'bg-amber-50 border-amber-200 text-amber-700'
+                          }`}
+                        >
+                          {isAddMode ? (
+                            <PlusCircle className="w-4 h-4" />
+                          ) : (
+                            <MinusCircle className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-extrabold text-[#292012]">
+                            {isAddMode
+                              ? 'Admin Manual Add Balance (ငွေပေါင်းထည့်ရန်)'
+                              : 'Customer Wallet ငွေပြန်နှုတ်ရန် (Silent Deduction)'}
+                          </h3>
+                          <p className="text-[11px] text-[#786446]">
+                            {isAddMode
+                              ? 'Customer Account (Phone / User ID / Email) ကို ရှာပြီး Wallet Balance ထဲသို့ ငွေတိုက်ရိုက် ပေါင်းထည့်ပေးပါမည်။ Recharge History တွင် "Admin Added" ဟု မှတ်တမ်းတင်ပေးပါမည်။'
+                              : 'Customer ၏ users_activity Wallet လက်ကျန်ငွေမှ သတ်မှတ် MMK ပမာဏကို တိတ်တဆိတ် နှုတ်ယူပါမည် (0 အောက် မကျပါ · Alert မပေါ်ပါ)။'}
+                          </p>
+                        </div>
                       </div>
-                      <div className="min-w-0">
-                        <h3 className="text-xs font-extrabold text-[#292012]">
-                          Customer Wallet ငွေပြန်နှုတ်ရန် (Silent Deduction)
-                        </h3>
-                        <p className="text-[11px] text-[#786446]">
-                          Customer ၏ <span className="font-mono-num">users_activity</span> Wallet လက်ကျန်ငွေမှ သတ်မှတ် MMK ပမာဏကို တိတ်တဆိတ် နှုတ်ယူပါမည် (0 အောက် မကျပါ · Customer ဘက်တွင် Alert / Warning မပေါ်ပါ)။
-                        </p>
+
+                      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setWalletActionMode('add')}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            isAddMode
+                              ? 'bg-emerald-600 text-white shadow-xs'
+                              : 'text-[#786446] hover:text-[#292012]'
+                          }`}
+                        >
+                          <PlusCircle className="w-3.5 h-3.5" />
+                          <span>Add Balance</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setWalletActionMode('deduct')}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            !isAddMode
+                              ? 'bg-amber-600 text-white shadow-xs'
+                              : 'text-[#786446] hover:text-[#292012]'
+                          }`}
+                        >
+                          <MinusCircle className="w-3.5 h-3.5" />
+                          <span>Deduct</span>
+                        </button>
                       </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
-                          Email
-                        </label>
-                        <input
-                          type="email"
-                          value={deductEmailInput}
-                          onChange={(e) => setDeductEmailInput(e.target.value)}
-                          placeholder="customer@example.com"
-                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
-                        />
-                      </div>
                       <div>
                         <label className="block text-[11px] font-bold text-[#786446] mb-1">
                           Phone Number
@@ -4501,6 +4951,18 @@ export function AdminPanelModal({
                           onChange={(e) => setDeductUserIdInput(e.target.value)}
                           placeholder="usr_09xxxxxxxxx or UID"
                           className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                          Email
+                        </label>
+                        <input
+                          type="email"
+                          value={deductEmailInput}
+                          onChange={(e) => setDeductEmailInput(e.target.value)}
+                          placeholder="customer@example.com"
+                          className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
                         />
                       </div>
                       <div>
@@ -4537,84 +4999,185 @@ export function AdminPanelModal({
                           <div className="font-extrabold text-emerald-900">
                             Current: {formatMmk(matchedFormWallet.walletBalance)}
                           </div>
-                          {parsedFormAmount > 0 && previewAfterDeduct !== null && (
-                            <div className="text-[10px] font-bold text-emerald-700">
-                              After Deduct: {formatMmk(previewAfterDeduct)}
-                            </div>
-                          )}
+                          {((isAddMode && parsedAddAmount > 0) ||
+                            (!isAddMode && parsedDeductAmount > 0)) &&
+                            previewAfterAction !== null && (
+                              <div className="text-[10px] font-bold text-emerald-700">
+                                {isAddMode ? 'After Add:' : 'After Deduct:'}{' '}
+                                {formatMmk(previewAfterAction)}
+                              </div>
+                            )}
                         </div>
                       </div>
                     )}
 
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-bold text-[#786446]">
-                        Quick Deduct Amounts (MMK)
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {QUICK_DEDUCT_AMOUNTS.map((amt) => (
+                    {isAddMode ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold text-[#786446]">
+                            Quick Add Amounts (MMK)
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {QUICK_ADD_AMOUNTS.map((amt) => (
+                              <button
+                                key={amt}
+                                type="button"
+                                onClick={() => setAddWalletAmountInput(String(amt))}
+                                className={`px-3 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
+                                  parsedAddAmount === amt
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-emerald-400'
+                                }`}
+                              >
+                                +{formatMmk(amt)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                              Add Amount (MMK)
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              step={1}
+                              value={addWalletAmountInput}
+                              onChange={(e) => setAddWalletAmountInput(e.target.value)}
+                              placeholder="5000, 10000, or custom amount"
+                              className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                              Note (Optional — History တွင် ဖော်ပြမည်)
+                            </label>
+                            <input
+                              type="text"
+                              value={addWalletNoteInput}
+                              onChange={(e) => setAddWalletNoteInput(e.target.value)}
+                              placeholder="e.g. Manual Top-up / Bonus"
+                              className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
-                            key={amt}
-                            type="button"
-                            onClick={() => setDeductAmountInput(String(amt))}
-                            className={`px-3 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
-                              parsedFormAmount === amt
-                                ? 'bg-emerald-600 text-white border-emerald-600'
-                                : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-emerald-400'
-                            }`}
+                            type="submit"
+                            disabled={isSubmittingAddWallet || !onAddWallet}
+                            className="flex-1 min-w-[180px] h-11 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
                           >
-                            -{formatMmk(amt)}
+                            <PlusCircle className="w-4 h-4" />
+                            <span>
+                              {isSubmittingAddWallet
+                                ? 'Adding...'
+                                : parsedAddAmount > 0
+                                  ? `Add ${formatMmk(parsedAddAmount)} (Admin Added)`
+                                  : 'Add Balance (Admin Added)'}
+                            </span>
                           </button>
-                        ))}
-                      </div>
-                    </div>
 
-                    <div>
-                      <label className="block text-[11px] font-bold text-[#786446] mb-1">
-                        Custom Deduct Amount (MMK)
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        step={1}
-                        value={deductAmountInput}
-                        onChange={(e) => setDeductAmountInput(e.target.value)}
-                        placeholder="500, 1000, or custom amount"
-                        className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-emerald-500"
-                      />
-                    </div>
+                          {onDeleteUserAccount && hasFormIdentifier && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleOpenDeleteAccountModal({
+                                  userId: matchedFormWallet?.userId || deductUserIdInput.trim() || undefined,
+                                  email: matchedFormWallet?.userEmail || deductEmailInput.trim() || undefined,
+                                  phone: matchedFormWallet?.userPhone || deductPhoneInput.trim() || undefined,
+                                  userName: matchedFormWallet?.userName || deductUserNameInput.trim() || undefined,
+                                  sourceLabel:
+                                    matchedFormWallet?.userName ||
+                                    matchedFormWallet?.userPhone ||
+                                    deductPhoneInput.trim() ||
+                                    deductEmailInput.trim() ||
+                                    deductUserIdInput.trim(),
+                                })
+                              }
+                              className="h-11 px-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-100 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              <span>Delete Account</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold text-[#786446]">
+                            Quick Deduct Amounts (MMK)
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {QUICK_DEDUCT_AMOUNTS.map((amt) => (
+                              <button
+                                key={amt}
+                                type="button"
+                                onClick={() => setDeductAmountInput(String(amt))}
+                                className={`px-3 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
+                                  parsedDeductAmount === amt
+                                    ? 'bg-amber-600 text-white border-amber-600'
+                                    : 'bg-[#fffaf0] text-[#292012] border-[#e8cfa0] hover:border-amber-400'
+                                }`}
+                              >
+                                -{formatMmk(amt)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
 
-                    <button
-                      type="submit"
-                      disabled={isSubmittingDeduct || !onDeductWallet}
-                      className="w-full h-11 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
-                    >
-                      <MinusCircle className="w-4 h-4" />
-                      <span>
-                        {isSubmittingDeduct
-                          ? 'Deducting...'
-                          : parsedFormAmount > 0
-                            ? `Deduct ${formatMmk(parsedFormAmount)} (Silent)`
-                            : 'Deduct Wallet Balance (Silent)'}
-                      </span>
-                    </button>
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#786446] mb-1">
+                            Custom Deduct Amount (MMK)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={deductAmountInput}
+                            onChange={(e) => setDeductAmountInput(e.target.value)}
+                            placeholder="500, 1000, or custom amount"
+                            className="w-full px-3 py-2 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-amber-500"
+                          />
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={isSubmittingDeduct || !onDeductWallet}
+                          className="w-full h-11 rounded-xl bg-amber-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-amber-700 cursor-pointer disabled:opacity-60"
+                        >
+                          <MinusCircle className="w-4 h-4" />
+                          <span>
+                            {isSubmittingDeduct
+                              ? 'Deducting...'
+                              : parsedDeductAmount > 0
+                                ? `Deduct ${formatMmk(parsedDeductAmount)} (Silent)`
+                                : 'Deduct Wallet Balance (Silent)'}
+                          </span>
+                        </button>
+                      </>
+                    )}
                   </form>
 
-                  {/* Customer Wallets List */}
+                  {/* Customer Wallets & Accounts List */}
                   <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h4 className="text-xs font-bold text-[#292012]">
-                          Customer Wallets ({filteredWallets.length})
+                          Customer Accounts &amp; Wallets ({filteredWallets.length})
                         </h4>
                         <p className="text-[10px] text-[#786446] font-mono-num">
-                          Table: users_activity
+                          Phone Number သို့မဟုတ် User ID ဖြင့် ရှာပြီး Add Balance / Deduct / Delete Account ပြုလုပ်နိုင်ပါသည်
                         </p>
                       </div>
                       <input
                         type="text"
                         value={walletSearchInput}
                         onChange={(e) => setWalletSearchInput(e.target.value)}
-                        placeholder="Search name, phone, email, UID..."
+                        placeholder="Search phone, UID, email, name..."
                         className="w-full sm:w-56 px-3 py-1.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-[11px] text-[#292012] outline-none focus:border-emerald-500"
                       />
                     </div>
@@ -4626,64 +5189,108 @@ export function AdminPanelModal({
                           : 'ရှာဖွေမှုနှင့် ကိုက်ညီသော Customer မရှိပါ။'}
                       </div>
                     ) : (
-                      <div className="space-y-2 max-h-[360px] overflow-y-auto pr-0.5">
-                        {filteredWallets.map((wallet) => (
-                          <div
-                            key={wallet.userId}
-                            className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-xs font-bold text-[#292012]">
-                                  {wallet.userName || 'Customer'}
-                                </span>
-                                {wallet.userPhone && (
-                                  <span className="font-mono-num text-[11px] font-bold text-[#786446]">
-                                    {wallet.userPhone}
+                      <div className="space-y-2 max-h-[380px] overflow-y-auto pr-0.5">
+                        {filteredWallets.map((wallet) => {
+                          const displayLabel =
+                            wallet.userName || wallet.userPhone || wallet.userEmail || wallet.userId;
+                          return (
+                            <div
+                              key={wallet.userId}
+                              className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-bold text-[#292012]">
+                                    {wallet.userName || 'Customer'}
                                   </span>
-                                )}
-                                {wallet.userEmail && (
-                                  <span className="font-mono-num text-[11px] text-[#786446]">
-                                    {wallet.userEmail}
-                                  </span>
-                                )}
+                                  {wallet.userPhone && (
+                                    <span className="font-mono-num text-[11px] font-bold text-[#786446]">
+                                      {wallet.userPhone}
+                                    </span>
+                                  )}
+                                  {wallet.userEmail && (
+                                    <span className="font-mono-num text-[11px] text-[#786446]">
+                                      {wallet.userEmail}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-mono-num text-[10px] text-[#9c8665] truncate">
+                                  UID: {wallet.userId}
+                                  {wallet.lastLoginAt ? ` · Last active: ${wallet.lastLoginAt}` : ''}
+                                </div>
                               </div>
-                              <div className="font-mono-num text-[10px] text-[#9c8665] truncate">
-                                UID: {wallet.userId}
-                                {wallet.lastLoginAt ? ` · Last active: ${wallet.lastLoginAt}` : ''}
-                              </div>
-                            </div>
 
-                            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-                              <span className="font-mono-num text-xs font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
-                                {formatMmk(wallet.walletBalance)}
-                              </span>
-                              {onDeductWallet && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDeductUserIdInput(wallet.userId || '');
-                                    setDeductEmailInput(wallet.userEmail || '');
-                                    setDeductPhoneInput(wallet.userPhone || '');
-                                    setDeductUserNameInput(wallet.userName || '');
-                                    handleOpenQuickDeductModal({
-                                      userId: wallet.userId,
-                                      email: wallet.userEmail,
-                                      phone: wallet.userPhone,
-                                      userName: wallet.userName,
-                                      sourceLabel:
-                                        wallet.userName || wallet.userPhone || wallet.userEmail || wallet.userId,
-                                    });
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700 cursor-pointer"
-                                >
-                                  <MinusCircle className="w-3 h-3" />
-                                  <span>Deduct</span>
-                                </button>
-                              )}
+                              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-1.5 shrink-0">
+                                <span className="font-mono-num text-xs font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                                  {formatMmk(wallet.walletBalance)}
+                                </span>
+                                {onAddWallet && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeductUserIdInput(wallet.userId || '');
+                                      setDeductEmailInput(wallet.userEmail || '');
+                                      setDeductPhoneInput(wallet.userPhone || '');
+                                      setDeductUserNameInput(wallet.userName || '');
+                                      handleOpenQuickAddModal({
+                                        userId: wallet.userId,
+                                        email: wallet.userEmail,
+                                        phone: wallet.userPhone,
+                                        userName: wallet.userName,
+                                        sourceLabel: displayLabel,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700 cursor-pointer"
+                                  >
+                                    <PlusCircle className="w-3 h-3" />
+                                    <span>Add Balance</span>
+                                  </button>
+                                )}
+                                {onDeductWallet && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeductUserIdInput(wallet.userId || '');
+                                      setDeductEmailInput(wallet.userEmail || '');
+                                      setDeductPhoneInput(wallet.userPhone || '');
+                                      setDeductUserNameInput(wallet.userName || '');
+                                      handleOpenQuickDeductModal({
+                                        userId: wallet.userId,
+                                        email: wallet.userEmail,
+                                        phone: wallet.userPhone,
+                                        userName: wallet.userName,
+                                        sourceLabel: displayLabel,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold hover:bg-amber-100 cursor-pointer"
+                                  >
+                                    <MinusCircle className="w-3 h-3" />
+                                    <span>Deduct</span>
+                                  </button>
+                                )}
+                                {onDeleteUserAccount && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOpenDeleteAccountModal({
+                                        userId: wallet.userId,
+                                        email: wallet.userEmail,
+                                        phone: wallet.userPhone,
+                                        userName: wallet.userName,
+                                        sourceLabel: displayLabel,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                    title="Delete Account Permanently"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Delete</span>
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -4803,6 +5410,58 @@ export function AdminPanelModal({
                       </div>
 
                       <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Payment Logo Image (Optional · URL or Upload)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="w-10 h-10 rounded-lg border border-[#e8cfa0] bg-white flex items-center justify-center overflow-hidden shrink-0">
+                            {newPayLogoUrl.trim() ? (
+                              <img
+                                src={newPayLogoUrl.trim()}
+                                alt="New payment logo preview"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-contain rounded-lg"
+                              />
+                            ) : (
+                              <span className="text-[10px] font-extrabold text-[#786446]">
+                                {(newPayShortCode || newPayProvider || 'PAY').slice(0, 4)}
+                              </span>
+                            )}
+                          </div>
+                          <input
+                            type="text"
+                            value={newPayLogoUrl}
+                            onChange={(e) => setNewPayLogoUrl(e.target.value)}
+                            placeholder="https://... or upload logo"
+                            className="flex-1 min-w-[150px] px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                          />
+                          <label className="px-2.5 py-1.5 rounded-lg bg-[#fef3c7] border border-[#e8cfa0] text-[#b45309] hover:brightness-95 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                            <ImagePlus className="w-3.5 h-3.5" />
+                            <span>{isUploadingNewPayLogo ? 'Uploading...' : 'Upload Logo'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              disabled={isUploadingNewPayLogo}
+                              className="hidden"
+                              onChange={(e) => {
+                                void handlePaymentLogoUpload('new', e.target.files?.[0]);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          {newPayLogoUrl.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setNewPayLogoUrl('')}
+                              className="px-2 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
                         <span className="block text-[10px] font-bold text-[#786446] mb-1.5">
                           Badge Theme Color
                         </span>
@@ -4889,11 +5548,28 @@ export function AdminPanelModal({
                         >
                           <div className="flex items-center justify-between gap-2.5">
                             <div className="flex items-center gap-2.5 min-w-0">
-                              <span
-                                className={`px-2 py-1 rounded-lg border text-[10px] font-extrabold shrink-0 ${acc.brandBg} ${acc.brandText}`}
-                              >
-                                {acc.shortCode}
-                              </span>
+                              {acc.logoUrl && !failedAdminPayLogoIds[acc.id] ? (
+                                <div className="w-9 h-9 rounded-lg border border-[#e8cfa0] bg-white p-0.5 flex items-center justify-center overflow-hidden shrink-0">
+                                  <img
+                                    src={acc.logoUrl}
+                                    alt={`${acc.provider} logo`}
+                                    referrerPolicy="no-referrer"
+                                    onError={() =>
+                                      setFailedAdminPayLogoIds((prev) => ({
+                                        ...prev,
+                                        [acc.id]: true,
+                                      }))
+                                    }
+                                    className="w-full h-full object-contain rounded-md"
+                                  />
+                                </div>
+                              ) : (
+                                <span
+                                  className={`px-2 py-1 rounded-lg border text-[10px] font-extrabold shrink-0 ${acc.brandBg} ${acc.brandText}`}
+                                >
+                                  {acc.shortCode}
+                                </span>
+                              )}
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-xs font-bold text-[#292012] truncate">
@@ -5077,6 +5753,58 @@ export function AdminPanelModal({
                                       </button>
                                     );
                                   })}
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                  Payment Logo Image (Optional · URL or Upload)
+                                </label>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <div className="w-10 h-10 rounded-lg border border-[#e8cfa0] bg-white flex items-center justify-center overflow-hidden shrink-0">
+                                    {editPayLogoUrl.trim() ? (
+                                      <img
+                                        src={editPayLogoUrl.trim()}
+                                        alt={`${editPayProvider || acc.provider} logo`}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-contain rounded-lg"
+                                      />
+                                    ) : (
+                                      <span className="text-[10px] font-extrabold text-[#786446]">
+                                        {(editPayShortCode || acc.shortCode || 'PAY').slice(0, 4)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={editPayLogoUrl}
+                                    onChange={(e) => setEditPayLogoUrl(e.target.value)}
+                                    placeholder="https://... or upload logo"
+                                    className="flex-1 min-w-[150px] px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                                  />
+                                  <label className="px-2.5 py-1.5 rounded-lg bg-[#fef3c7] border border-[#e8cfa0] text-[#b45309] hover:brightness-95 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                                    <ImagePlus className="w-3.5 h-3.5" />
+                                    <span>{isUploadingEditPayLogo ? 'Uploading...' : 'Upload Logo'}</span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      disabled={isUploadingEditPayLogo}
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        void handlePaymentLogoUpload('edit', e.target.files?.[0]);
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                  {editPayLogoUrl.trim() && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditPayLogoUrl('')}
+                                      className="px-2 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                                    >
+                                      Remove Logo
+                                    </button>
+                                  )}
                                 </div>
                               </div>
 
@@ -5529,19 +6257,18 @@ export function AdminPanelModal({
             {/* TAB: MAIN PROMOTIONAL BANNER & GAME NEWS/EVENTS MANAGER */}
             {activeTab === 'newsbanner' && (
               <div className="space-y-4">
-                {/* Section 1: Main Promotional Banner Editor */}
-                <form
-                  onSubmit={handleSaveMainBanner}
-                  className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3.5"
-                >
+                {/* Section 1: Main Promotional Banner Auto-Slide Carousel Manager */}
+                <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3.5">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
                         <Sparkles className="w-4 h-4 text-purple-600 shrink-0" />
-                        <span>Main Promotional Banner (Search Bar အောက်ရှိ ပင်မ Banner)</span>
+                        <span>
+                          Main Banner Carousel Manager ({bannerCards.length} Cards)
+                        </span>
                       </h3>
                       <p className="text-[11px] text-[#786446] mt-0.5">
-                        Storefront ၏ Search Bar အောက်တွင် ပြသမည့် ပင်မ Banner စာသား၊ Tag၊ ပုံ နှင့် Show/Hide ကို ချိန်ညှိနိုင်ပါသည်။
+                        Storefront Search Bar အောက်တွင် Banner Card များစွာကို Auto-Slide Carousel ဖြင့် ပြသနိုင်ပြီး စက္ကန့် Timer ကို စိတ်ကြိုက်သတ်မှတ်နိုင်ပါသည်။
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -5559,7 +6286,7 @@ export function AdminPanelModal({
                         ) : (
                           <EyeOff className="w-3.5 h-3.5" />
                         )}
-                        <span>{bannerEnabledInput ? 'Shown (ပြသနေသည်)' : 'Hidden (ပိတ်ထားသည်)'}</span>
+                        <span>{bannerEnabledInput ? 'Carousel Shown' : 'Carousel Hidden'}</span>
                       </button>
 
                       <button
@@ -5570,136 +6297,458 @@ export function AdminPanelModal({
                         <RotateCcw className="w-3 h-3" />
                         <span>Reset</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAddBannerCardOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{addBannerCardOpen ? 'Close Form' : 'Add New Banner Card'}</span>
+                      </button>
                     </div>
                   </div>
 
-                  {/* Live Pastel Lavender Card Preview */}
-                  <div className="space-y-1.5">
-                    <span className="block text-[10px] font-bold uppercase tracking-wide text-[#786446]">
-                      Live Banner Preview (Pastel Purple / Lavender Card)
-                    </span>
-                    <div
-                      className={`rounded-2xl overflow-hidden bg-gradient-to-br from-[#f5f3ff] via-[#ede9fe] to-[#e0e7ff] border border-[#d8b4fe]/80 p-3.5 flex items-center justify-between gap-3 transition-opacity ${
-                        bannerEnabledInput ? 'opacity-100' : 'opacity-50'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        {bannerBadgeInput.trim() && (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] font-extrabold uppercase tracking-wide">
-                            <Sparkles className="w-2.5 h-2.5 shrink-0" />
-                            <span className="truncate">{bannerBadgeInput.trim()}</span>
-                          </div>
-                        )}
-                        <div className="text-sm font-extrabold text-[#2e1065] leading-snug truncate">
-                          {bannerTitleInput.trim() || DEFAULT_MAIN_BANNER.title}
-                        </div>
-                        {bannerAnnouncementInput.trim() && (
-                          <p className="text-[11px] text-[#4c1d95]/90 leading-relaxed line-clamp-2">
-                            {bannerAnnouncementInput.trim()}
-                          </p>
-                        )}
+                  {/* Auto-Slide Timer Setting */}
+                  <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-200 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#2e1065]">
+                        <Clock className="w-3.5 h-3.5 text-purple-700 shrink-0" />
+                        <span>Auto-Slide Interval (ရွှေ့မည့် စက္ကန့်သတ်မှတ်ရန်)</span>
                       </div>
-                      {bannerImageInput.trim() && (
-                        <div className="w-16 h-16 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/80 shrink-0">
-                          <img
-                            src={bannerImageInput.trim()}
-                            alt="Banner preview"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                      )}
+                      <span className="font-mono-num text-[11px] font-bold text-purple-800">
+                        Current: {bannerSlideIntervalInput}s
+                      </span>
                     </div>
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                        Shop Title (ပင်မ ခေါင်းစဉ်)
-                      </label>
-                      <input
-                        type="text"
-                        value={bannerTitleInput}
-                        onChange={(e) => setBannerTitleInput(e.target.value)}
-                        placeholder="Yan Yan Gaming Shop"
-                        className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-purple-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                        Badge / Tag Text
-                      </label>
-                      <input
-                        type="text"
-                        value={bannerBadgeInput}
-                        onChange={(e) => setBannerBadgeInput(e.target.value)}
-                        placeholder="e.g. 24/7 Instant Delivery"
-                        className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                      Announcement Text (ဆိုင်ဖွင့်ချိန် / ကြေညာချက် စာသား)
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={bannerAnnouncementInput}
-                      onChange={(e) => setBannerAnnouncementInput(e.target.value)}
-                      placeholder="24 နာရီပတ်လုံး Game Top-Up နှင့် Wallet ငွေဖြည့်ဝန်ဆောင်မှုများ..."
-                      className="w-full px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500 resize-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
-                      Banner Image URL or Upload (Optional)
-                    </label>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={bannerImageInput}
-                        onChange={(e) => setBannerImageInput(e.target.value)}
-                        placeholder="https://... or upload an image"
-                        className="flex-1 min-w-[180px] px-2.5 py-2 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
-                      />
-                      <label className="px-3 py-2 rounded-lg bg-purple-100 text-purple-800 hover:bg-purple-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
-                        <ImagePlus className="w-3.5 h-3.5" />
-                        <span>{isUploadingBannerImg ? 'Uploading...' : 'Upload Image'}</span>
+                      {[3, 5, 8, 10].map((sec) => {
+                        const selected = bannerSlideIntervalInput === sec;
+                        return (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => handleSaveBannerInterval(sec)}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold font-mono-num border cursor-pointer transition-colors ${
+                              selected
+                                ? 'bg-purple-700 border-purple-700 text-white shadow-xs'
+                                : 'bg-white border-purple-200 text-purple-900 hover:bg-purple-100'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        );
+                      })}
+
+                      <div className="flex items-center gap-1.5 ml-auto">
                         <input
-                          type="file"
-                          accept="image/*"
-                          disabled={isUploadingBannerImg}
-                          className="hidden"
-                          onChange={(e) => {
-                            void handleBannerImageUpload(e.target.files?.[0]);
-                            e.target.value = '';
-                          }}
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={bannerSlideIntervalInput}
+                          onChange={(e) =>
+                            setBannerSlideIntervalInput(
+                              Math.max(1, Math.min(60, Number(e.target.value) || 1)),
+                            )
+                          }
+                          aria-label="Custom auto-slide interval in seconds"
+                          className="w-16 px-2 py-1.5 rounded-lg bg-white border border-purple-300 font-mono-num text-xs font-bold text-[#292012] text-center outline-none focus:border-purple-600"
                         />
-                      </label>
-                      {bannerImageInput.trim() && (
+                        <span className="text-[11px] font-bold text-[#786446]">sec</span>
                         <button
                           type="button"
-                          onClick={() => setBannerImageInput('')}
-                          className="px-2.5 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                          onClick={() => handleSaveBannerInterval()}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#292012] text-[#fef3c7] text-[11px] font-bold cursor-pointer"
                         >
-                          Remove Img
+                          <Save className="w-3 h-3" />
+                          <span>Save Timer</span>
                         </button>
-                      )}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="submit"
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer shadow-xs"
+                  {/* + Add New Banner Card Form */}
+                  {addBannerCardOpen && (
+                    <form
+                      onSubmit={handleAddBannerCard}
+                      className="p-3.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] space-y-2.5"
                     >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>Save Main Banner</span>
-                    </button>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#292012]">
+                          + Add New Banner Card (Banner Card အသစ်ထည့်ရန်)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAddBannerCardOpen(false)}
+                          className="text-[11px] font-bold text-[#786446] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Title (ပင်မ ခေါင်းစဉ်)
+                          </label>
+                          <input
+                            type="text"
+                            value={newBannerTitleInput}
+                            onChange={(e) => setNewBannerTitleInput(e.target.value)}
+                            placeholder="e.g. MLBB Weekly Diamond Pass Promo"
+                            className="w-full px-2.5 py-2 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                            Badge / Tag (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={newBannerBadgeInput}
+                            onChange={(e) => setNewBannerBadgeInput(e.target.value)}
+                            placeholder="e.g. Hot Promo · 24/7 Instant"
+                            className="w-full px-2.5 py-2 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Announcement / Description Text
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={newBannerAnnouncementInput}
+                          onChange={(e) => setNewBannerAnnouncementInput(e.target.value)}
+                          placeholder="ကြေညာချက် သို့မဟုတ် Promotion အသေးစိတ် စာသား..."
+                          className="w-full px-2.5 py-2 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500 resize-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Banner Image URL or Upload (Optional)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={newBannerImageInput}
+                            onChange={(e) => setNewBannerImageInput(e.target.value)}
+                            placeholder="https://... or upload an image"
+                            className="flex-1 min-w-[180px] px-2.5 py-2 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-purple-500"
+                          />
+                          <label className="px-3 py-2 rounded-lg bg-purple-100 text-purple-800 hover:bg-purple-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                            <ImagePlus className="w-3.5 h-3.5" />
+                            <span>{isUploadingNewBannerImg ? 'Uploading...' : 'Upload Image'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              disabled={isUploadingNewBannerImg}
+                              className="hidden"
+                              onChange={(e) => {
+                                void handleBannerCardImageUpload('new', e.target.files?.[0]);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          {newBannerImageInput.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setNewBannerImageInput('')}
+                              className="px-2.5 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                            >
+                              Remove Img
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#292012] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newBannerEnabledInput}
+                            onChange={(e) => setNewBannerEnabledInput(e.target.checked)}
+                            className="w-4 h-4 accent-purple-700"
+                          />
+                          <span>Show in Carousel</span>
+                        </label>
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Save Banner Card</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* Banner Cards List */}
+                  <div className="space-y-2.5">
+                    {bannerCards.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-[#e8cfa0] bg-[#fffaf0] p-6 text-center space-y-2">
+                        <p className="text-xs font-bold text-[#292012]">
+                          Main Banner Card မရှိသေးပါ။
+                        </p>
+                        <p className="text-[11px] text-[#786446]">
+                          &ldquo;Add New Banner Card&rdquo; ကိုနှိပ်ပြီး Banner Card အသစ်များ ထည့်သွင်းနိုင်ပါသည်။
+                        </p>
+                      </div>
+                    ) : (
+                      bannerCards.map((card, cardIdx) => {
+                        const isEditingCard = editingBannerCardId === card.id;
+                        const isConfirmDeleteCard = confirmDeleteBannerCardId === card.id;
+                        const isCardEnabled = card.enabled !== false;
+                        return (
+                          <div
+                            key={card.id}
+                            className={`rounded-2xl border p-3 space-y-2.5 transition-opacity ${
+                              isCardEnabled
+                                ? 'bg-gradient-to-br from-[#faf8ff] via-[#f5f3ff] to-[#eef2ff] border-[#d8b4fe]/90'
+                                : 'bg-stone-50 border-dashed border-stone-300 opacity-75'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2.5">
+                              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                <span className="w-6 h-6 rounded-lg bg-purple-700 text-white font-mono-num text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                                  {cardIdx + 1}
+                                </span>
+                                {card.imageUrl && (
+                                  <div className="w-14 h-14 rounded-xl overflow-hidden border border-[#c4b5fd] bg-white shrink-0">
+                                    <img
+                                      src={card.imageUrl}
+                                      alt={card.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  {card.badgeText && (
+                                    <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ddd6fe] text-[#5b21b6] text-[10px] font-extrabold uppercase tracking-wide">
+                                      <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                                      <span className="truncate">{card.badgeText}</span>
+                                    </div>
+                                  )}
+                                  <div className="text-xs sm:text-sm font-extrabold text-[#2e1065] leading-snug truncate">
+                                    {card.title}
+                                  </div>
+                                  {card.announcementText && (
+                                    <p className="text-[11px] text-[#4c1d95]/90 leading-relaxed line-clamp-2">
+                                      {card.announcementText}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label="Move banner card up"
+                                  disabled={cardIdx === 0}
+                                  onClick={() => handleMoveBannerCard(cardIdx, -1)}
+                                  className="w-7 h-7 rounded-lg bg-white border border-purple-200 text-purple-800 flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Move banner card down"
+                                  disabled={cardIdx === bannerCards.length - 1}
+                                  onClick={() => handleMoveBannerCard(cardIdx, 1)}
+                                  className="w-7 h-7 rounded-lg bg-white border border-purple-200 text-purple-800 flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleBannerCardEnabled(card.id)}
+                                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                                    isCardEnabled
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                      : 'bg-white border-stone-300 text-stone-600'
+                                  }`}
+                                >
+                                  {isCardEnabled ? (
+                                    <Eye className="w-3 h-3" />
+                                  ) : (
+                                    <EyeOff className="w-3 h-3" />
+                                  )}
+                                  <span>{isCardEnabled ? 'Shown' : 'Hidden'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isEditingCard
+                                      ? setEditingBannerCardId(null)
+                                      : startEditBannerCard(card)
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-[#fef3c7] text-[#b45309] text-[11px] font-bold cursor-pointer"
+                                >
+                                  {isEditingCard ? 'Close' : 'Edit'}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete banner card ${card.title}`}
+                                  onClick={() =>
+                                    setConfirmDeleteBannerCardId(
+                                      isConfirmDeleteCard ? null : card.id,
+                                    )
+                                  }
+                                  className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer ${
+                                    isConfirmDeleteCard
+                                      ? 'bg-red-600 text-white'
+                                      : 'bg-white border border-red-200 text-red-600 hover:bg-red-50'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isConfirmDeleteCard && (
+                              <div
+                                role="alertdialog"
+                                className="p-2.5 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <span className="text-[11px] font-bold text-red-800">
+                                  Delete &ldquo;{card.title}&rdquo; banner card?
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteBannerCardId(null)}
+                                    className="px-2.5 py-1 rounded-lg bg-white border border-red-200 text-[11px] font-bold text-[#292012] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteBannerCard(card.id)}
+                                    className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Confirm Delete
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {isEditingCard && (
+                              <div className="pt-2.5 border-t border-purple-200 space-y-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Title (ပင်မ ခေါင်းစဉ်)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editBannerTitleInput}
+                                      onChange={(e) => setEditBannerTitleInput(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs font-bold text-[#292012] outline-none focus:border-purple-600"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                      Badge / Tag Text
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editBannerBadgeInput}
+                                      onChange={(e) => setEditBannerBadgeInput(e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-600"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Announcement / Description Text
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editBannerAnnouncementInput}
+                                    onChange={(e) =>
+                                      setEditBannerAnnouncementInput(e.target.value)
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-600 resize-none"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Banner Image URL or Upload (Optional)
+                                  </label>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={editBannerImageInput}
+                                      onChange={(e) => setEditBannerImageInput(e.target.value)}
+                                      placeholder="https://... or upload an image"
+                                      className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs text-[#292012] outline-none focus:border-purple-600"
+                                    />
+                                    <label className="px-2.5 py-1.5 rounded-lg bg-purple-100 text-purple-800 hover:bg-purple-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                                      <ImagePlus className="w-3.5 h-3.5" />
+                                      <span>
+                                        {isUploadingEditBannerImg ? 'Uploading...' : 'Upload Image'}
+                                      </span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        disabled={isUploadingEditBannerImg}
+                                        className="hidden"
+                                        onChange={(e) => {
+                                          void handleBannerCardImageUpload(
+                                            'edit',
+                                            e.target.files?.[0],
+                                          );
+                                          e.target.value = '';
+                                        }}
+                                      />
+                                    </label>
+                                    {editBannerImageInput.trim() && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditBannerImageInput('')}
+                                        className="px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold cursor-pointer shrink-0"
+                                      >
+                                        Remove Img
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 pt-1">
+                                  <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#292012] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editBannerEnabledInput}
+                                      onChange={(e) =>
+                                        setEditBannerEnabledInput(e.target.checked)
+                                      }
+                                      className="w-4 h-4 accent-purple-700"
+                                    />
+                                    <span>Visible in Carousel</span>
+                                  </label>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveBannerCardEdit(card.id)}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer"
+                                  >
+                                    <Save className="w-3.5 h-3.5" />
+                                    <span>Save Card</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
                   </div>
-                </form>
+                </div>
 
                 {/* Section 2: Game News & Events Manager */}
                 <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
@@ -8456,12 +9505,18 @@ export function AdminPanelModal({
                     })()}
 
                     <div className="rounded-xl bg-sky-50/70 border border-sky-200 px-3 py-2 text-[10px] text-sky-900 space-y-0.5">
-                      <div className="font-bold">Telegram Admin Commands (Silent Wallet Control):</div>
+                      <div className="font-bold">Telegram Admin Bot Commands (Wallet &amp; Account Control):</div>
+                      <div className="font-mono-num">
+                        • /addbalance &lt;phone|email|userId&gt; &lt;amount&gt; (e.g. /addbalance 09123456789 5000)
+                      </div>
                       <div className="font-mono-num">
                         • /deduct &lt;phone|email|userId&gt; &lt;amount&gt; (e.g. /deduct 09123456789 500)
                       </div>
                       <div className="font-mono-num">
-                        • /balance &lt;phone|email|userId&gt; · Or tap 💸 ငွေနှုတ်မည် under any Order/Recharge alert
+                        • /balance &lt;phone|email|userId&gt; · Check current wallet balance
+                      </div>
+                      <div className="font-mono-num">
+                        • /deleteaccount &lt;phone|email|userId&gt; · Delete account (with inline confirmation)
                       </div>
                     </div>
                   </div>
@@ -9540,6 +10595,287 @@ export function AdminPanelModal({
                       </div>
                     </div>
                   </form>
+                </div>
+              );
+            })()}
+
+            {/* Quick Admin Add Balance Modal */}
+            {addModalTarget && (() => {
+              const liveMatched = findCustomerWalletRecord(addModalTarget);
+              const currentBal =
+                liveMatched?.walletBalance ?? addModalTarget.currentBalance;
+              const parsedModalAmount = Math.max(
+                0,
+                Math.round(Number(addModalAmountInput.replace(/,/g, '').trim()) || 0),
+              );
+              const afterBal =
+                typeof currentBal === 'number'
+                  ? currentBal + parsedModalAmount
+                  : null;
+
+              return (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="quick-add-wallet-modal-title"
+                  onClick={() => {
+                    setAddModalTarget(null);
+                    setAddModalAmountInput('5000');
+                    setAddModalNoteInput('');
+                  }}
+                  className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+                >
+                  <form
+                    onSubmit={handleConfirmQuickAddModal}
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-emerald-200 shadow-2xl overflow-hidden"
+                  >
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-emerald-100 bg-white">
+                      <div className="min-w-0">
+                        <h3
+                          id="quick-add-wallet-modal-title"
+                          className="text-sm font-bold text-emerald-800 truncate flex items-center gap-1.5"
+                        >
+                          <PlusCircle className="w-4 h-4 shrink-0" />
+                          <span>Add Balance ({addModalTarget.sourceLabel})</span>
+                        </h3>
+                        <p className="text-[11px] text-[#786446] truncate font-mono-num">
+                          {[
+                            addModalTarget.userName,
+                            addModalTarget.phone,
+                            addModalTarget.email,
+                            addModalTarget.userId,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddModalTarget(null);
+                          setAddModalAmountInput('5000');
+                          setAddModalNoteInput('');
+                        }}
+                        aria-label="Close add balance modal"
+                        className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="p-4 space-y-3">
+                      {typeof currentBal === 'number' && (
+                        <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center justify-between font-mono-num text-[11px]">
+                          <span className="font-bold text-emerald-900">
+                            Current Balance: {formatMmk(currentBal)}
+                          </span>
+                          {parsedModalAmount > 0 && afterBal !== null && (
+                            <span className="font-bold text-emerald-700">
+                              After Add: {formatMmk(afterBal)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {QUICK_ADD_AMOUNTS.map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => setAddModalAmountInput(String(amt))}
+                            className={`px-2.5 py-1.5 rounded-lg font-mono-num text-[11px] font-bold border transition-colors cursor-pointer ${
+                              parsedModalAmount === amt
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white text-[#292012] border-[#e8cfa0] hover:border-emerald-400'
+                            }`}
+                          >
+                            +{formatMmk(amt)}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="admin-quick-add-amount"
+                          className="block text-[11px] font-bold text-[#786446] mb-1"
+                        >
+                          Add Amount (MMK)
+                        </label>
+                        <input
+                          id="admin-quick-add-amount"
+                          type="number"
+                          min={1}
+                          step={1}
+                          autoFocus
+                          value={addModalAmountInput}
+                          onChange={(e) => setAddModalAmountInput(e.target.value)}
+                          placeholder="5000, 10000, or custom amount"
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="admin-quick-add-note"
+                          className="block text-[11px] font-bold text-[#786446] mb-1"
+                        >
+                          Note (Optional)
+                        </label>
+                        <input
+                          id="admin-quick-add-note"
+                          type="text"
+                          value={addModalNoteInput}
+                          onChange={(e) => setAddModalNoteInput(e.target.value)}
+                          placeholder="e.g. Manual Top-up / Bonus"
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <p className="text-[10px] text-[#786446]">
+                        * လက်ရှိ Wallet လက်ကျန်ငွေထဲသို့ ပေါင်းထည့်ပေးမည်ဖြစ်ပြီး Transaction History တွင် &quot;Admin Added&quot; အဖြစ် မှတ်တမ်းတင်ပေးပါမည်။
+                      </p>
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddModalTarget(null);
+                            setAddModalAmountInput('5000');
+                            setAddModalNoteInput('');
+                          }}
+                          className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSubmittingAddWallet}
+                          className="flex-1 h-11 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 cursor-pointer disabled:opacity-60"
+                        >
+                          {isSubmittingAddWallet ? 'Adding...' : 'Confirm Add Balance'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                </div>
+              );
+            })()}
+
+            {/* Delete Customer Account Confirmation Modal */}
+            {deleteAccountModalTarget && (() => {
+              const liveMatched = findCustomerWalletRecord(deleteAccountModalTarget);
+              const currentBal =
+                liveMatched?.walletBalance ?? deleteAccountModalTarget.currentBalance;
+
+              return (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="delete-account-modal-title"
+                  onClick={() => {
+                    if (!isSubmittingDeleteAccount) {
+                      setDeleteAccountModalTarget(null);
+                    }
+                  }}
+                  className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+                >
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-red-200 shadow-2xl overflow-hidden"
+                  >
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-red-100 bg-white">
+                      <div className="min-w-0">
+                        <h3
+                          id="delete-account-modal-title"
+                          className="text-sm font-bold text-red-700 truncate flex items-center gap-1.5"
+                        >
+                          <UserX className="w-4 h-4 shrink-0" />
+                          <span>Delete Customer Account</span>
+                        </h3>
+                        <p className="text-[11px] text-[#786446] truncate">
+                          {deleteAccountModalTarget.sourceLabel}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSubmittingDeleteAccount}
+                        onClick={() => setDeleteAccountModalTarget(null)}
+                        aria-label="Close delete account modal"
+                        className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer disabled:opacity-50"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="p-4 space-y-3">
+                      <div className="rounded-xl bg-red-50 border border-red-200 p-3 space-y-1.5">
+                        <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
+                          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                          <span>ဒီ Account ကို အပြီးဖျက်မှာ သေချာပါသလား?</span>
+                        </div>
+                        <p className="text-[11px] text-red-700 leading-relaxed">
+                          <span className="font-mono-num">users_activity</span>,{' '}
+                          <span className="font-mono-num">profiles</span> နှင့် Supabase Auth (
+                          <span className="font-mono-num">auth.users</span>) ထဲမှ Account အချက်အလက်များကို အပြီးတိုင် ဖျက်သိမ်းပါမည်။ ဖျက်ပြီးပါက Customer သည် ဤ Phone Number / Email ဖြင့် အကောင့်အသစ် ပြန်လည်ဖွင့်လှစ်နိုင်ပါမည်။
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl bg-white border border-[#f3e4c3] p-3 space-y-1 text-[11px] font-mono-num">
+                        {deleteAccountModalTarget.userName && (
+                          <div className="text-[#292012]">
+                            <span className="text-[#786446]">Name: </span>
+                            <span className="font-bold">{deleteAccountModalTarget.userName}</span>
+                          </div>
+                        )}
+                        {deleteAccountModalTarget.phone && (
+                          <div className="text-[#292012]">
+                            <span className="text-[#786446]">Phone: </span>
+                            <span className="font-bold">{deleteAccountModalTarget.phone}</span>
+                          </div>
+                        )}
+                        {deleteAccountModalTarget.email && (
+                          <div className="text-[#292012] break-all">
+                            <span className="text-[#786446]">Email: </span>
+                            <span className="font-bold">{deleteAccountModalTarget.email}</span>
+                          </div>
+                        )}
+                        {deleteAccountModalTarget.userId && (
+                          <div className="text-[#292012] break-all">
+                            <span className="text-[#786446]">UID: </span>
+                            <span>{deleteAccountModalTarget.userId}</span>
+                          </div>
+                        )}
+                        {typeof currentBal === 'number' && (
+                          <div className="text-emerald-700 font-bold pt-0.5">
+                            Wallet Balance: {formatMmk(currentBal)}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isSubmittingDeleteAccount}
+                          onClick={() => setDeleteAccountModalTarget(null)}
+                          className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSubmittingDeleteAccount}
+                          onClick={() => void handleConfirmDeleteAccount()}
+                          className="flex-1 h-11 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>
+                            {isSubmittingDeleteAccount ? 'Deleting...' : 'Confirm Delete Account'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               );
             })()}

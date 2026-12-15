@@ -382,8 +382,22 @@ export function PaymentGuideModal({
       onClose={onClose}
     >
       <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 space-y-2">
-        <div className="flex items-center gap-2 text-xs font-bold text-[var(--ink-main)]">
-          <BookOpen className="w-4 h-4 text-[var(--theme-accent-text)]" />
+        <div className="flex items-center gap-2.5 text-xs font-bold text-[var(--ink-main)]">
+          {account.logoUrl ? (
+            <div className="w-8 h-8 rounded-lg border border-[var(--border-soft)] bg-white p-0.5 flex items-center justify-center overflow-hidden shrink-0">
+              <img
+                src={account.logoUrl}
+                alt={`${account.provider} logo`}
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
+                className="w-full h-full object-contain rounded-md"
+              />
+            </div>
+          ) : (
+            <BookOpen className="w-4 h-4 text-[var(--theme-accent-text)] shrink-0" />
+          )}
           <span>ငွေလွှဲပြုလုပ်ပုံ အဆင့်ဆင့်</span>
         </div>
         <ol className="space-y-2 text-xs text-[var(--ink-muted)] list-decimal list-inside">

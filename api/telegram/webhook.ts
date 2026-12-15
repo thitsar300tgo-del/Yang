@@ -12,6 +12,10 @@ export default async function handler(
   res: VercelResponseLike,
 ): Promise<void> {
   try {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendJson(res, 200, { ok: true, endpoint: 'telegram-webhook' });
+      return;
+    }
     if (req.method !== 'POST') {
       sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
       return;
@@ -21,9 +25,11 @@ export default async function handler(
     const result = await handleTelegramWebhook(secretHeader, body);
     sendJson(res, result.statusCode, result.payload);
   } catch (err) {
-    sendJson(res, 500, {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Internal server error',
+    console.error('[api/telegram/webhook] Unexpected error:', err);
+    sendJson(res, 200, {
+      ok: true,
+      handled: false,
+      error: err instanceof Error ? err.message : 'Internal webhook error',
     });
   }
 }

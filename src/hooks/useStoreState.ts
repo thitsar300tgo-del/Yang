@@ -19,7 +19,9 @@ import {
   notifyTelegramRecharge,
   performAdminCloudAction,
   playCloudSpinWheel,
+  removeLocalDirectoryEntry,
   syncShopSettingsToCloud,
+  type DeletedAccountSummary,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
 import {
@@ -61,7 +63,7 @@ import {
   matchesWarningRecord,
   normalizeWarningLevel,
 } from '../utils/warning';
-import { hashSecret, verifySecret } from '../utils/crypto';
+import { hashSecret, sanitizeMediaUrl, verifySecret } from '../utils/crypto';
 import { normalizePhone } from '../utils/phone';
 import {
   DEFAULT_SPIN_WHEEL_SETTINGS,
@@ -228,14 +230,25 @@ function normalizeGamesList(list: GameItem[]): GameItem[] {
 function normalizePaymentAccountsList(list: PaymentAccount[]): PaymentAccount[] {
   return (Array.isArray(list) ? list : PAYMENT_ACCOUNTS)
     .filter((p): p is PaymentAccount => Boolean(p && typeof p === 'object'))
-    .map((p) => ({
-      ...p,
-      provider: p.provider || 'Payment',
-      accountNumber: p.accountNumber || '',
-      accountName: p.accountName || '',
-      shortCode: p.shortCode || 'PAY',
-      guideSteps: Array.isArray(p.guideSteps) ? p.guideSteps : [],
-    }));
+    .map((p) => {
+      const rawObj = p as unknown as Record<string, unknown>;
+      const rawLogo =
+        typeof rawObj.logoUrl === 'string'
+          ? rawObj.logoUrl
+          : typeof rawObj.logo_url === 'string'
+            ? rawObj.logo_url
+            : undefined;
+      const cleanLogo = sanitizeMediaUrl(rawLogo);
+      return {
+        ...p,
+        provider: p.provider || 'Payment',
+        accountNumber: p.accountNumber || '',
+        accountName: p.accountName || '',
+        shortCode: p.shortCode || 'PAY',
+        guideSteps: Array.isArray(p.guideSteps) ? p.guideSteps : [],
+        ...(cleanLogo ? { logoUrl: cleanLogo } : { logoUrl: undefined }),
+      };
+    });
 }
 
 function writeStorage<T>(key: string, value: T): void {
@@ -2160,7 +2173,18 @@ export function useStoreState() {
   const updatePaymentAccount = useCallback(
     (id: string, patch: Partial<PaymentAccount>) => {
       setPaymentAccounts((prev) => {
-        const next = prev.map((acc) => (acc.id === id ? { ...acc, ...patch } : acc));
+        const next = prev.map((acc) => {
+          if (acc.id !== id) return acc;
+          const merged: PaymentAccount = { ...acc, ...patch };
+          const hasLogoPatch = Object.prototype.hasOwnProperty.call(patch, 'logoUrl');
+          const cleanLogo = sanitizeMediaUrl(
+            hasLogoPatch ? patch.logoUrl : merged.logoUrl,
+          );
+          return {
+            ...merged,
+            logoUrl: cleanLogo,
+          };
+        });
         pushSettingsSnapshotToCloud({ paymentAccounts: next });
         return next;
       });
@@ -2171,8 +2195,10 @@ export function useStoreState() {
   const addPaymentAccount = useCallback(
     (params: Omit<PaymentAccount, 'id'>): PaymentAccount => {
       const id = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const cleanLogo = sanitizeMediaUrl(params.logoUrl);
       const newAccount: PaymentAccount = {
         ...params,
+        logoUrl: cleanLogo,
         id,
         enabled: params.enabled ?? true,
         isCustom: true,
@@ -3147,6 +3173,325 @@ export function useStoreState() {
     [walletBalance],
   );
 
+  const addCustomerWallet = useCallback(
+    async (params: {
+      userId?: string;
+      email?: string;
+      phone?: string;
+      userName?: string;
+      amount: number;
+      note?: string;
+    }): Promise<{
+      ok: boolean;
+      previousBalance?: number;
+      newBalance?: number;
+      actualAdded?: number;
+      customerWallet?: CustomerWalletRecord;
+      recharge?: RechargeRecord;
+      error?: string;
+    }> => {
+      const cleanUserId = params.userId?.trim() || undefined;
+      const cleanEmail = params.email?.trim().toLowerCase() || undefined;
+      const cleanPhone = params.phone?.trim()
+        ? normalizePhone(params.phone.trim())
+        : undefined;
+      const cleanUserName = params.userName?.trim() || undefined;
+      const cleanNote = params.note?.trim() || undefined;
+      const amount = Math.round(Number(params.amount));
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return {
+          ok: false,
+          error: 'ပေါင်းထည့်မည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။',
+        };
+      }
+
+      if (!cleanUserId && !cleanEmail && !cleanPhone) {
+        return {
+          ok: false,
+          error: 'Email, Phone, သို့မဟုတ် User ID အနည်းဆုံး တစ်ခု ထည့်သွင်းပေးပါ။',
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'add_wallet',
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+          userName: cleanUserName,
+          amount,
+          reason: cleanNote,
+        });
+        if (!res.ok) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
+          const errMsg = res.error || 'Wallet balance addition failed';
+          captureAppError({
+            source: 'admin',
+            action: 'Add Customer Wallet Balance',
+            message: errMsg,
+            endpoint: '/api/admin/action',
+          });
+          return { ok: false, error: errMsg };
+        }
+
+        const updatedWallet = res.customerWallet;
+        if (updatedWallet) {
+          setAdminCustomerWallets((prev) => {
+            const exists = prev.some((w) => w.userId === updatedWallet.userId);
+            if (!exists) return [updatedWallet, ...prev];
+            return prev.map((w) => (w.userId === updatedWallet.userId ? updatedWallet : w));
+          });
+        }
+
+        const addedRecharge = res.recharge;
+        if (addedRecharge) {
+          setAdminRecharges((prev) => [
+            addedRecharge,
+            ...prev.filter((r) => r.id !== addedRecharge.id),
+          ]);
+        }
+
+        const currentUser = latestRef.current.user;
+        if (currentUser) {
+          const activePhone = normalizePhone(currentUser.phone || '');
+          const activeEmail = (currentUser.email || '').trim().toLowerCase();
+          const matchedActive =
+            (updatedWallet &&
+              (updatedWallet.userId === currentUser.userId ||
+                (updatedWallet.userPhone &&
+                  normalizePhone(updatedWallet.userPhone) === activePhone) ||
+                (updatedWallet.userEmail &&
+                  updatedWallet.userEmail.trim().toLowerCase() === activeEmail))) ||
+            (cleanUserId && cleanUserId === currentUser.userId) ||
+            (cleanPhone && cleanPhone === activePhone) ||
+            (cleanEmail && cleanEmail === activeEmail);
+
+          if (matchedActive) {
+            if (typeof res.newBalance === 'number') {
+              setWalletBalance(Math.max(0, Math.round(res.newBalance)));
+            }
+            if (addedRecharge) {
+              setRecharges((prev) => [
+                addedRecharge,
+                ...prev.filter((r) => r.id !== addedRecharge.id),
+              ]);
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          previousBalance: res.previousBalance,
+          newBalance: res.newBalance,
+          actualAdded: res.actualAdded,
+          customerWallet: updatedWallet,
+          recharge: addedRecharge,
+        };
+      }
+
+      // Offline fallback
+      const currentUser = latestRef.current.user;
+      const activePhone = normalizePhone(currentUser?.phone || '');
+      const activeEmail = (currentUser?.email || '').trim().toLowerCase();
+      const matchesLocalUser =
+        currentUser &&
+        ((cleanUserId && cleanUserId === currentUser.userId) ||
+          (cleanPhone && cleanPhone === activePhone) ||
+          (cleanEmail && cleanEmail === activeEmail));
+
+      if (!matchesLocalUser) {
+        return { ok: false, error: 'Matching local customer wallet not found.' };
+      }
+
+      const prevBal = Math.max(0, Math.round(walletBalance));
+      const nextBal = prevBal + amount;
+      const nowDisplay = formatNow();
+      const nextCounter = rechargeCounter + 1;
+      setRechargeCounter(nextCounter);
+      const localRecharge: RechargeRecord = {
+        id: `rec-adm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        rechargeNo: `ADM-${String(nextCounter).padStart(4, '0')}`,
+        userId: currentUser.userId,
+        userName: currentUser.name,
+        userPhone: currentUser.phone,
+        userEmail: currentUser.email,
+        amountMmk: amount,
+        provider: 'Admin Added',
+        accountNumber: 'Admin Added',
+        screenshotName: 'Admin Added',
+        status: 'အတည်ပြုပြီး',
+        adminNote: cleanNote
+          ? `Admin Added · ${cleanNote}`
+          : 'Admin Added (Admin မှ Wallet ထဲသို့ တိုက်ရိုက် ငွေပေါင်းထည့်ပေးထားပါသည်)',
+        createdAt: nowDisplay,
+      };
+      setWalletBalance(nextBal);
+      setRecharges((prev) => [localRecharge, ...prev]);
+      setAdminRecharges((prev) => [localRecharge, ...prev]);
+      const localRecord: CustomerWalletRecord = {
+        userId: currentUser.userId,
+        userName: currentUser.name,
+        userPhone: currentUser.phone,
+        userEmail: currentUser.email,
+        walletBalance: nextBal,
+        lastLoginAt: currentUser.lastLoginAt,
+      };
+      setAdminCustomerWallets([localRecord]);
+      return {
+        ok: true,
+        previousBalance: prevBal,
+        newBalance: nextBal,
+        actualAdded: amount,
+        customerWallet: localRecord,
+        recharge: localRecharge,
+      };
+    },
+    [walletBalance, rechargeCounter],
+  );
+
+  const deleteCustomerAccount = useCallback(
+    async (params: {
+      userId?: string;
+      email?: string;
+      phone?: string;
+    }): Promise<{
+      ok: boolean;
+      deletedAccount?: DeletedAccountSummary | null;
+      error?: string;
+    }> => {
+      const cleanUserId = params.userId?.trim() || undefined;
+      const cleanEmail = params.email?.trim().toLowerCase() || undefined;
+      const cleanPhone = params.phone?.trim()
+        ? normalizePhone(params.phone.trim())
+        : undefined;
+
+      if (!cleanUserId && !cleanEmail && !cleanPhone) {
+        return {
+          ok: false,
+          error: 'ဖျက်သိမ်းမည့် Customer Email, Phone, သို့မဟုတ် User ID ထည့်သွင်းပါ။',
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        if (!adminPinRef.current) {
+          return { ok: false, error: 'Admin PIN session expired.' };
+        }
+        const res = await performAdminCloudAction({
+          adminPin: adminPinRef.current,
+          action: 'delete_user_account',
+          userId: cleanUserId,
+          email: cleanEmail,
+          phone: cleanPhone,
+        });
+
+        if (!res.ok) {
+          if (res.serviceRoleConfigured === false) {
+            setAdminServiceRoleConfigured(false);
+            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+          }
+          const errMsg = res.error || 'Customer account deletion failed';
+          captureAppError({
+            source: 'admin',
+            action: 'Delete Customer Account',
+            message: errMsg,
+            endpoint: '/api/admin/action',
+          });
+          return { ok: false, error: errMsg };
+        }
+
+        const deleted = res.deletedAccount;
+        const matchPhones = new Set(
+          [cleanPhone, deleted?.phone ? normalizePhone(deleted.phone) : ''].filter(Boolean) as string[],
+        );
+        const matchEmails = new Set(
+          [cleanEmail, deleted?.email ? deleted.email.trim().toLowerCase() : ''].filter(
+            Boolean,
+          ) as string[],
+        );
+        const matchIds = new Set(
+          [cleanUserId, deleted?.userId].filter(Boolean) as string[],
+        );
+        for (const p of matchPhones) {
+          matchIds.add(deriveUserIdFromPhone(p));
+          matchIds.add(`usr-${p}`);
+        }
+
+        const matchesDeleted = (item: {
+          userId?: string | null;
+          userPhone?: string | null;
+          phone?: string | null;
+          userEmail?: string | null;
+          email?: string | null;
+        }) => {
+          if (item.userId && matchIds.has(item.userId)) return true;
+          const p = normalizePhone(item.userPhone || item.phone || '');
+          if (p && matchPhones.has(p)) return true;
+          const e = (item.userEmail || item.email || '').trim().toLowerCase();
+          if (e && matchEmails.has(e)) return true;
+          return false;
+        };
+
+        setAdminCustomerWallets((prev) => prev.filter((w) => !matchesDeleted(w)));
+        setAdminBannedUsers((prev) => prev.filter((b) => !matchesDeleted(b)));
+        setAdminUserWarnings((prev) => prev.filter((w) => !matchesDeleted(w)));
+
+        for (const p of matchPhones) {
+          removeLocalDirectoryEntry({ phone: p });
+        }
+        for (const e of matchEmails) {
+          removeLocalDirectoryEntry({ email: e });
+        }
+
+        const activeUser = latestRef.current.user;
+        if (
+          activeUser &&
+          matchesDeleted({
+            userId: activeUser.userId,
+            phone: activeUser.phone,
+            email: activeUser.email,
+          })
+        ) {
+          logoutUser();
+        }
+
+        return {
+          ok: true,
+          deletedAccount: deleted ?? null,
+        };
+      }
+
+      // Offline fallback
+      removeLocalDirectoryEntry({ phone: cleanPhone, email: cleanEmail });
+      setAdminCustomerWallets((prev) =>
+        prev.filter((w) => {
+          if (cleanUserId && w.userId === cleanUserId) return false;
+          if (cleanPhone && normalizePhone(w.userPhone || '') === cleanPhone) return false;
+          if (cleanEmail && (w.userEmail || '').trim().toLowerCase() === cleanEmail) return false;
+          return true;
+        }),
+      );
+      const activeUser = latestRef.current.user;
+      if (
+        activeUser &&
+        ((cleanUserId && activeUser.userId === cleanUserId) ||
+          (cleanPhone && normalizePhone(activeUser.phone || '') === cleanPhone) ||
+          (cleanEmail && (activeUser.email || '').trim().toLowerCase() === cleanEmail))
+      ) {
+        logoutUser();
+      }
+      return { ok: true, deletedAccount: null };
+    },
+    [logoutUser],
+  );
+
   const checkTelegramWebhookStatus = useCallback(
     async (
       origin?: string,
@@ -3364,6 +3709,8 @@ export function useStoreState() {
     clearCustomerWarning,
     escalateWarningToBan,
     deductCustomerWallet,
+    addCustomerWallet,
+    deleteCustomerAccount,
     checkTelegramWebhookStatus,
     syncTelegramWebhook,
     markMessageRead,

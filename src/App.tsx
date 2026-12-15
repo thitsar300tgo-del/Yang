@@ -517,6 +517,8 @@ export default function App() {
         onEscalateWarningToBan={store.escalateWarningToBan}
         customerWallets={store.adminCustomerWallets}
         onDeductWallet={store.deductCustomerWallet}
+        onAddWallet={store.addCustomerWallet}
+        onDeleteUserAccount={store.deleteCustomerAccount}
         onCheckTelegramWebhook={store.checkTelegramWebhookStatus}
         onSyncTelegramWebhook={store.syncTelegramWebhook}
         onNotify={notify}

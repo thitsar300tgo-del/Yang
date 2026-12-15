@@ -963,14 +963,25 @@ export async function fetchCloudSnapshot(
     if (Array.isArray(s.payment_methods) && s.payment_methods.length > 0) {
       paymentAccounts = s.payment_methods
         .filter((p): p is PaymentAccount => Boolean(p && typeof p === 'object'))
-        .map((p) => ({
-          ...p,
-          provider: p.provider || 'Payment',
-          accountNumber: p.accountNumber || '',
-          accountName: p.accountName || '',
-          shortCode: p.shortCode || 'PAY',
-          guideSteps: Array.isArray(p.guideSteps) ? p.guideSteps : [],
-        }));
+        .map((p) => {
+          const rawObj = p as unknown as Record<string, unknown>;
+          const rawLogo =
+            typeof rawObj.logoUrl === 'string'
+              ? rawObj.logoUrl
+              : typeof rawObj.logo_url === 'string'
+                ? rawObj.logo_url
+                : undefined;
+          const cleanLogo = sanitizeMediaUrl(rawLogo);
+          return {
+            ...p,
+            provider: p.provider || 'Payment',
+            accountNumber: p.accountNumber || '',
+            accountName: p.accountName || '',
+            shortCode: p.shortCode || 'PAY',
+            guideSteps: Array.isArray(p.guideSteps) ? p.guideSteps : [],
+            ...(cleanLogo ? { logoUrl: cleanLogo } : { logoUrl: undefined }),
+          };
+        });
     }
     if (Array.isArray(s.promotions) && s.promotions.length > 0) {
       promoSlides = s.promotions.filter((sl): sl is PromoSlide =>
@@ -1075,6 +1086,25 @@ function saveLocalDirectoryEntry(entry: LocalDirectoryEntry): void {
   }
 }
 
+export function removeLocalDirectoryEntry(params: {
+  phone?: string | null;
+  email?: string | null;
+}): void {
+  try {
+    const cleanPhone = params.phone ? normalizePhone(params.phone) : '';
+    const cleanEmail = params.email ? params.email.trim().toLowerCase() : '';
+    if (!cleanPhone && !cleanEmail) return;
+    const filtered = readLocalDirectory().filter((item) => {
+      if (cleanPhone && normalizePhone(item.phone) === cleanPhone) return false;
+      if (cleanEmail && item.email.trim().toLowerCase() === cleanEmail) return false;
+      return true;
+    });
+    window.localStorage.setItem(AUTH_DIRECTORY_STORAGE_KEY, JSON.stringify(filtered));
+  } catch {
+    // Ignore localStorage quota errors
+  }
+}
+
 function formatSupabaseAuthError(
   err: { message?: string } | null | undefined,
   fallback: string,
@@ -1109,6 +1139,9 @@ export async function checkSignUpDuplicate(params: {
   const normalizedPhone = normalizePhone(params.phone);
   const cleanEmail = params.email.trim().toLowerCase();
 
+  let rpcCheckedCleanly = false;
+  let tableReadSucceeded = false;
+
   // 1. Check via Security-Definer RPC (checks profiles, users_activity, and confirmed auth.users)
   try {
     const { data, error } = await supabase.rpc('check_account_exists', {
@@ -1120,6 +1153,9 @@ export async function checkSignUpDuplicate(params: {
       if (res.exists || res.phone_exists || res.email_exists) {
         throw new Error(DUPLICATE_ACCOUNT_ERROR);
       }
+      rpcCheckedCleanly = true;
+      // Cloud DB authoritatively confirmed neither phone nor email exists (e.g. account was deleted)
+      removeLocalDirectoryEntry({ phone: normalizedPhone, email: cleanEmail });
     }
   } catch (err) {
     if (err instanceof Error && err.message === DUPLICATE_ACCOUNT_ERROR) {
@@ -1130,7 +1166,7 @@ export async function checkSignUpDuplicate(params: {
 
   // 2. Check profiles table directly (safe non-fatal try/catch)
   try {
-    const { data: phoneMatch } = await supabase
+    const { data: phoneMatch, error: phoneErr } = await supabase
       .from('profiles')
       .select('id')
       .eq('phone_number', normalizedPhone)
@@ -1141,7 +1177,7 @@ export async function checkSignUpDuplicate(params: {
       throw new Error(DUPLICATE_ACCOUNT_ERROR);
     }
 
-    const { data: emailMatch } = await supabase
+    const { data: emailMatch, error: emailErr } = await supabase
       .from('profiles')
       .select('id')
       .ilike('email', cleanEmail)
@@ -1151,6 +1187,10 @@ export async function checkSignUpDuplicate(params: {
     if (emailMatch) {
       throw new Error(DUPLICATE_ACCOUNT_ERROR);
     }
+
+    if (!phoneErr && !emailErr) {
+      tableReadSucceeded = true;
+    }
   } catch (err) {
     if (err instanceof Error && err.message === DUPLICATE_ACCOUNT_ERROR) {
       throw err;
@@ -1159,7 +1199,7 @@ export async function checkSignUpDuplicate(params: {
 
   // 3. Check users_activity table directly (safe non-fatal try/catch)
   try {
-    const { data: actPhone } = await supabase
+    const { data: actPhone, error: actPhoneErr } = await supabase
       .from('users_activity')
       .select('user_id')
       .eq('phone_number', normalizedPhone)
@@ -1170,7 +1210,7 @@ export async function checkSignUpDuplicate(params: {
       throw new Error(DUPLICATE_ACCOUNT_ERROR);
     }
 
-    const { data: actEmail } = await supabase
+    const { data: actEmail, error: actEmailErr } = await supabase
       .from('users_activity')
       .select('user_id')
       .ilike('email', cleanEmail)
@@ -1180,20 +1220,26 @@ export async function checkSignUpDuplicate(params: {
     if (actEmail) {
       throw new Error(DUPLICATE_ACCOUNT_ERROR);
     }
+
+    if (!actPhoneErr && !actEmailErr) {
+      tableReadSucceeded = true;
+    }
   } catch (err) {
     if (err instanceof Error && err.message === DUPLICATE_ACCOUNT_ERROR) {
       throw err;
     }
   }
 
-  // 4. Local directory fallback (covers preview instances where RLS blocks anon reads)
-  const localMatch = readLocalDirectory().find(
-    (entry) =>
-      entry.phone === normalizedPhone ||
-      entry.email.toLowerCase() === cleanEmail,
-  );
-  if (localMatch) {
-    throw new Error(DUPLICATE_ACCOUNT_ERROR);
+  // 4. Local directory fallback ONLY if cloud checks couldn't verify (offline / RLS blocked)
+  if (!rpcCheckedCleanly && !tableReadSucceeded) {
+    const localMatch = readLocalDirectory().find(
+      (entry) =>
+        entry.phone === normalizedPhone ||
+        entry.email.toLowerCase() === cleanEmail,
+    );
+    if (localMatch) {
+      throw new Error(DUPLICATE_ACCOUNT_ERROR);
+    }
   }
 }
 
@@ -1873,6 +1919,12 @@ export async function syncShopSettingsToCloud(params: {
 }): Promise<void> {
   if (!isSupabaseConfigured || !supabase) return;
 
+  const sanitizedPaymentMethods = (params.paymentAccounts || []).map((p) => {
+    const cleanLogo = sanitizeMediaUrl(p.logoUrl);
+    const { logoUrl: _drop, ...rest } = p;
+    return cleanLogo ? { ...rest, logoUrl: cleanLogo } : rest;
+  });
+
   const basePayload = {
     id: 'default',
     shop_name: params.shopSettings.shopName,
@@ -1882,7 +1934,7 @@ export async function syncShopSettingsToCloud(params: {
     bg_theme: normalizeStoreThemeHex(params.shopSettings.bgColor),
     admin_pin_hash: params.shopSettings.adminPinHash || null,
     custom_items: params.games,
-    payment_methods: params.paymentAccounts,
+    payment_methods: sanitizedPaymentMethods,
     promotions: params.promoSlides,
     updated_at: new Date().toISOString(),
   };
@@ -3209,8 +3261,21 @@ export type AdminActionKind =
   | 'send_warning'
   | 'clear_warning'
   | 'deduct_wallet'
+  | 'add_wallet'
+  | 'delete_user_account'
   | 'get_telegram_status'
   | 'sync_telegram_webhook';
+
+export interface DeletedAccountSummary {
+  userId: string;
+  userName?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  walletBalance?: number;
+  authDeletedCount?: number;
+  activityDeletedCount?: number;
+  profileDeletedCount?: number;
+}
 
 export async function performAdminCloudAction(params: {
   adminPin: string;
@@ -3236,6 +3301,8 @@ export async function performAdminCloudAction(params: {
   previousBalance?: number;
   newBalance?: number;
   actualDeducted?: number;
+  actualAdded?: number;
+  deletedAccount?: DeletedAccountSummary | null;
   telegramStatus?: TelegramWebhookStatus;
   error?: string;
 }> {
@@ -3266,6 +3333,8 @@ export async function performAdminCloudAction(params: {
       previousBalance?: number;
       newBalance?: number;
       actualDeducted?: number;
+      actualAdded?: number;
+      deletedAccount?: DeletedAccountSummary | null;
       telegramStatus?: TelegramWebhookStatus;
       error?: string;
     };
@@ -3290,7 +3359,9 @@ export async function performAdminCloudAction(params: {
 
     const row = data.row;
     const isRecharge =
-      params.action === 'approve_recharge' || params.action === 'reject_recharge';
+      params.action === 'approve_recharge' ||
+      params.action === 'reject_recharge' ||
+      params.action === 'add_wallet';
     const isOrder =
       params.action === 'approve_order' ||
       params.action === 'process_order' ||
@@ -3315,6 +3386,9 @@ export async function performAdminCloudAction(params: {
         typeof data.newBalance === 'number' ? data.newBalance : undefined,
       actualDeducted:
         typeof data.actualDeducted === 'number' ? data.actualDeducted : undefined,
+      actualAdded:
+        typeof data.actualAdded === 'number' ? data.actualAdded : undefined,
+      deletedAccount: data.deletedAccount ?? null,
       telegramStatus: data.telegramStatus,
     };
   } catch (err) {

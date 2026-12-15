@@ -65,22 +65,22 @@ export const GAME_LOOKUP_CODE_OPTIONS: GameLookupCodeOption[] = [
   {
     value: 'pubg',
     label: 'pubg — PUBG Mobile',
-    hint: 'Uses configured lookup service (PLAYER_LOOKUP_API_URL / SMILEONE_API_URL)',
+    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
   },
   {
     value: 'freefire',
     label: 'freefire — Free Fire',
-    hint: 'Uses configured lookup service (PLAYER_LOOKUP_API_URL / SMILEONE_API_URL)',
+    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
   },
   {
     value: 'hok',
     label: 'hok — Honor of Kings',
-    hint: 'Uses configured lookup service (PLAYER_LOOKUP_API_URL / SMILEONE_API_URL)',
+    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
   },
   {
     value: 'sausageman',
     label: 'sausageman — Sausage Man',
-    hint: 'Uses configured lookup service (PLAYER_LOOKUP_API_URL / SMILEONE_API_URL)',
+    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
   },
 ];
 

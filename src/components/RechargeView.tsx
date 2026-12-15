@@ -92,6 +92,7 @@ export function RechargeView({
   const [selectedAccountId, setSelectedAccountId] = useState(
     activeAccounts[0]?.id || '',
   );
+  const [failedLogoIds, setFailedLogoIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [receiptFile, setReceiptFile] = useState<File | undefined>(undefined);
   const [screenshotPreview, setScreenshotPreview] = useState<string | undefined>(undefined);
@@ -131,6 +132,10 @@ export function RechargeView({
       );
     });
   }, [safeRecharges, statusFilter, searchQuery]);
+
+  useEffect(() => {
+    setFailedLogoIds({});
+  }, [paymentAccounts]);
 
   useEffect(() => {
     return () => {
@@ -677,31 +682,48 @@ export function RechargeView({
                             : 'bg-[var(--bg-surface)] border-[var(--border-soft)] hover:border-[var(--border-strong)]'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <span
-                              className={`px-2 py-1 rounded-lg border text-[10px] font-extrabold shrink-0 ${acc.brandBg} ${acc.brandText}`}
-                            >
-                              {acc.shortCode}
-                            </span>
-                            <div className="min-w-0">
+                        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1 basis-[175px]">
+                            {acc.logoUrl && !failedLogoIds[acc.id] ? (
+                              <div className="w-10 h-10 rounded-lg border border-[var(--border-soft)] bg-white/95 p-0.5 flex items-center justify-center overflow-hidden shrink-0 shadow-2xs">
+                                <img
+                                  src={acc.logoUrl}
+                                  alt={`${acc.provider} logo`}
+                                  referrerPolicy="no-referrer"
+                                  onError={() =>
+                                    setFailedLogoIds((prev) => ({
+                                      ...prev,
+                                      [acc.id]: true,
+                                    }))
+                                  }
+                                  className="w-full h-full object-contain rounded-lg"
+                                />
+                              </div>
+                            ) : (
+                              <span
+                                className={`min-w-[44px] h-10 px-2 rounded-lg border text-[10px] font-extrabold flex items-center justify-center shrink-0 ${acc.brandBg} ${acc.brandText}`}
+                              >
+                                {acc.shortCode}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
                               <div className="text-xs font-bold text-[var(--ink-main)] truncate">
                                 {acc.provider} · {acc.accountName}
                               </div>
-                              <div className="font-mono-num text-xs font-bold text-[var(--theme-accent-text)]">
+                              <div className="font-mono-num text-xs font-bold text-[var(--theme-accent-text)] truncate">
                                 {acc.accountNumber}
                               </div>
                             </div>
                           </div>
 
                           <div
-                            className="flex items-center gap-1.5 shrink-0"
+                            className="flex items-center gap-1.5 shrink-0 ml-auto"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <button
                               type="button"
                               onClick={() => handleCopyNumber(acc)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[11px] font-bold text-[var(--ink-main)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                              className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[11px] font-bold text-[var(--ink-main)] hover:bg-[var(--bg-subtle)] cursor-pointer whitespace-nowrap"
                             >
                               {isCopied ? (
                                 <>
@@ -720,7 +742,7 @@ export function RechargeView({
                               type="button"
                               onClick={() => onOpenPaymentGuide(acc)}
                               aria-label={`${acc.provider} transfer guide`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-pill)] text-[11px] font-bold text-[var(--bg-pill-ink)] hover:brightness-95 cursor-pointer"
+                              className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-pill)] text-[11px] font-bold text-[var(--bg-pill-ink)] hover:brightness-95 cursor-pointer whitespace-nowrap"
                             >
                               <BookOpen className="w-3 h-3" />
                               <span>Guide</span>
@@ -968,7 +990,9 @@ export function RechargeView({
                 <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-bold text-[var(--ink-main)]">
-                      Payment Receipt Image (ပြေစာပုံ)
+                      {detail.provider === 'Admin Added'
+                        ? 'Admin Added (Wallet Top-Up Record)'
+                        : 'Payment Receipt Image (ပြေစာပုံ)'}
                     </div>
                     {detail.screenshotPreview && (
                       <button
@@ -1009,6 +1033,16 @@ export function RechargeView({
                         }
                       />
                     </div>
+                  ) : detail.provider === 'Admin Added' ? (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-center space-y-1">
+                      <CheckCircle2 className="w-6 h-6 text-emerald-600 mx-auto" />
+                      <p className="text-xs font-bold text-emerald-900">
+                        Admin Added — တိုက်ရိုက် ငွေပေါင်းထည့်ပေးထားပါသည်
+                      </p>
+                      <p className="text-[11px] text-emerald-700">
+                        {detail.adminNote || 'Admin မှ Customer Wallet ထဲသို့ ငွေပမာဏ တိုက်ရိုက် ပေါင်းထည့်ပေးထားသော မှတ်တမ်း ဖြစ်ပါသည်။'}
+                      </p>
+                    </div>
                   ) : (
                     <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] p-6 text-center space-y-1">
                       <ImagePlus className="w-6 h-6 text-[var(--theme-accent-text)] mx-auto opacity-75" />
@@ -1021,7 +1055,7 @@ export function RechargeView({
                     </div>
                   )}
 
-                  {detail.screenshotName && (
+                  {detail.screenshotName && detail.provider !== 'Admin Added' && (
                     <div className="text-[10px] text-[var(--ink-soft)] truncate">
                       File: {detail.screenshotName}
                     </div>

@@ -42,9 +42,18 @@ async function bootstrapServer() {
   });
 
   app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
-    const secretHeader = req.header('x-telegram-bot-api-secret-token') || '';
-    const result = await handleTelegramWebhook(secretHeader, req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const secretHeader = req.header('x-telegram-bot-api-secret-token') || '';
+      const result = await handleTelegramWebhook(secretHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/telegram/webhook] Unexpected error:', err);
+      res.status(200).json({
+        ok: true,
+        handled: false,
+        error: err instanceof Error ? err.message : 'Internal webhook error',
+      });
+    }
   });
 
   app.post('/api/spin-wheel/play', async (req: Request, res: Response) => {
