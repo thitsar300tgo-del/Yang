@@ -807,55 +807,74 @@ async function telegramApi<T = unknown>(
     return { ok: false, description: 'Aborted' };
   }
 
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      },
-    );
-    const data = (await res.json().catch(() => ({
-      ok: false,
-      error_code: res.status,
-      description: `Invalid JSON response (HTTP ${res.status})`,
-    }))) as TelegramApiResponse<T>;
-    if (!data.ok) {
-      if (data.error_code === undefined && !res.ok) {
-        data.error_code = res.status;
+  const maxAttempts = method === 'getUpdates' ? 1 : 2;
+  let lastDesc = 'Telegram request failed';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        },
+      );
+      const data = (await res.json().catch(() => ({
+        ok: false,
+        error_code: res.status,
+        description: `Invalid JSON response (HTTP ${res.status})`,
+      }))) as TelegramApiResponse<T>;
+      if (!data.ok) {
+        if (data.error_code === undefined && !res.ok) {
+          data.error_code = res.status;
+        }
+        const desc = data.description || `HTTP ${res.status}`;
+        const isExpectedGetUpdatesConflict =
+          method === 'getUpdates' &&
+          (data.error_code === 409 || desc.toLowerCase().includes('conflict'));
+        if (
+          !isExpectedGetUpdatesConflict &&
+          !desc.toLowerCase().includes('message is not modified')
+        ) {
+          console.warn(`[telegramApi:${method}] failed:`, desc);
+        }
+        if (
+          attempt < maxAttempts - 1 &&
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          !externalSignal?.aborted
+        ) {
+          lastDesc = desc;
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
       }
-      const desc = data.description || `HTTP ${res.status}`;
-      const isExpectedGetUpdatesConflict =
-        method === 'getUpdates' &&
-        (data.error_code === 409 || desc.toLowerCase().includes('conflict'));
-      if (
-        !isExpectedGetUpdatesConflict &&
-        !desc.toLowerCase().includes('message is not modified')
-      ) {
-        console.warn(`[telegramApi:${method}] failed:`, desc);
+      return data;
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        return { ok: false, description: 'Aborted' };
       }
+      lastDesc = err instanceof Error ? err.message : 'Telegram request failed';
+      console.error(`[telegramApi:${method}] exception (attempt ${attempt + 1}):`, lastDesc);
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
-    return data;
-  } catch (err) {
-    if (externalSignal?.aborted) {
-      return { ok: false, description: 'Aborted' };
-    }
-    const desc = err instanceof Error ? err.message : 'Telegram request failed';
-    console.error(`[telegramApi:${method}] exception:`, desc);
-    return {
-      ok: false,
-      description: desc,
-    };
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
+
+  return {
+    ok: false,
+    description: lastDesc,
+  };
 }
 
 function stripTelegramHtmlTags(html: string): string {
@@ -4814,29 +4833,29 @@ export function handleHealth(): HandlerResult {
 }
 
 export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerResult> {
-  const parsed = parseIncomingRechargePayload(rawBody);
-  const rechargeId = parsed.id.trim();
-
-  if (!rechargeId || rechargeId.length > 128 || /[\r\n\0]/.test(rechargeId)) {
-    return {
-      statusCode: 400,
-      payload: { ok: false, error: 'Invalid rechargeId' },
-    };
-  }
-
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    return {
-      statusCode: 200,
-      payload: {
-        ok: false,
-        skipped: true,
-        error:
-          'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in server environment.',
-      },
-    };
-  }
-
   try {
+    const parsed = parseIncomingRechargePayload(rawBody);
+    const rechargeId = parsed.id.trim();
+
+    if (!rechargeId || rechargeId.length > 128 || /[\r\n\0]/.test(rechargeId)) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Invalid rechargeId' },
+      };
+    }
+
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: false,
+          skipped: true,
+          error:
+            'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in server environment.',
+        },
+      };
+    }
+
     const activeBan = await findActiveBanOnServer({
       userId: parsed.payloadRow?.user_id,
       phone: parsed.payloadRow?.user_phone,
@@ -4970,29 +4989,29 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
 }
 
 export async function handleNotifyOrder(rawBody: unknown): Promise<HandlerResult> {
-  const parsed = parseIncomingOrderPayload(rawBody);
-  const orderId = parsed.id.trim();
-
-  if (!orderId || orderId.length > 128 || /[\r\n\0]/.test(orderId)) {
-    return {
-      statusCode: 400,
-      payload: { ok: false, error: 'Invalid orderId' },
-    };
-  }
-
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    return {
-      statusCode: 200,
-      payload: {
-        ok: false,
-        skipped: true,
-        error:
-          'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in server environment.',
-      },
-    };
-  }
-
   try {
+    const parsed = parseIncomingOrderPayload(rawBody);
+    const orderId = parsed.id.trim();
+
+    if (!orderId || orderId.length > 128 || /[\r\n\0]/.test(orderId)) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Invalid orderId' },
+      };
+    }
+
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: false,
+          skipped: true,
+          error:
+            'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in server environment.',
+        },
+      };
+    }
+
     const activeBan = await findActiveBanOnServer({
       userId: parsed.payloadRow?.user_id,
       phone: parsed.payloadRow?.user_phone,
@@ -5444,31 +5463,30 @@ export async function handleSpinWheelPlay(
 }
 
 export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResult> {
-  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<
-    string,
-    unknown
-  >;
-  const pinOk = await verifyAdminPinServer(body.adminPin);
-  if (!pinOk) {
-    return {
-      statusCode: 401,
-      payload: { ok: false, error: 'Unauthorized Admin PIN' },
-    };
-  }
-
-  if (!HAS_SERVICE_ROLE_KEY) {
-    return {
-      statusCode: 503,
-      payload: {
-        ok: false,
-        serviceRoleConfigured: false,
-        error:
-          'Server environment is missing SUPABASE_SERVICE_ROLE_KEY. Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (or server secrets) so the Admin Dashboard can load all customers’ orders and recharges globally.',
-      },
-    };
-  }
-
   try {
+    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<
+      string,
+      unknown
+    >;
+    const pinOk = await verifyAdminPinServer(body.adminPin);
+    if (!pinOk) {
+      return {
+        statusCode: 401,
+        payload: { ok: false, error: 'Unauthorized Admin PIN' },
+      };
+    }
+
+    if (!HAS_SERVICE_ROLE_KEY) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          serviceRoleConfigured: false,
+          error:
+            'Server environment is missing SUPABASE_SERVICE_ROLE_KEY. Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (or server secrets) so the Admin Dashboard can load all customers’ orders and recharges globally.',
+        },
+      };
+    }
     const [
       ordersRes,
       rechargesRes,
@@ -6348,41 +6366,40 @@ function buildVerifiedOrClauses(params: {
 }
 
 export async function handleCustomerHistory(authHeader: string): Promise<HandlerResult> {
-  if (!HAS_SERVICE_ROLE_KEY) {
-    return {
-      statusCode: 503,
-      payload: {
-        ok: false,
-        serviceRoleConfigured: false,
-        error: 'Service role is not configured on the server.',
-      },
-    };
-  }
-
-  const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
-  if (!bearerMatch || !bearerMatch[1]?.trim()) {
-    return {
-      statusCode: 401,
-      payload: {
-        ok: false,
-        error: 'Authentication required to load customer history.',
-      },
-    };
-  }
-
-  const token = bearerMatch[1].trim();
-  const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
-  if (authErr || !authData?.user) {
-    return {
-      statusCode: 401,
-      payload: {
-        ok: false,
-        error: 'Session expired or invalid. Please sign in again.',
-      },
-    };
-  }
-
   try {
+    if (!HAS_SERVICE_ROLE_KEY) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          serviceRoleConfigured: false,
+          error: 'Service role is not configured on the server.',
+        },
+      };
+    }
+
+    const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+    if (!bearerMatch || !bearerMatch[1]?.trim()) {
+      return {
+        statusCode: 401,
+        payload: {
+          ok: false,
+          error: 'Authentication required to load customer history.',
+        },
+      };
+    }
+
+    const token = bearerMatch[1].trim();
+    const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+    if (authErr || !authData?.user) {
+      return {
+        statusCode: 401,
+        payload: {
+          ok: false,
+          error: 'Session expired or invalid. Please sign in again.',
+        },
+      };
+    }
     const authUser = authData.user;
     const authUid = normalizeTextField(authUser.id, 120) || '';
     const meta = (authUser.user_metadata || {}) as Record<string, unknown>;

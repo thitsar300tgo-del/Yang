@@ -269,6 +269,133 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+const suppressedFetchInits = new WeakSet<RequestInit>();
+
+export function isTransientFetchFailure(errOrMsg: unknown): boolean {
+  const raw =
+    typeof errOrMsg === 'string'
+      ? errOrMsg
+      : errOrMsg instanceof Error
+        ? `${errOrMsg.name} ${errOrMsg.message}`
+        : errOrMsg && typeof errOrMsg === 'object'
+          ? String(
+              (errOrMsg as Record<string, unknown>).message ??
+                (errOrMsg as Record<string, unknown>).error ??
+                '',
+            )
+          : String(errOrMsg ?? '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('fetch failed') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('load failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('socket hang up') ||
+    lower.includes('network connection was lost') ||
+    lower.includes('internet connection appears to be offline')
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+export async function fetchWithAutoRetry(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  options?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+  },
+): Promise<Response> {
+  const maxRetries = Math.max(0, options?.maxRetries ?? 2);
+  const retryDelayMs = Math.max(100, options?.retryDelayMs ?? 1500);
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const hasRetriesRemaining = attempt < maxRetries;
+    const attemptInit: RequestInit = init ? { ...init } : {};
+    if (hasRetriesRemaining) {
+      suppressedFetchInits.add(attemptInit);
+    }
+
+    try {
+      const response = await fetch(input, attemptInit);
+      if (hasRetriesRemaining) {
+        if (isRetryableHttpStatus(response.status)) {
+          await sleepMs(retryDelayMs);
+          continue;
+        }
+        if (response.status === 500) {
+          const errBodyText = await response
+            .clone()
+            .text()
+            .catch(() => '');
+          if (isTransientFetchFailure(errBodyText)) {
+            await sleepMs(retryDelayMs);
+            continue;
+          }
+        }
+      }
+      return response;
+    } catch (err) {
+      lastError = err;
+      const aborted =
+        (init?.signal && init.signal.aborted) ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (!aborted && hasRetriesRemaining && isTransientFetchFailure(err)) {
+        await sleepMs(retryDelayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('fetch failed');
+}
+
+export async function retryOnTransientError<T>(
+  fn: () => Promise<T>,
+  options?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+    shouldRetryResult?: (result: T) => boolean;
+  },
+): Promise<T> {
+  const maxRetries = Math.max(0, options?.maxRetries ?? 2);
+  const retryDelayMs = Math.max(100, options?.retryDelayMs ?? 1500);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const hasRetriesRemaining = attempt < maxRetries;
+    try {
+      const result = await fn();
+      if (hasRetriesRemaining && options?.shouldRetryResult?.(result)) {
+        await sleepMs(retryDelayMs);
+        continue;
+      }
+      return result;
+    } catch (err) {
+      if (hasRetriesRemaining && isTransientFetchFailure(err)) {
+        await sleepMs(retryDelayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  return fn();
+}
+
 function shouldSkipHttpErrorCapture(endpoint: string, status: number): boolean {
   // Do not treat normal auth/validation checks as unexpected crashes
   if (endpoint.includes('/api/admin/verify-pin') && (status === 401 || status === 403)) {
@@ -341,11 +468,16 @@ export function installGlobalErrorCapture(): void {
     const rawUrl = extractUrlPath(input);
     const isAppApi = rawUrl.startsWith('/api/') || rawUrl.includes('/api/');
     const isSupabaseRest = rawUrl.includes('.supabase.co/');
+    const suppressCapture = Boolean(init && suppressedFetchInits.has(init));
 
     try {
       const response = await originalFetch(input, init);
 
-      if (!response.ok && (isAppApi || (isSupabaseRest && response.status >= 500))) {
+      if (
+        !suppressCapture &&
+        !response.ok &&
+        (isAppApi || (isSupabaseRest && response.status >= 500))
+      ) {
         const cleanEndpoint = rawUrl.replace(/^https?:\/\/[^/]+/, '');
         if (!shouldSkipHttpErrorCapture(cleanEndpoint, response.status)) {
           let errMsg = `HTTP ${response.status} ${response.statusText || ''}`.trim();
@@ -393,7 +525,7 @@ export function installGlobalErrorCapture(): void {
 
       return response;
     } catch (err) {
-      if (isAppApi) {
+      if (!suppressCapture && isAppApi) {
         const cleanEndpoint = rawUrl.replace(/^https?:\/\/[^/]+/, '');
         captureAppError({
           source: cleanEndpoint.startsWith('/api/admin') ? 'admin' : 'api',

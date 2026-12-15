@@ -27,18 +27,41 @@ async function bootstrapServer() {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    const result = handleHealth();
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = handleHealth();
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Health check error',
+      });
+    }
   });
 
   app.post('/api/telegram/notify-recharge', async (req: Request, res: Response) => {
-    const result = await handleNotifyRecharge(req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handleNotifyRecharge(req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/telegram/notify-recharge] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/telegram/notify-order', async (req: Request, res: Response) => {
-    const result = await handleNotifyOrder(req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handleNotifyOrder(req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/telegram/notify-order] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
@@ -57,52 +80,116 @@ async function bootstrapServer() {
   });
 
   app.post('/api/spin-wheel/play', async (req: Request, res: Response) => {
-    const authHeader = req.header('authorization') || '';
-    const result = await handleSpinWheelPlay(authHeader, req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleSpinWheelPlay(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/spin-wheel/play] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/admin/snapshot', async (req: Request, res: Response) => {
-    const result = await handleAdminSnapshot(req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handleAdminSnapshot(req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/admin/snapshot] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/admin/action', async (req: Request, res: Response) => {
-    const result = await handleAdminAction(req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handleAdminAction(req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/admin/action] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.get('/api/customer/history', async (req: Request, res: Response) => {
-    const authHeader = req.header('authorization') || '';
-    const result = await handleCustomerHistory(authHeader);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCustomerHistory(authHeader);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:GET /api/customer/history] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/customer/history', async (req: Request, res: Response) => {
-    const authHeader = req.header('authorization') || '';
-    const result = await handleCustomerHistory(authHeader);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCustomerHistory(authHeader);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/customer/history] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/customer/password-action', async (req: Request, res: Response) => {
-    const authHeader = req.header('authorization') || '';
-    const result = await handleCustomerPasswordAction(authHeader, req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCustomerPasswordAction(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:/api/customer/password-action] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.get('/api/player-lookup', async (req: Request, res: Response) => {
-    const result = await handlePlayerLookup({
-      gameCode: req.query.gameCode ?? req.query.game ?? req.query.lookupCode,
-      userId: req.query.userId ?? req.query.playerId ?? req.query.id,
-      serverId: req.query.serverId ?? req.query.zoneId ?? req.query.server,
-      region: req.query.region,
-    });
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handlePlayerLookup({
+        gameCode: req.query.gameCode ?? req.query.game ?? req.query.lookupCode,
+        userId: req.query.userId ?? req.query.playerId ?? req.query.id,
+        serverId: req.query.serverId ?? req.query.zoneId ?? req.query.server,
+        region: req.query.region,
+      });
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:GET /api/player-lookup] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   app.post('/api/player-lookup', async (req: Request, res: Response) => {
-    const result = await handlePlayerLookup(req.body);
-    res.status(result.statusCode).json(result.payload);
+    try {
+      const result = await handlePlayerLookup(req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/player-lookup] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
   });
 
   if (!IS_PROD) {

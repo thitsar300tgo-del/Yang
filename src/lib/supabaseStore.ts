@@ -42,7 +42,12 @@ import {
   supabase,
   uploadReceiptToStorage,
 } from './supabaseClient';
-import { captureAppError } from '../utils/errorCapture';
+import {
+  captureAppError,
+  fetchWithAutoRetry,
+  isTransientFetchFailure,
+  retryOnTransientError,
+} from '../utils/errorCapture';
 
 export { deriveUserIdFromPhone, normalizePhone };
 
@@ -587,13 +592,17 @@ async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
   resolvedUserIds?: string[];
 }> {
   try {
-    const res = await fetch('/api/customer/history', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
+    const res = await fetchWithAutoRetry(
+      '/api/customer/history',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
       },
-    });
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       serviceRoleConfigured?: boolean;
@@ -708,11 +717,19 @@ export async function fetchCloudSnapshot(
   );
   const filterAccount = effectiveIdentity ? toFilterUserAccount(effectiveIdentity) : null;
 
-  const settingsPromise = supabase
-    .from('shop_settings')
-    .select('*')
-    .eq('id', 'default')
-    .maybeSingle();
+  const settingsPromise = retryOnTransientError(
+    async () =>
+      supabase
+        .from('shop_settings')
+        .select('*')
+        .eq('id', 'default')
+        .maybeSingle(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) => Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   let orders: OrderRecord[] = [];
   let recharges: RechargeRecord[] = [];
@@ -751,23 +768,42 @@ export async function fetchCloudSnapshot(
     warnings = serverHistory.warnings;
     userWalletBalance = serverHistory.userWalletBalance;
   } else {
+    const sbClient = supabase;
     const [ordersRes, rechargesRes, userRes, vipClaimsRes, fetchedBan, fetchedWarnings] =
       await Promise.all([
         hasAuthenticatedCustomer && ownerOrFilter
-          ? supabase
-              .from('orders')
-              .select('*')
-              .or(ownerOrFilter)
-              .order('created_at', { ascending: false })
-              .limit(500)
+          ? retryOnTransientError(
+              async () =>
+                sbClient
+                  .from('orders')
+                  .select('*')
+                  .or(ownerOrFilter)
+                  .order('created_at', { ascending: false })
+                  .limit(500),
+              {
+                maxRetries: 2,
+                retryDelayMs: 1500,
+                shouldRetryResult: (res) =>
+                  Boolean(res.error && isTransientFetchFailure(res.error.message)),
+              },
+            )
           : Promise.resolve({ data: [] as DbOrderRow[], error: null }),
         hasAuthenticatedCustomer && ownerOrFilter
-          ? supabase
-              .from('recharges')
-              .select('*')
-              .or(ownerOrFilter)
-              .order('created_at', { ascending: false })
-              .limit(500)
+          ? retryOnTransientError(
+              async () =>
+                sbClient
+                  .from('recharges')
+                  .select('*')
+                  .or(ownerOrFilter)
+                  .order('created_at', { ascending: false })
+                  .limit(500),
+              {
+                maxRetries: 2,
+                retryDelayMs: 1500,
+                shouldRetryResult: (res) =>
+                  Boolean(res.error && isTransientFetchFailure(res.error.message)),
+              },
+            )
           : Promise.resolve({ data: [] as DbRechargeRow[], error: null }),
         hasAuthenticatedCustomer && activityOrFilter
           ? Promise.resolve(
@@ -2126,45 +2162,92 @@ export async function createCloudOrder(params: {
   const resolvedUserId =
     params.user?.userId || (normalizedUserPhone ? deriveUserIdFromPhone(normalizedUserPhone) : null);
 
+  const sbClient = supabase;
+  const mapCreatedOrder = (row: DbOrderRow): OrderRecord => {
+    const mapped = mapOrderRowToRecord(row);
+    if (cleanPlayerName && !mapped.playerName) {
+      void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+    }
+    return {
+      ...mapped,
+      playerName: mapped.playerName ?? cleanPlayerName,
+      originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
+      discountPercent: mapped.discountPercent ?? params.discountPercent,
+      discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
+      vipLevelName: mapped.vipLevelName ?? params.vipLevelName,
+    };
+  };
+
+  const isDuplicateOrderError = (
+    err: { code?: string; message?: string } | null | undefined,
+  ): boolean => {
+    if (!err) return false;
+    if (err.code === '23505') return true;
+    const msg = (err.message || '').toLowerCase();
+    return msg.includes('duplicate key') || msg.includes('unique constraint');
+  };
+
+  const recoverExistingOrderById = async (): Promise<OrderRecord | null> => {
+    try {
+      const existing = await sbClient
+        .from('orders')
+        .select('*')
+        .eq('id', params.id)
+        .maybeSingle();
+      if (!existing.error && existing.data) {
+        return mapCreatedOrder(existing.data as DbOrderRow);
+      }
+    } catch {
+      // Ignore recovery lookup error
+    }
+    return null;
+  };
+
   let strategy = cachedOrderRpcStrategy || 'full19';
 
   if (strategy === 'full19') {
-    const rpcRes = await supabase.rpc('place_order_atomic', {
-      p_id: params.id,
-      p_user_id: resolvedUserId,
-      p_user_name: params.user?.name || null,
-      p_user_phone: normalizedUserPhone,
-      p_user_email: normalizedUserEmail,
-      p_game_id: params.gameId,
-      p_game_title: params.gameTitle,
-      p_pack_id: params.packageId,
-      p_pack_name: params.packageName,
-      p_server_region: params.serverRegion,
-      p_game_id_value: params.gameUserId,
-      p_server_id_value: params.gameServerId || null,
-      p_quantity: params.quantity,
-      p_unit_amount: params.unitPriceMmk,
-      p_total_amount: params.totalPriceMmk,
-      p_original_amount: params.originalPriceMmk ?? null,
-      p_discount_percent: params.discountPercent ?? 0,
-      p_discount_amount: params.discountAmountMmk ?? 0,
-      p_vip_level: params.vipLevelName ?? null,
-    });
+    const rpcRes = await retryOnTransientError(
+      async () =>
+        sbClient.rpc('place_order_atomic', {
+          p_id: params.id,
+          p_user_id: resolvedUserId,
+          p_user_name: params.user?.name || null,
+          p_user_phone: normalizedUserPhone,
+          p_user_email: normalizedUserEmail,
+          p_game_id: params.gameId,
+          p_game_title: params.gameTitle,
+          p_pack_id: params.packageId,
+          p_pack_name: params.packageName,
+          p_server_region: params.serverRegion,
+          p_game_id_value: params.gameUserId,
+          p_server_id_value: params.gameServerId || null,
+          p_quantity: params.quantity,
+          p_unit_amount: params.unitPriceMmk,
+          p_total_amount: params.totalPriceMmk,
+          p_original_amount: params.originalPriceMmk ?? null,
+          p_discount_percent: params.discountPercent ?? 0,
+          p_discount_amount: params.discountAmountMmk ?? 0,
+          p_vip_level: params.vipLevelName ?? null,
+        }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!rpcRes.error && rpcRes.data) {
       cachedOrderRpcStrategy = 'full19';
-      const mapped = mapOrderRowToRecord(rpcRes.data as DbOrderRow);
-      if (cleanPlayerName && !mapped.playerName) {
-        void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+      return mapCreatedOrder(rpcRes.data as DbOrderRow);
+    }
+
+    if (isDuplicateOrderError(rpcRes.error)) {
+      const existing = await recoverExistingOrderById();
+      if (existing) {
+        cachedOrderRpcStrategy = 'full19';
+        return existing;
       }
-      return {
-        ...mapped,
-        playerName: mapped.playerName ?? cleanPlayerName,
-        originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
-        discountPercent: mapped.discountPercent ?? params.discountPercent,
-        discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
-        vipLevelName: mapped.vipLevelName ?? params.vipLevelName,
-      };
     }
 
     const bannedReason = extractBannedReasonFromError(rpcRes.error?.message);
@@ -2184,38 +2267,44 @@ export async function createCloudOrder(params: {
   }
 
   if (strategy === 'legacy15') {
-    const rpcRes = await supabase.rpc('place_order_atomic', {
-      p_id: params.id,
-      p_user_id: resolvedUserId,
-      p_user_name: params.user?.name || null,
-      p_user_phone: normalizedUserPhone,
-      p_user_email: normalizedUserEmail,
-      p_game_id: params.gameId,
-      p_game_title: params.gameTitle,
-      p_pack_id: params.packageId,
-      p_pack_name: params.packageName,
-      p_server_region: params.serverRegion,
-      p_game_id_value: params.gameUserId,
-      p_server_id_value: params.gameServerId || null,
-      p_quantity: params.quantity,
-      p_unit_amount: params.unitPriceMmk,
-      p_total_amount: params.totalPriceMmk,
-    });
+    const rpcRes = await retryOnTransientError(
+      async () =>
+        sbClient.rpc('place_order_atomic', {
+          p_id: params.id,
+          p_user_id: resolvedUserId,
+          p_user_name: params.user?.name || null,
+          p_user_phone: normalizedUserPhone,
+          p_user_email: normalizedUserEmail,
+          p_game_id: params.gameId,
+          p_game_title: params.gameTitle,
+          p_pack_id: params.packageId,
+          p_pack_name: params.packageName,
+          p_server_region: params.serverRegion,
+          p_game_id_value: params.gameUserId,
+          p_server_id_value: params.gameServerId || null,
+          p_quantity: params.quantity,
+          p_unit_amount: params.unitPriceMmk,
+          p_total_amount: params.totalPriceMmk,
+        }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!rpcRes.error && rpcRes.data) {
       cachedOrderRpcStrategy = 'legacy15';
-      const mapped = mapOrderRowToRecord(rpcRes.data as DbOrderRow);
-      if (cleanPlayerName && !mapped.playerName) {
-        void persistOrderPlayerNameBestEffort(mapped.id, cleanPlayerName);
+      return mapCreatedOrder(rpcRes.data as DbOrderRow);
+    }
+
+    if (isDuplicateOrderError(rpcRes.error)) {
+      const existing = await recoverExistingOrderById();
+      if (existing) {
+        cachedOrderRpcStrategy = 'legacy15';
+        return existing;
       }
-      return {
-        ...mapped,
-        playerName: mapped.playerName ?? cleanPlayerName,
-        originalPriceMmk: mapped.originalPriceMmk ?? params.originalPriceMmk,
-        discountPercent: mapped.discountPercent ?? params.discountPercent,
-        discountAmountMmk: mapped.discountAmountMmk ?? params.discountAmountMmk,
-        vipLevelName: mapped.vipLevelName ?? params.vipLevelName,
-      };
     }
 
     const bannedReasonLegacy = extractBannedReasonFromError(rpcRes.error?.message);
@@ -2258,11 +2347,20 @@ export async function createCloudOrder(params: {
     ...(params.vipLevelName ? { vip_level: params.vipLevelName } : {}),
   };
 
-  let { data: inserted, error: insertErr } = await supabase
-    .from('orders')
-    .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert)
-    .select()
-    .single();
+  let { data: inserted, error: insertErr } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('orders')
+        .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert)
+        .select()
+        .single(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (
     insertErr &&
@@ -2272,11 +2370,15 @@ export async function createCloudOrder(params: {
       insertErr.message?.includes('vip_level'))
   ) {
     cachedOrderInsertCols = 'base';
-    const retry = await supabase
-      .from('orders')
-      .insert(baseInsert)
-      .select()
-      .single();
+    const retry = await retryOnTransientError(
+      async () => sbClient.from('orders').insert(baseInsert).select().single(),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     inserted = retry.data;
     insertErr = retry.error;
   } else if (!insertErr && cachedOrderInsertCols === null) {
@@ -2285,9 +2387,18 @@ export async function createCloudOrder(params: {
 
   if (insertErr && (insertErr.code === '42501' || insertErr.message?.toLowerCase().includes('row-level security'))) {
     // Retry insert without .select() in case customer SELECT RLS rejects unauthenticated/sessionless readback
-    const { error: insertOnlyErr } = await supabase
-      .from('orders')
-      .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert);
+    const { error: insertOnlyErr } = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('orders')
+          .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     if (!insertOnlyErr) {
       const nowIso = new Date().toISOString();
       inserted = {
@@ -2299,6 +2410,14 @@ export async function createCloudOrder(params: {
       insertErr = null;
     } else {
       insertErr = insertOnlyErr;
+    }
+  }
+
+  if (insertErr && isDuplicateOrderError(insertErr)) {
+    const existing = await recoverExistingOrderById();
+    if (existing) {
+      cachedOrderRpcStrategy = 'direct';
+      return existing;
     }
   }
 
@@ -2527,26 +2646,30 @@ export async function notifyTelegramRecharge(
     return { ok: false, error: 'Missing recharge ID' };
   }
   try {
-    const res = await fetch('/api/telegram/notify-recharge', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        rechargeId: payload.id,
-        id: payload.id,
-        recharge_code: payload.recharge_code,
-        user_id: payload.user_id ?? null,
-        user_name: payload.user_name ?? null,
-        user_phone: payload.user_phone ?? null,
-        user_email: payload.user_email ?? null,
-        payment_method: payload.payment_method,
-        account_number: payload.account_number,
-        amount: payload.amount,
-        receipt_url: payload.receipt_url ?? null,
-        receipt_name: payload.receipt_name ?? null,
-        status: payload.status ?? 'စစ်ဆေးဆဲ',
-        created_at: payload.created_at ?? new Date().toISOString(),
-      }),
-    });
+    const res = await fetchWithAutoRetry(
+      '/api/telegram/notify-recharge',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rechargeId: payload.id,
+          id: payload.id,
+          recharge_code: payload.recharge_code,
+          user_id: payload.user_id ?? null,
+          user_name: payload.user_name ?? null,
+          user_phone: payload.user_phone ?? null,
+          user_email: payload.user_email ?? null,
+          payment_method: payload.payment_method,
+          account_number: payload.account_number,
+          amount: payload.amount,
+          receipt_url: payload.receipt_url ?? null,
+          receipt_name: payload.receipt_name ?? null,
+          status: payload.status ?? 'စစ်ဆေးဆဲ',
+          created_at: payload.created_at ?? new Date().toISOString(),
+        }),
+      },
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
@@ -2629,36 +2752,40 @@ export async function notifyTelegramOrder(
     return { ok: false, error: 'Missing order ID' };
   }
   try {
-    const res = await fetch('/api/telegram/notify-order', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        orderId: payload.id,
-        id: payload.id,
-        order_code: payload.order_code,
-        user_id: payload.user_id ?? null,
-        user_name: payload.user_name ?? null,
-        user_phone: payload.user_phone ?? null,
-        user_email: payload.user_email ?? null,
-        game_id: payload.game_id,
-        game_title: payload.game_title,
-        pack_id: payload.pack_id,
-        pack_name: payload.pack_name,
-        server_region: payload.server_region,
-        game_id_value: payload.game_id_value,
-        server_id_value: payload.server_id_value ?? null,
-        player_name: payload.player_name ?? null,
-        quantity: payload.quantity,
-        unit_amount: payload.unit_amount,
-        original_amount: payload.original_amount ?? null,
-        discount_percent: payload.discount_percent ?? 0,
-        discount_amount: payload.discount_amount ?? 0,
-        vip_level: payload.vip_level ?? null,
-        total_amount: payload.total_amount,
-        status: payload.status ?? 'စစ်ဆေးဆဲ',
-        created_at: payload.created_at ?? new Date().toISOString(),
-      }),
-    });
+    const res = await fetchWithAutoRetry(
+      '/api/telegram/notify-order',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: payload.id,
+          id: payload.id,
+          order_code: payload.order_code,
+          user_id: payload.user_id ?? null,
+          user_name: payload.user_name ?? null,
+          user_phone: payload.user_phone ?? null,
+          user_email: payload.user_email ?? null,
+          game_id: payload.game_id,
+          game_title: payload.game_title,
+          pack_id: payload.pack_id,
+          pack_name: payload.pack_name,
+          server_region: payload.server_region,
+          game_id_value: payload.game_id_value,
+          server_id_value: payload.server_id_value ?? null,
+          player_name: payload.player_name ?? null,
+          quantity: payload.quantity,
+          unit_amount: payload.unit_amount,
+          original_amount: payload.original_amount ?? null,
+          discount_percent: payload.discount_percent ?? 0,
+          discount_amount: payload.discount_amount ?? 0,
+          vip_level: payload.vip_level ?? null,
+          total_amount: payload.total_amount,
+          status: payload.status ?? 'စစ်ဆေးဆဲ',
+          created_at: payload.created_at ?? new Date().toISOString(),
+        }),
+      },
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
@@ -3180,11 +3307,15 @@ export async function fetchAdminCloudSnapshot(
   adminPin: string,
 ): Promise<AdminCloudSnapshotResponse> {
   try {
-    const res = await fetch('/api/admin/snapshot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminPin }),
-    });
+    const res = await fetchWithAutoRetry(
+      '/api/admin/snapshot',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminPin }),
+      },
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       serviceRoleConfigured?: boolean;
