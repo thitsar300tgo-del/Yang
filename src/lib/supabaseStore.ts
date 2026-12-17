@@ -10,6 +10,7 @@ import type {
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
+  SeasonalManagerSettings,
   ServerRegion,
   ShopSettings,
   SpinWheelSegment,
@@ -35,6 +36,7 @@ import {
   resolveMainBannerSettings,
   sanitizeNewsEvents,
 } from '../utils/newsAndBanner';
+import { resolveSeasonalManagerSettings } from '../utils/seasonalOverlay';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -998,6 +1000,21 @@ export async function fetchCloudSnapshot(
       newsEvents = sanitizeNewsEvents(rawNewsEvents);
     }
 
+    let seasonalManager: SeasonalManagerSettings | undefined;
+    const rawSeasonalManager =
+      rawGiveawaysObj?.seasonalManager &&
+      typeof rawGiveawaysObj.seasonalManager === 'object' &&
+      !Array.isArray(rawGiveawaysObj.seasonalManager)
+        ? rawGiveawaysObj.seasonalManager
+        : rawSupportObj?.seasonalManagerFallback &&
+            typeof rawSupportObj.seasonalManagerFallback === 'object' &&
+            !Array.isArray(rawSupportObj.seasonalManagerFallback)
+          ? rawSupportObj.seasonalManagerFallback
+          : undefined;
+    if (rawSeasonalManager) {
+      seasonalManager = resolveSeasonalManagerSettings(rawSeasonalManager);
+    }
+
     shopSettings = {
       shopName: s.shop_name || undefined,
       shopTagline: s.shop_tagline || undefined,
@@ -1010,6 +1027,7 @@ export async function fetchCloudSnapshot(
       spinWheel,
       mainBanner,
       newsEvents,
+      seasonalManager,
     };
     if (Array.isArray(s.custom_items) && s.custom_items.length > 0) {
       games = s.custom_items
@@ -2070,13 +2088,25 @@ export async function syncShopSettingsToCloud(params: {
         : Array.isArray(existingGiveawaysObj.newsEvents)
           ? sanitizeNewsEvents(existingGiveawaysObj.newsEvents)
           : undefined;
+  const seasonalManagerPayload = params.shopSettings.seasonalManager
+    ? resolveSeasonalManagerSettings(params.shopSettings.seasonalManager)
+    : existingSupportObj.seasonalManagerFallback
+      ? resolveSeasonalManagerSettings(existingSupportObj.seasonalManagerFallback)
+      : existingGiveawaysObj.seasonalManager
+        ? resolveSeasonalManagerSettings(existingGiveawaysObj.seasonalManager)
+        : undefined;
 
   const giveawaysPayload =
-    mainBannerPayload !== undefined || newsEventsPayload !== undefined
+    mainBannerPayload !== undefined ||
+    newsEventsPayload !== undefined ||
+    seasonalManagerPayload !== undefined
       ? {
           ...existingGiveawaysObj,
           ...(mainBannerPayload !== undefined ? { mainBanner: mainBannerPayload } : {}),
           ...(newsEventsPayload !== undefined ? { newsEvents: newsEventsPayload } : {}),
+          ...(seasonalManagerPayload !== undefined
+            ? { seasonalManager: seasonalManagerPayload }
+            : {}),
         }
       : undefined;
 
@@ -2092,6 +2122,9 @@ export async function syncShopSettingsToCloud(params: {
     ...(spinWheelPayload ? { spinWheelFallback: spinWheelPayload } : {}),
     ...(mainBannerPayload !== undefined ? { mainBannerFallback: mainBannerPayload } : {}),
     ...(newsEventsPayload !== undefined ? { newsEventsFallback: newsEventsPayload } : {}),
+    ...(seasonalManagerPayload !== undefined
+      ? { seasonalManagerFallback: seasonalManagerPayload }
+      : {}),
   };
 
   const fullPayload = {

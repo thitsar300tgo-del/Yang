@@ -91,6 +91,10 @@ import {
   resolveNewsEvents,
 } from '../utils/newsAndBanner';
 import {
+  DEFAULT_SEASONAL_MANAGER_SETTINGS,
+  resolveSeasonalManagerSettings,
+} from '../utils/seasonalOverlay';
+import {
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
 } from '../utils/gameInput';
@@ -138,6 +142,7 @@ const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   spinWheel: DEFAULT_SPIN_WHEEL_SETTINGS,
   mainBanner: DEFAULT_MAIN_BANNER,
   newsEvents: resolveNewsEvents(),
+  seasonalManager: DEFAULT_SEASONAL_MANAGER_SETTINGS,
 };
 
 function readArrayStorage<T>(key: string, fallback: T[]): T[] {
@@ -416,6 +421,7 @@ export function useStoreState() {
       bgColor: normalizeStoreThemeHex(stored.bgColor),
       vipLevels: resolveVipTiers(stored.vipLevels),
       spinWheel: resolveSpinWheelSettings(stored.spinWheel),
+      seasonalManager: resolveSeasonalManagerSettings(stored.seasonalManager),
     };
   });
   const [games, setGames] = useState<GameItem[]>(() =>
@@ -682,6 +688,10 @@ export function useStoreState() {
                 snapshot.shopSettings?.newsEvents !== undefined
                   ? resolveNewsEvents(snapshot.shopSettings.newsEvents)
                   : resolveNewsEvents(prev.newsEvents),
+              seasonalManager:
+                snapshot.shopSettings?.seasonalManager !== undefined
+                  ? resolveSeasonalManagerSettings(snapshot.shopSettings.seasonalManager)
+                  : resolveSeasonalManagerSettings(prev.seasonalManager),
             }));
           }
           if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));

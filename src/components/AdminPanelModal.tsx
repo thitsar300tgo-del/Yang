@@ -149,6 +149,7 @@ import {
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
 } from '../utils/gameInput';
+import { SeasonalManagerPanel } from './SeasonalManagerPanel';
 import { SpinWheelSvg } from './SpinWheelWidget';
 
 interface AdminPanelModalProps {
@@ -349,6 +350,7 @@ type AdminTab =
   | 'payments'
   | 'promos'
   | 'newsbanner'
+  | 'seasonal'
   | 'wallets'
   | 'warnings'
   | 'banned'
@@ -3425,6 +3427,19 @@ export function AdminPanelModal({
               >
                 <Newspaper className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">News &amp; Banner</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('seasonal')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'seasonal'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-amber-700 hover:bg-amber-50'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Seasonal FX</span>
               </button>
 
               <button
@@ -9249,9 +9264,41 @@ export function AdminPanelModal({
               </div>
             )}
 
+            {/* TAB: SEASONAL DECORATION & EFFECT MANAGER */}
+            {activeTab === 'seasonal' && (
+              <SeasonalManagerPanel
+                seasonalManager={shopSettings?.seasonalManager}
+                onSave={(nextSeasonalManager) =>
+                  onUpdateShopSettings({ seasonalManager: nextSeasonalManager })
+                }
+                onNotify={onNotify}
+              />
+            )}
+
             {/* TAB 6: STORE THEME, SHOP LOGO, NAME, BIO & ADMIN PIN SECURITY */}
             {activeTab === 'shop' && (
               <div className="space-y-3.5">
+                {/* Quick Shortcut to Seasonal Decoration & Effect Manager */}
+                <div className="bg-[#fffaf0] border border-[#e8cfa0] rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-[#292012]">
+                      <Sparkles className="w-4 h-4 text-[#d97706] shrink-0" />
+                      <span>Seasonal Decoration &amp; Effect Manager</span>
+                    </div>
+                    <p className="text-[11px] text-[#786446] mt-0.5">
+                      Christmas, Thingyan, Thadingyut, New Year နှင့် Custom Event ပုံများ + Effect များကို စီမံရန်
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('seasonal')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#d97706] hover:brightness-95 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Open Seasonal FX</span>
+                  </button>
+                </div>
+
                 {/* Store Theme / 10 Premium Luxury Luminous Themes */}
                 {(() => {
                   const activeThemeHex = normalizeStoreThemeHex(shopBgColorInput);

@@ -144,7 +144,7 @@ body {
 }
 
 /* ==========================================================================
-   Seasonal Anime Banner Overlays (Isolated, Gentle, GPU-Composited)
+   Seasonal Storefront & Banner Overlays (Isolated, Gentle, GPU-Composited)
    ========================================================================== */
 .yy-seasonal-overlay {
   position: absolute;
@@ -154,6 +154,17 @@ body {
   user-select: none;
   z-index: 6;
   border-radius: inherit;
+  --yy-fall-y: 220px;
+  --yy-rise-y: -220px;
+}
+
+.yy-seasonal-overlay--viewport {
+  position: fixed;
+  inset: 0;
+  z-index: 22;
+  border-radius: 0;
+  --yy-fall-y: 105vh;
+  --yy-rise-y: -108vh;
 }
 
 .yy-seasonal-tint {
@@ -165,28 +176,41 @@ body {
 .yy-seasonal-tint--thingyan {
   background:
     radial-gradient(circle at 92% 14%, rgba(253, 230, 138, 0.14) 0%, transparent 45%),
-    radial-gradient(circle at 12% 88%, rgba(186, 230, 253, 0.12) 0%, transparent 48%);
+    radial-gradient(circle at 12% 88%, rgba(186, 230, 253, 0.14) 0%, transparent 48%);
 }
 
 .yy-seasonal-tint--christmas {
   background:
-    radial-gradient(circle at 50% 0%, rgba(254, 243, 199, 0.10) 0%, transparent 42%),
-    radial-gradient(circle at 88% 92%, rgba(224, 242, 254, 0.10) 0%, transparent 45%);
+    radial-gradient(circle at 50% 0%, rgba(254, 243, 199, 0.11) 0%, transparent 44%),
+    radial-gradient(circle at 88% 92%, rgba(224, 242, 254, 0.12) 0%, transparent 48%);
+}
+
+.yy-seasonal-tint--thadingyut {
+  background:
+    radial-gradient(circle at 50% 15%, rgba(253, 186, 116, 0.16) 0%, transparent 52%),
+    radial-gradient(circle at 16% 86%, rgba(254, 215, 170, 0.12) 0%, transparent 48%);
 }
 
 .yy-seasonal-tint--newyear {
   background:
-    radial-gradient(circle at 85% 18%, rgba(254, 243, 199, 0.13) 0%, transparent 46%),
-    radial-gradient(circle at 14% 82%, rgba(224, 231, 255, 0.10) 0%, transparent 44%);
+    radial-gradient(circle at 85% 18%, rgba(254, 243, 199, 0.14) 0%, transparent 46%),
+    radial-gradient(circle at 14% 82%, rgba(224, 231, 255, 0.12) 0%, transparent 46%);
 }
 
-/* Thingyan: Delicate Padauk flower petals & soft falling water droplets */
+.yy-seasonal-overlay--viewport .yy-seasonal-tint--thingyan,
+.yy-seasonal-overlay--viewport .yy-seasonal-tint--christmas,
+.yy-seasonal-overlay--viewport .yy-seasonal-tint--thadingyut,
+.yy-seasonal-overlay--viewport .yy-seasonal-tint--newyear {
+  opacity: 0.42;
+}
+
+/* Thingyan: Delicate Padauk flower petals, water droplets & gentle splash shimmer */
 .yy-seasonal-petal {
   position: absolute;
-  top: -14px;
+  top: -16px;
   border-radius: 75% 15% 75% 15%;
-  background: linear-gradient(135deg, rgba(253, 230, 138, 0.85) 0%, rgba(245, 194, 73, 0.72) 100%);
-  box-shadow: 0 1px 3px rgba(180, 130, 25, 0.14);
+  background: linear-gradient(135deg, rgba(253, 230, 138, 0.88) 0%, rgba(245, 194, 73, 0.74) 100%);
+  box-shadow: 0 1px 3px rgba(180, 130, 25, 0.16);
   opacity: 0;
   will-change: transform, opacity;
   animation-name: yySeasonalPetalFall;
@@ -196,10 +220,10 @@ body {
 
 .yy-seasonal-droplet {
   position: absolute;
-  top: -14px;
-  width: 2px;
+  top: -16px;
+  width: 2.5px;
   border-radius: 9999px;
-  background: linear-gradient(to bottom, rgba(224, 242, 254, 0), rgba(186, 230, 253, 0.85));
+  background: linear-gradient(to bottom, rgba(224, 242, 254, 0), rgba(125, 211, 252, 0.88));
   opacity: 0;
   will-change: transform, opacity;
   animation-name: yySeasonalDropletFall;
@@ -207,14 +231,26 @@ body {
   animation-iteration-count: infinite;
 }
 
-/* Christmas: Soft matte snowflakes & subtle top fairy lights */
+.yy-seasonal-splash {
+  position: absolute;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(186, 230, 253, 0.72);
+  box-shadow: inset 0 0 8px rgba(224, 242, 254, 0.35);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalSplashShimmer;
+  animation-timing-function: ease-out;
+  animation-iteration-count: infinite;
+}
+
+/* Christmas: Soft snowflakes, twinkling stars & subtle top fairy lights */
 .yy-seasonal-wire {
   position: absolute;
   top: 0;
   left: 0;
   width: 100%;
   height: 22px;
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .yy-seasonal-bulb {
@@ -231,9 +267,9 @@ body {
 
 .yy-seasonal-snow {
   position: absolute;
-  top: -10px;
+  top: -12px;
   border-radius: 9999px;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.92) 0%, rgba(224, 242, 254, 0.55) 75%, transparent 100%);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.95) 0%, rgba(224, 242, 254, 0.58) 75%, transparent 100%);
   opacity: 0;
   will-change: transform, opacity;
   animation-name: yySeasonalSnowFall;
@@ -241,7 +277,76 @@ body {
   animation-iteration-count: infinite;
 }
 
-/* New Year: Gentle celebratory champagne sparkles */
+/* Thadingyut: Warm floating paper lanterns & soft candle glow */
+.yy-seasonal-lantern {
+  position: absolute;
+  bottom: -32px;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalLanternRise;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.yy-seasonal-lantern-body {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 42% 42% 28% 28% / 36% 36% 24% 24%;
+  background: radial-gradient(circle at 50% 68%, #fef3c7 0%, #fbbf24 48%, #ea580c 100%);
+  box-shadow:
+    0 0 12px 2px rgba(251, 191, 36, 0.42),
+    inset 0 -3px 6px rgba(255, 251, 235, 0.7);
+  position: relative;
+}
+
+.yy-seasonal-lantern-body::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  transform: translateX(-50%);
+  background: #fffbeb;
+  box-shadow: 0 0 6px 2px rgba(251, 146, 60, 0.75);
+}
+
+.yy-seasonal-candle-glow {
+  position: absolute;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(254, 243, 199, 0.72) 0%, rgba(251, 191, 36, 0.28) 46%, transparent 72%);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalCandleGlow;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+/* New Year: Sparkling confetti & celebratory light bursts */
+.yy-seasonal-confetti {
+  position: absolute;
+  top: -14px;
+  border-radius: 2px;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalConfettiFall;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.yy-seasonal-burst {
+  position: absolute;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(254, 243, 199, 0.85) 0%, rgba(253, 224, 71, 0.22) 45%, transparent 72%);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalBurstPulse;
+  animation-timing-function: ease-out;
+  animation-iteration-count: infinite;
+}
+
 .yy-seasonal-sparkle {
   position: absolute;
   opacity: 0;
@@ -261,6 +366,56 @@ body {
   animation-iteration-count: infinite;
 }
 
+/* Custom Seasonal Image Presentation Animations */
+.yy-seasonal-card-enter {
+  animation: yySeasonalCardEnter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.yy-seasonal-image-float {
+  will-change: transform;
+  animation: yySeasonalImageFloat 5.6s ease-in-out infinite;
+}
+
+.yy-seasonal-aura--christmas {
+  box-shadow: 0 10px 28px rgba(56, 189, 248, 0.16), 0 2px 10px rgba(253, 224, 71, 0.12);
+}
+
+.yy-seasonal-aura--thingyan {
+  box-shadow: 0 10px 28px rgba(245, 158, 11, 0.16), 0 2px 10px rgba(56, 189, 248, 0.14);
+}
+
+.yy-seasonal-aura--thadingyut {
+  box-shadow: 0 10px 28px rgba(234, 88, 12, 0.22), 0 2px 12px rgba(251, 191, 36, 0.20);
+}
+
+.yy-seasonal-aura--newyear {
+  box-shadow: 0 10px 28px rgba(234, 179, 8, 0.18), 0 2px 12px rgba(129, 140, 248, 0.16);
+}
+
+.yy-seasonal-aura--none {
+  box-shadow: var(--theme-card-shadow);
+}
+
+@keyframes yySeasonalCardEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes yySeasonalImageFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -3.5px, 0);
+  }
+}
+
 @keyframes yySeasonalPetalFall {
   0% {
     opacity: 0;
@@ -274,7 +429,7 @@ body {
   }
   100% {
     opacity: 0;
-    transform: translate3d(var(--yy-drift, 14px), 210px, 0) rotate(var(--yy-rot, 110deg));
+    transform: translate3d(var(--yy-drift, 14px), var(--yy-fall-y, 220px), 0) rotate(var(--yy-rot, 110deg));
   }
 }
 
@@ -284,14 +439,28 @@ body {
     transform: translate3d(0, 0, 0);
   }
   18% {
-    opacity: var(--yy-op, 0.42);
+    opacity: var(--yy-op, 0.45);
   }
   85% {
-    opacity: var(--yy-op, 0.35);
+    opacity: var(--yy-op, 0.36);
   }
   100% {
     opacity: 0;
-    transform: translate3d(-4px, 210px, 0);
+    transform: translate3d(-4px, var(--yy-fall-y, 220px), 0);
+  }
+}
+
+@keyframes yySeasonalSplashShimmer {
+  0% {
+    opacity: 0;
+    transform: scale(0.35);
+  }
+  25% {
+    opacity: var(--yy-op, 0.55);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
   }
 }
 
@@ -308,7 +477,69 @@ body {
   }
   100% {
     opacity: 0;
-    transform: translate3d(var(--yy-drift, 10px), 210px, 0);
+    transform: translate3d(var(--yy-drift, 10px), var(--yy-fall-y, 220px), 0);
+  }
+}
+
+@keyframes yySeasonalLanternRise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(0.9);
+  }
+  18% {
+    opacity: var(--yy-op, 0.78);
+  }
+  55% {
+    transform: translate3d(var(--yy-drift, 12px), calc(var(--yy-rise-y, -220px) * 0.52), 0) scale(1);
+  }
+  86% {
+    opacity: var(--yy-op, 0.68);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--yy-drift, 12px) * -0.5), var(--yy-rise-y, -220px), 0) scale(0.84);
+  }
+}
+
+@keyframes yySeasonalCandleGlow {
+  0%, 100% {
+    opacity: 0.24;
+    transform: scale(0.88);
+  }
+  50% {
+    opacity: 0.68;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes yySeasonalConfettiFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateZ(0deg);
+  }
+  14% {
+    opacity: var(--yy-op, 0.76);
+  }
+  85% {
+    opacity: var(--yy-op, 0.68);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--yy-drift, 16px), var(--yy-fall-y, 220px), 0) rotateX(220deg) rotateZ(var(--yy-rot, 160deg));
+  }
+}
+
+@keyframes yySeasonalBurstPulse {
+  0% {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  30% {
+    opacity: var(--yy-op, 0.58);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.55);
   }
 }
 
@@ -329,8 +560,8 @@ body {
     transform: scale(0.65) rotate(0deg);
   }
   50% {
-    opacity: 0.72;
-    transform: scale(1.06) rotate(18deg);
+    opacity: 0.75;
+    transform: scale(1.08) rotate(18deg);
   }
 }
 

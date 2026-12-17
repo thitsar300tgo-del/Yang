@@ -14,6 +14,7 @@ import { resolveMainBannerSettings } from '../utils/newsAndBanner';
 import { detectBannerSeason } from '../utils/seasonalOverlay';
 import { GameArtwork } from './GameArtwork';
 import { SeasonalBannerOverlay } from './SeasonalBannerOverlay';
+import { SeasonalHeroShowcase } from './SeasonalStorefrontLayer';
 
 interface HomeViewProps {
   games: GameItem[];
@@ -188,6 +189,9 @@ export function HomeView({
           </button>
         )}
       </div>
+
+      {/* Custom Seasonal Image Showcase & Matching Effect */}
+      <SeasonalHeroShowcase seasonalManager={shopSettings?.seasonalManager} />
 
       {/* Main Promotional Banner Auto-Slide Carousel (Display-Only Informational Cards) */}
       {mainBanner.enabled && visibleMainCards.length > 0 && (

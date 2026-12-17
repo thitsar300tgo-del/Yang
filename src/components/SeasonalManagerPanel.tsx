@@ -1,0 +1,1099 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Calendar,
+  Check,
+  Droplets,
+  Edit3,
+  Eye,
+  EyeOff,
+  Flame,
+  ImagePlus,
+  PartyPopper,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  SlidersHorizontal,
+  Snowflake,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import {
+  dataUrlToBlob,
+  isSupabaseConfigured,
+  uploadReceiptToStorage,
+} from '../lib/supabaseClient';
+import type {
+  SeasonalControlMode,
+  SeasonalEffectType,
+  SeasonalManagerSettings,
+  SeasonalPreset,
+  ToastItem,
+} from '../types/store';
+import { sanitizeMediaUrl } from '../utils/crypto';
+import { compressImageToDataUrl } from '../utils/imageHelper';
+import {
+  DEFAULT_SEASONAL_MANAGER_SETTINGS,
+  SEASONAL_EFFECT_OPTIONS,
+  detectSeasonByDate,
+  normalizeSeasonalEffectType,
+  resolveActiveSeasonalPresentation,
+  resolveSeasonalManagerSettings,
+} from '../utils/seasonalOverlay';
+import { SeasonalShowcaseCard } from './SeasonalStorefrontLayer';
+
+interface SeasonalManagerPanelProps {
+  seasonalManager?: SeasonalManagerSettings;
+  onSave: (next: SeasonalManagerSettings) => void;
+  onNotify: (msg: string, tone: ToastItem['tone']) => void;
+}
+
+function EffectBadgeIcon({
+  effectType,
+  className = 'w-4 h-4',
+}: {
+  effectType: SeasonalEffectType;
+  className?: string;
+}) {
+  switch (effectType) {
+    case 'christmas':
+      return <Snowflake className={className} />;
+    case 'thingyan':
+      return <Droplets className={className} />;
+    case 'thadingyut':
+      return <Flame className={className} />;
+    case 'newyear':
+      return <PartyPopper className={className} />;
+    default:
+      return <Sparkles className={className} />;
+  }
+}
+
+export function SeasonalManagerPanel({
+  seasonalManager,
+  onSave,
+  onNotify,
+}: SeasonalManagerPanelProps) {
+  const [settings, setSettings] = useState<SeasonalManagerSettings>(() =>
+    resolveSeasonalManagerSettings(seasonalManager),
+  );
+  const [previewPresetId, setPreviewPresetId] = useState<string | null>(null);
+  const [uploadingSlotId, setUploadingSlotId] = useState<string | null>(null);
+
+  // Add Custom Preset form state
+  const [addCustomOpen, setAddCustomOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newSubtitle, setNewSubtitle] = useState('');
+  const [newEffectType, setNewEffectType] = useState<SeasonalEffectType>('newyear');
+  const [newImageUrl, setNewImageUrl] = useState('');
+  const [isUploadingNewCustom, setIsUploadingNewCustom] = useState(false);
+
+  // Edit Custom Preset state
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editSubtitle, setEditSubtitle] = useState('');
+  const [editEffectType, setEditEffectType] = useState<SeasonalEffectType>('newyear');
+  const [editImageUrl, setEditImageUrl] = useState('');
+  const [isUploadingEditCustom, setIsUploadingEditCustom] = useState(false);
+  const [confirmDeleteCustomId, setConfirmDeleteCustomId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSettings(resolveSeasonalManagerSettings(seasonalManager));
+  }, [seasonalManager]);
+
+  const dateInfo = useMemo(() => detectSeasonByDate(), []);
+  const liveResolution = useMemo(
+    () => resolveActiveSeasonalPresentation(settings),
+    [settings],
+  );
+
+  const builtInPresets = useMemo(
+    () => settings.presets.filter((p) => p.isBuiltIn),
+    [settings.presets],
+  );
+  const customPresets = useMemo(
+    () => settings.presets.filter((p) => !p.isBuiltIn),
+    [settings.presets],
+  );
+
+  const previewTarget: SeasonalPreset = useMemo(() => {
+    if (previewPresetId) {
+      const found = settings.presets.find((p) => p.id === previewPresetId);
+      if (found) return found;
+    }
+    if (liveResolution.activePreset) {
+      return liveResolution.activePreset;
+    }
+    return (
+      settings.presets.find((p) => p.id === settings.activePresetId) ||
+      settings.presets[0]
+    );
+  }, [previewPresetId, settings.presets, settings.activePresetId, liveResolution.activePreset]);
+
+  const commitSettings = (next: SeasonalManagerSettings, message?: string) => {
+    const resolved = resolveSeasonalManagerSettings(next);
+    setSettings(resolved);
+    onSave(resolved);
+    if (message) {
+      onNotify(message, 'success');
+    }
+  };
+
+  const uploadSeasonalAsset = async (
+    file: File,
+    onUrl: (url: string) => void,
+    setBusy: (busy: boolean) => void,
+  ) => {
+    if (!file.type.startsWith('image/')) {
+      onNotify('Image ဖိုင် (PNG/JPG/WebP) သာ ရွေးချယ်ပါ။', 'warn');
+      return;
+    }
+    setBusy(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 960);
+      let finalUrl = dataUrl;
+      if (isSupabaseConfigured) {
+        try {
+          const blob = await dataUrlToBlob(dataUrl);
+          const uploaded = await uploadReceiptToStorage(blob, {
+            folder: 'seasonal',
+            fileName: file.name,
+          });
+          finalUrl = uploaded.publicUrl;
+        } catch {
+          // Graceful fallback to compressed data URL when Storage bucket is unavailable
+        }
+      }
+      onUrl(finalUrl);
+    } catch {
+      onNotify('ပုံ Upload တင်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdatePreset = (
+    presetId: string,
+    patch: Partial<SeasonalPreset>,
+    toastMessage?: string,
+  ) => {
+    const nextPresets = settings.presets.map((p) =>
+      p.id === presetId ? { ...p, ...patch } : p,
+    );
+    commitSettings({ ...settings, presets: nextPresets }, toastMessage);
+  };
+
+  const handleActivateManualPreset = (preset: SeasonalPreset) => {
+    setPreviewPresetId(preset.id);
+    const nextPresets = settings.presets.map((p) =>
+      p.id === preset.id ? { ...p, enabled: true } : p,
+    );
+    commitSettings(
+      {
+        ...settings,
+        enabled: true,
+        mode: 'manual',
+        activePresetId: preset.id,
+        presets: nextPresets,
+      },
+      `“${preset.name}” ကို Storefront တွင် ချက်ချင်းပြသလိုက်ပါပြီ (Manual Mode)။`,
+    );
+  };
+
+  const handleModeChange = (mode: SeasonalControlMode) => {
+    const label =
+      mode === 'auto_date'
+        ? 'Auto-Date Detection'
+        : mode === 'manual'
+          ? 'Manual Selection'
+          : 'Off';
+    commitSettings(
+      {
+        ...settings,
+        enabled: mode === 'off' ? false : true,
+        mode,
+      },
+      `Seasonal Control Mode ကို ${label} သို့ ပြောင်းလဲပြီးပါပြီ။`,
+    );
+  };
+
+  const handleAddCustomPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newName.trim();
+    if (!cleanName) {
+      onNotify('Custom Event / Theme နာမည် ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+    const rawUrl = newImageUrl.trim();
+    const cleanUrl = rawUrl ? sanitizeMediaUrl(rawUrl) : undefined;
+    if (rawUrl && !cleanUrl) {
+      onNotify('Valid image URL (https://...) သို့မဟုတ် Upload Image ကိုသုံးပါ။', 'warn');
+      return;
+    }
+
+    const created: SeasonalPreset = {
+      id: `custom-season-${Date.now().toString(36)}`,
+      name: cleanName,
+      subtitle: newSubtitle.trim() || undefined,
+      occasionKey: 'custom',
+      effectType: newEffectType,
+      ...(cleanUrl ? { imageUrl: cleanUrl } : {}),
+      enabled: true,
+      isBuiltIn: false,
+    };
+
+    const next = {
+      ...settings,
+      presets: [...settings.presets, created],
+    };
+    commitSettings(next, `Custom Preset “${created.name}” ထည့်သွင်းပြီးပါပြီ။`);
+    setPreviewPresetId(created.id);
+    setNewName('');
+    setNewSubtitle('');
+    setNewEffectType('newyear');
+    setNewImageUrl('');
+    setAddCustomOpen(false);
+  };
+
+  const startEditCustomPreset = (preset: SeasonalPreset) => {
+    setEditingCustomId(preset.id);
+    setEditName(preset.name);
+    setEditSubtitle(preset.subtitle || '');
+    setEditEffectType(preset.effectType);
+    setEditImageUrl(preset.imageUrl || '');
+    setConfirmDeleteCustomId(null);
+  };
+
+  const handleSaveCustomEdit = (presetId: string) => {
+    const cleanName = editName.trim();
+    if (!cleanName) {
+      onNotify('Preset နာမည် မပါဝင်ပါ။', 'warn');
+      return;
+    }
+    const rawUrl = editImageUrl.trim();
+    const cleanUrl = rawUrl ? sanitizeMediaUrl(rawUrl) : undefined;
+    if (rawUrl && !cleanUrl) {
+      onNotify('Valid image URL (https://...) သာ ထည့်သွင်းပါ။', 'warn');
+      return;
+    }
+
+    handleUpdatePreset(
+      presetId,
+      {
+        name: cleanName,
+        subtitle: editSubtitle.trim() || undefined,
+        effectType: editEffectType,
+        imageUrl: cleanUrl,
+      },
+      `“${cleanName}” ကို ပြင်ဆင်သိမ်းဆည်းပြီးပါပြီ။`,
+    );
+    setPreviewPresetId(presetId);
+    setEditingCustomId(null);
+  };
+
+  const handleDeleteCustomPreset = (presetId: string) => {
+    const nextPresets = settings.presets.filter((p) => p.id !== presetId);
+    const nextActiveId =
+      settings.activePresetId === presetId
+        ? nextPresets[0]?.id || 'christmas'
+        : settings.activePresetId;
+    commitSettings(
+      {
+        ...settings,
+        activePresetId: nextActiveId,
+        presets: nextPresets,
+      },
+      'Custom Seasonal Preset ကို ဖျက်လိုက်ပါပြီ။',
+    );
+    if (previewPresetId === presetId) setPreviewPresetId(null);
+    if (editingCustomId === presetId) setEditingCustomId(null);
+    setConfirmDeleteCustomId(null);
+  };
+
+  const handleResetDefaults = () => {
+    commitSettings(
+      {
+        ...DEFAULT_SEASONAL_MANAGER_SETTINGS,
+        presets: DEFAULT_SEASONAL_MANAGER_SETTINGS.presets.map((p) => ({ ...p })),
+      },
+      'Seasonal Decoration & Effect Manager ကို မူလ Setting သို့ ပြန်လည်သတ်မှတ်ပြီးပါပြီ။',
+    );
+    setPreviewPresetId(null);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Section 1: Master Control & Auto-Date Status */}
+      <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
+          <div className="min-w-0">
+            <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>Seasonal Decoration &amp; Effect Manager</span>
+            </h3>
+            <p className="text-[11px] text-[#786446] mt-0.5 leading-relaxed">
+              Christmas, Thingyan, Thadingyut, New Year နှင့် စိတ်ကြိုက် Event ပုံများကို Upload တင်၍
+              သက်ဆိုင်ရာ Animation Effect များနှင့် တွဲဖက်ပြသနိုင်ပါသည်။
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                commitSettings(
+                  {
+                    ...settings,
+                    enabled: !settings.enabled,
+                    mode: !settings.enabled && settings.mode === 'off' ? 'auto_date' : settings.mode,
+                  },
+                  settings.enabled
+                    ? 'Seasonal Effects ကို ခေတ္တပိတ်လိုက်ပါပြီ။'
+                    : 'Seasonal Effects ကို ဖွင့်လိုက်ပါပြီ။',
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                settings.enabled && settings.mode !== 'off'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-stone-100 border-stone-300 text-stone-700'
+              }`}
+            >
+              {settings.enabled && settings.mode !== 'off' ? (
+                <Eye className="w-3.5 h-3.5" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {settings.enabled && settings.mode !== 'off' ? 'System Active' : 'Paused'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetDefaults}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[#786446] hover:text-[#292012] text-[11px] font-bold cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Auto-Date Readout Banner */}
+        <div className="p-3 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Calendar className="w-4 h-4 text-[#d97706] shrink-0" />
+            <div className="min-w-0 text-[11px]">
+              <div className="font-bold text-[#292012]">
+                Auto-Date Check ({dateInfo.dateLabel}):{' '}
+                <span className="text-[#b45309]">{dateInfo.windowLabel}</span>
+              </div>
+              <div className="text-[#786446]">
+                Currently Live on Storefront:{' '}
+                <strong className="text-[#292012]">
+                  {liveResolution.isActive && liveResolution.activePreset
+                    ? `${liveResolution.activePreset.name} (${liveResolution.effectType})`
+                    : 'None (Inactive)'}
+                </strong>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Mode Selector */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-bold text-[#786446] uppercase tracking-wide flex items-center gap-1">
+            <SlidersHorizontal className="w-3 h-3" />
+            <span>Control Mode (အလိုအလျောက် / ကိုယ်တိုင်ရွေးချယ်)</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                {
+                  id: 'auto_date',
+                  title: 'Auto-Date',
+                  sub: 'ရက်စွဲအလိုက် ပြမည်',
+                },
+                {
+                  id: 'manual',
+                  title: 'Manual Pick',
+                  sub: 'ရွေးထားသည့်ပုံ ပြမည်',
+                },
+                {
+                  id: 'off',
+                  title: 'Off',
+                  sub: 'ပိတ်ထားမည်',
+                },
+              ] as const
+            ).map((opt) => {
+              const selected = settings.mode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleModeChange(opt.id)}
+                  className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#292012] border-[#292012] text-[#fef3c7] shadow-xs'
+                      : 'bg-white border-[#e8cfa0] text-[#292012] hover:bg-[#fffaf0]'
+                  }`}
+                >
+                  <div className="text-xs font-extrabold">{opt.title}</div>
+                  <div
+                    className={`text-[10px] mt-0.5 ${
+                      selected ? 'text-[#fef3c7]/80' : 'text-[#786446]'
+                    }`}
+                  >
+                    {opt.sub}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Presentation Layer Toggles */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#fffaf0] border border-[#f3e4c3] text-xs cursor-pointer">
+            <div>
+              <div className="font-bold text-[#292012]">Show Custom Image Showcase</div>
+              <div className="text-[10px] text-[#786446]">
+                Home စာမျက်နှာတွင် Custom Seasonal ပုံနှင့် Effect ပြသမည်
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.showHeroShowcase}
+              onChange={(e) =>
+                commitSettings({ ...settings, showHeroShowcase: e.target.checked })
+              }
+              className="w-4 h-4 accent-[#d97706] shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#fffaf0] border border-[#f3e4c3] text-xs cursor-pointer">
+            <div>
+              <div className="font-bold text-[#292012]">Show Ambient Storefront Effect</div>
+              <div className="text-[10px] text-[#786446]">
+                ဆိုင်တစ်ခုလုံးပေါ်တွင် ခလုတ်များမပိတ်ဘဲ ညင်သာစွာ Effect ပြမည်
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.showAmbientOverlay}
+              onChange={(e) =>
+                commitSettings({ ...settings, showAmbientOverlay: e.target.checked })
+              }
+              className="w-4 h-4 accent-[#d97706] shrink-0"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Section 2: Live Interactive Preview Stage */}
+      <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
+              <Play className="w-3.5 h-3.5 text-[#d97706]" />
+              <span>Live Preview Stage (စမ်းသပ်ကြည့်ရန်)</span>
+            </h3>
+            <p className="text-[11px] text-[#786446] mt-0.5">
+              Customer Storefront တွင် မြင်ရမည့် Custom Image နှင့် Effect ကို ကြိုတင်စစ်ဆေးနိုင်ပါသည်။
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="Choose preset to preview"
+              value={previewTarget.id}
+              onChange={(e) => setPreviewPresetId(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none"
+            >
+              {settings.presets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  Preview: {p.name} ({p.effectType})
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => handleActivateManualPreset(previewTarget)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#d97706] hover:brightness-95 text-white text-[11px] font-bold cursor-pointer"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Activate on Storefront</span>
+            </button>
+          </div>
+        </div>
+
+        <SeasonalShowcaseCard
+          key={`preview-${previewTarget.id}-${previewTarget.effectType}-${previewTarget.imageUrl || 'empty'}`}
+          preset={previewTarget}
+          previewMode
+        />
+      </div>
+
+      {/* Section 3: 4 Built-in Occasion Slots */}
+      <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+        <div>
+          <h3 className="text-xs font-bold text-[#292012]">
+            Built-In Seasonal Image Slots (4 Occasions)
+          </h3>
+          <p className="text-[11px] text-[#786446] mt-0.5">
+            ရာသီပွဲတော်တစ်ခုချင်းစီအတွက် Custom Image Upload တင်ခြင်း သို့မဟုတ် URL ထည့်သွင်းခြင်း ပြုလုပ်နိုင်ပါသည်။
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {builtInPresets.map((slot) => {
+            const isManualActive =
+              settings.enabled &&
+              settings.mode === 'manual' &&
+              settings.activePresetId === slot.id;
+            const isAutoDetectedNow =
+              settings.enabled &&
+              settings.mode === 'auto_date' &&
+              dateInfo.season === slot.id;
+            const isUploading = uploadingSlotId === slot.id;
+
+            return (
+              <div
+                key={slot.id}
+                className={`rounded-2xl border p-3 space-y-2.5 ${
+                  isManualActive || isAutoDetectedNow
+                    ? 'bg-[#fffaf0] border-[#d97706]'
+                    : 'bg-[#fdfaf3] border-[#e8cfa0]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-8 h-8 rounded-xl bg-[#fef3c7] text-[#b45309] flex items-center justify-center shrink-0">
+                      <EffectBadgeIcon effectType={slot.effectType} className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-[#292012] flex items-center gap-1.5">
+                        <span className="truncate">{slot.name}</span>
+                        {(isManualActive || isAutoDetectedNow) && (
+                          <span className="text-[10px] font-bold text-emerald-700">
+                            · Live
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#786446] truncate">
+                        {SEASONAL_EFFECT_OPTIONS.find((o) => o.value === slot.effectType)
+                          ?.shortLabel || slot.effectType}
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-1 text-[10px] font-bold text-[#786446] cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={slot.enabled !== false}
+                      onChange={(e) =>
+                        handleUpdatePreset(slot.id, { enabled: e.target.checked })
+                      }
+                      className="w-3.5 h-3.5 accent-[#d97706]"
+                    />
+                    <span>Enabled</span>
+                  </label>
+                </div>
+
+                {/* Thumbnail + Upload / Clear */}
+                <div className="flex items-center gap-2.5">
+                  <div className="w-16 h-16 rounded-xl border border-[#e8cfa0] bg-white overflow-hidden flex items-center justify-center shrink-0">
+                    {slot.imageUrl ? (
+                      <img
+                        src={slot.imageUrl}
+                        alt={slot.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <EffectBadgeIcon
+                        effectType={slot.effectType}
+                        className="w-5 h-5 text-[#9c8665]"
+                      />
+                    )}
+                  </div>
+
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label className="px-2.5 py-1.5 rounded-lg bg-[#fef3c7] text-[#b45309] hover:brightness-95 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer">
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>{isUploading ? 'Uploading...' : 'Upload Image'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          disabled={isUploading}
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!file) return;
+                            void uploadSeasonalAsset(
+                              file,
+                              (url) => {
+                                handleUpdatePreset(
+                                  slot.id,
+                                  { imageUrl: url },
+                                  `${slot.name} ပုံ Upload တင်ပြီးပါပြီ။`,
+                                );
+                                setPreviewPresetId(slot.id);
+                              },
+                              (busy) => setUploadingSlotId(busy ? slot.id : null),
+                            );
+                          }}
+                        />
+                      </label>
+
+                      {slot.imageUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdatePreset(
+                              slot.id,
+                              { imageUrl: undefined },
+                              `${slot.name} ပုံကို ဖယ်ရှားပြီးပါပြီ။`,
+                            )
+                          }
+                          className="px-2 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[10px] font-bold cursor-pointer"
+                        >
+                          Clear Img
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={slot.imageUrl || ''}
+                      onChange={(e) => {
+                        const rawVal = e.target.value;
+                        const cleaned = rawVal.trim() ? sanitizeMediaUrl(rawVal) : undefined;
+                        if (!rawVal.trim() || cleaned) {
+                          handleUpdatePreset(slot.id, { imageUrl: cleaned });
+                        } else {
+                          setSettings((prev) => ({
+                            ...prev,
+                            presets: prev.presets.map((p) =>
+                              p.id === slot.id ? { ...p, imageUrl: rawVal } : p,
+                            ),
+                          }));
+                        }
+                      }}
+                      placeholder="https://... image URL"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-[11px] text-[#292012] outline-none focus:border-[#d97706]"
+                    />
+                  </div>
+                </div>
+
+                {/* Subtitle & Effect selector */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={slot.subtitle || ''}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        presets: prev.presets.map((p) =>
+                          p.id === slot.id ? { ...p, subtitle: e.target.value } : p,
+                        ),
+                      }))
+                    }
+                    onBlur={(e) =>
+                      handleUpdatePreset(slot.id, {
+                        subtitle: e.target.value.trim() || undefined,
+                      })
+                    }
+                    placeholder="Greeting / Caption..."
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-[11px] text-[#292012] outline-none focus:border-[#d97706]"
+                  />
+
+                  <select
+                    aria-label={`${slot.name} paired effect`}
+                    value={slot.effectType}
+                    onChange={(e) => {
+                      const eff = normalizeSeasonalEffectType(e.target.value);
+                      handleUpdatePreset(
+                        slot.id,
+                        { effectType: eff },
+                        `${slot.name} effect ကို ပြောင်းလဲပြီးပါပြီ။`,
+                      );
+                      setPreviewPresetId(slot.id);
+                    }}
+                    className="px-2 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-[11px] font-semibold text-[#292012] outline-none focus:border-[#d97706]"
+                  >
+                    {SEASONAL_EFFECT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        Effect: {opt.shortLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPresetId(slot.id)}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[#292012] hover:bg-[#fffaf0] text-[11px] font-bold cursor-pointer"
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleActivateManualPreset(slot)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      isManualActive
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-[#292012] text-[#fef3c7]'
+                    }`}
+                  >
+                    {isManualActive ? 'Active (Manual)' : 'Use Now'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Section 4: Custom Image & Effect Presets */}
+      <div className="bg-white border border-[#f3e4c3] rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold text-[#292012]">
+              Custom Image &amp; Effect Presets ({customPresets.length})
+            </h3>
+            <p className="text-[11px] text-[#786446] mt-0.5">
+              အထူး Promotion, Anniversary, Valentine သို့မဟုတ် Event အသစ်များအတွက် ကိုယ်ပိုင်ပုံနှင့် Effect တွဲဖက်ဖန်တီးပါ။
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAddCustomOpen((v) => !v)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#d97706] hover:brightness-95 text-white text-[11px] font-bold cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{addCustomOpen ? 'Close Form' : 'Add Custom Preset'}</span>
+          </button>
+        </div>
+
+        {addCustomOpen && (
+          <form
+            onSubmit={handleAddCustomPreset}
+            className="p-3.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] space-y-2.5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                  Event / Preset Name
+                </label>
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="e.g. Shop Anniversary Promo"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                  Paired Visual Effect
+                </label>
+                <select
+                  value={newEffectType}
+                  onChange={(e) =>
+                    setNewEffectType(normalizeSeasonalEffectType(e.target.value))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-semibold text-[#292012] outline-none focus:border-[#d97706]"
+                >
+                  {SEASONAL_EFFECT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                Subtitle / Caption (Optional)
+              </label>
+              <input
+                type="text"
+                value={newSubtitle}
+                onChange={(e) => setNewSubtitle(e.target.value)}
+                placeholder="e.g. Special Bonus Diamonds Weekend"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                Custom Image URL or Upload
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newImageUrl}
+                  onChange={(e) => setNewImageUrl(e.target.value)}
+                  placeholder="https://... or upload image"
+                  className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                />
+                <label className="px-3 py-1.5 rounded-lg bg-[#fef3c7] text-[#b45309] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>{isUploadingNewCustom ? 'Uploading...' : 'Upload Image'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={isUploadingNewCustom}
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      void uploadSeasonalAsset(
+                        file,
+                        (url) => setNewImageUrl(url),
+                        setIsUploadingNewCustom,
+                      );
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-1.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setAddCustomOpen(false)}
+                className="px-3 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg bg-[#292012] text-[#fef3c7] text-xs font-bold cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save Custom Preset</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {customPresets.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#e8cfa0] bg-[#fffaf0] p-5 text-center">
+            <p className="text-xs font-bold text-[#292012]">
+              Custom Seasonal Preset မရှိသေးပါ။
+            </p>
+            <p className="text-[11px] text-[#786446] mt-0.5">
+              &ldquo;Add Custom Preset&rdquo; ကိုနှိပ်ပြီး ကိုယ်ပိုင် Event ပုံနှင့် Effect များ ဖန်တီးနိုင်ပါသည်။
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {customPresets.map((preset) => {
+              const isEditing = editingCustomId === preset.id;
+              const isConfirmDelete = confirmDeleteCustomId === preset.id;
+              const isManualActive =
+                settings.enabled &&
+                settings.mode === 'manual' &&
+                settings.activePresetId === preset.id;
+
+              return (
+                <div
+                  key={preset.id}
+                  className={`rounded-2xl border p-3 space-y-2.5 ${
+                    isManualActive
+                      ? 'bg-[#fffaf0] border-[#d97706]'
+                      : 'bg-[#fdfaf3] border-[#e8cfa0]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <div className="w-12 h-12 rounded-xl border border-[#e8cfa0] bg-white overflow-hidden flex items-center justify-center shrink-0">
+                        {preset.imageUrl ? (
+                          <img
+                            src={preset.imageUrl}
+                            alt={preset.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <EffectBadgeIcon
+                            effectType={preset.effectType}
+                            className="w-4 h-4 text-[#9c8665]"
+                          />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-[#292012] truncate">
+                          {preset.name}
+                        </div>
+                        <div className="text-[10px] text-[#786446] truncate">
+                          Effect:{' '}
+                          {SEASONAL_EFFECT_OPTIONS.find((o) => o.value === preset.effectType)
+                            ?.shortLabel || preset.effectType}
+                          {preset.subtitle ? ` · ${preset.subtitle}` : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPresetId(preset.id)}
+                        className="px-2 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[10px] font-bold text-[#292012] cursor-pointer"
+                      >
+                        Preview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleActivateManualPreset(preset)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                          isManualActive
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[#292012] text-[#fef3c7]'
+                        }`}
+                      >
+                        {isManualActive ? 'Active' : 'Use Now'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isEditing
+                            ? setEditingCustomId(null)
+                            : startEditCustomPreset(preset)
+                        }
+                        className="p-1.5 rounded-lg bg-[#fef3c7] text-[#b45309] cursor-pointer"
+                        aria-label={`Edit ${preset.name}`}
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDeleteCustomId(isConfirmDelete ? null : preset.id)
+                        }
+                        className="p-1.5 rounded-lg bg-white border border-red-200 text-red-600 cursor-pointer"
+                        aria-label={`Delete ${preset.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isConfirmDelete && (
+                    <div
+                      role="alertdialog"
+                      className="p-2.5 rounded-xl bg-red-50 border border-red-200 flex items-center justify-between gap-2"
+                    >
+                      <span className="text-[11px] font-bold text-red-800">
+                        Delete &ldquo;{preset.name}&rdquo;?
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCustomId(null)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-red-200 text-[11px] font-bold text-[#292012] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomPreset(preset.id)}
+                          className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Confirm Delete
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {isEditing && (
+                    <div className="pt-2.5 border-t border-[#e8cfa0] space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="Preset Name"
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none"
+                        />
+                        <select
+                          value={editEffectType}
+                          onChange={(e) =>
+                            setEditEffectType(normalizeSeasonalEffectType(e.target.value))
+                          }
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-semibold text-[#292012] outline-none"
+                        >
+                          {SEASONAL_EFFECT_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={editSubtitle}
+                        onChange={(e) => setEditSubtitle(e.target.value)}
+                        placeholder="Subtitle / Greeting (Optional)"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none"
+                      />
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editImageUrl}
+                          onChange={(e) => setEditImageUrl(e.target.value)}
+                          placeholder="https://... image URL"
+                          className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none"
+                        />
+                        <label className="px-2.5 py-1.5 rounded-lg bg-[#fef3c7] text-[#b45309] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer">
+                          <ImagePlus className="w-3.5 h-3.5" />
+                          <span>
+                            {isUploadingEditCustom ? 'Uploading...' : 'Upload'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={isUploadingEditCustom}
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!file) return;
+                              void uploadSeasonalAsset(
+                                file,
+                                (url) => setEditImageUrl(url),
+                                setIsUploadingEditCustom,
+                              );
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCustomEdit(preset.id)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#292012] text-[#fef3c7] text-[11px] font-bold cursor-pointer"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>Save</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

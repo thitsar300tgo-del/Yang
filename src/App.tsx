@@ -26,6 +26,7 @@ import {
   SpinWheelModal,
 } from './components/SpinWheelWidget';
 import { GlobalErrorBanner } from './components/ErrorFixHelper';
+import { SeasonalAmbientOverlay } from './components/SeasonalStorefrontLayer';
 import { ToastContainer } from './components/ToastContainer';
 import { TopHeader } from './components/TopHeader';
 import { useStoreState } from './hooks/useStoreState';
@@ -258,6 +259,7 @@ export default function App() {
 
   return (
     <div className="luxury-app-shell relative min-h-screen bg-[var(--bg-page)] text-[var(--theme-page-ink)] pb-20 md:pb-10 transition-colors duration-200">
+      <SeasonalAmbientOverlay seasonalManager={store.shopSettings?.seasonalManager} />
       <TopHeader
         activeTab={activeTab}
         walletBalance={store.walletBalance}

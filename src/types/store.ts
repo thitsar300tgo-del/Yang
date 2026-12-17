@@ -119,6 +119,35 @@ export interface SpinWheelSettings {
   segments: SpinWheelSegment[];
 }
 
+export type SeasonalEffectType =
+  | 'christmas'
+  | 'thingyan'
+  | 'thadingyut'
+  | 'newyear'
+  | 'none';
+
+export type SeasonalControlMode = 'auto_date' | 'manual' | 'off';
+
+export interface SeasonalPreset {
+  id: string;
+  name: string;
+  subtitle?: string;
+  occasionKey?: 'christmas' | 'thingyan' | 'thadingyut' | 'newyear' | 'custom';
+  effectType: SeasonalEffectType;
+  imageUrl?: string;
+  enabled: boolean;
+  isBuiltIn?: boolean;
+}
+
+export interface SeasonalManagerSettings {
+  enabled: boolean;
+  mode: SeasonalControlMode;
+  activePresetId: string;
+  showAmbientOverlay: boolean;
+  showHeroShowcase: boolean;
+  presets: SeasonalPreset[];
+}
+
 export interface MainBannerCard {
   id: string;
   enabled: boolean;
@@ -126,7 +155,13 @@ export interface MainBannerCard {
   title: string;
   announcementText: string;
   imageUrl?: string;
-  seasonalTheme?: 'auto' | 'none' | 'thingyan' | 'christmas' | 'newyear';
+  seasonalTheme?:
+    | 'auto'
+    | 'none'
+    | 'thingyan'
+    | 'christmas'
+    | 'thadingyut'
+    | 'newyear';
 }
 
 export interface MainBannerSettings {
@@ -151,6 +186,7 @@ export interface ShopSettings {
   spinWheel?: SpinWheelSettings;
   mainBanner?: MainBannerSettings;
   newsEvents?: NewsEventItem[];
+  seasonalManager?: SeasonalManagerSettings;
 }
 
 export type GameInputMode =
