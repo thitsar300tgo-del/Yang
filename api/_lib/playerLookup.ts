@@ -4,12 +4,18 @@ export interface PlayerLookupResult {
   statusCode: number;
   payload: {
     ok: boolean;
+    success?: boolean;
     valid: boolean;
     found: boolean;
     nickname?: string;
     playerName?: string;
     region_code?: string;
     regionCode?: string;
+    data?: {
+      valid: boolean;
+      nickname?: string;
+      region_code?: string;
+    };
     gameCode: string;
     source?: string;
     unavailable?: boolean;
@@ -22,6 +28,19 @@ const LOOKUP_CACHE = new Map<
   { expiresAt: number; payload: PlayerLookupResult['payload'] }
 >();
 const CACHE_TTL_MS = 120_000;
+
+const WRAPPER_KEYS = [
+  'data',
+  'result',
+  'response',
+  'payload',
+  'body',
+  'player',
+  'user',
+  'account',
+  'profile',
+  'info',
+] as const;
 
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
@@ -41,6 +60,13 @@ function sanitizeInputField(raw: unknown, maxLen = 80): string {
     .replace(/[\r\n\0<>]/g, '')
     .trim()
     .slice(0, maxLen);
+}
+
+function redactPotentialSecrets(text: string): string {
+  return text
+    .replace(/(bearer\s+)[a-z0-9._-]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|rapidapi[_-]?key|token|secret)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .slice(0, 240);
 }
 
 function normalizeGameCode(raw: unknown): string {
@@ -145,7 +171,7 @@ function parseValidatedUpstreamUrl(rawUrl: string | undefined): URL | null {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 6500,
+  timeoutMs = 10000,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -159,104 +185,163 @@ async function fetchWithTimeout(
   }
 }
 
-function cleanDisplayValue(val: unknown, maxLen = 100): string | null {
+function parseResponseJson(rawText: string): unknown {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return null;
+  try {
+    let parsed: unknown = JSON.parse(cleaned);
+    // Unwrap double-encoded JSON strings if any proxy returns JSON as a string
+    for (let i = 0; i < 2 && typeof parsed === 'string'; i++) {
+      const inner = parsed.trim();
+      if (inner.startsWith('{') || inner.startsWith('[')) {
+        parsed = JSON.parse(inner);
+      } else {
+        break;
+      }
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeJsonRoot(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw)) {
+    const first = raw[0];
+    return first && typeof first === 'object' && !Array.isArray(first)
+      ? (first as Record<string, unknown>)
+      : null;
+  }
+  return raw as Record<string, unknown>;
+}
+
+function parseBooleanLike(val: unknown): boolean | null {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+  }
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase();
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+    if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  }
+  return null;
+}
+
+function cleanNicknameValue(val: unknown, keyName: string, maxLen = 100): string | null {
   if (typeof val !== 'string' && typeof val !== 'number') return null;
-  const clean = String(val).replace(/[\r\n\0<>]/g, '').trim();
+  const clean = String(val).replace(/[\r\n\0]/g, '').trim();
   if (!clean || clean.length > maxLen) return null;
   const lower = clean.toLowerCase();
+  if (['null', 'undefined', 'n/a', '-'].includes(lower)) {
+    return null;
+  }
+  // Only filter status-like strings for generic fallback keys like `name`
+  const isStrictNameKey = [
+    'nickname',
+    'nick_name',
+    'nickName',
+    'playerName',
+    'player_name',
+    'ign',
+  ].includes(keyName);
   if (
-    [
-      'null',
-      'undefined',
-      'n/a',
-      'na',
-      'none',
-      'unknown',
-      '-',
-      'ok',
-      'success',
-      'error',
-      'not found',
-      'failed',
-    ].includes(lower)
+    !isStrictNameKey &&
+    ['ok', 'success', 'error', 'not found', 'failed', 'none', 'unknown'].includes(lower)
   ) {
     return null;
   }
   return clean;
 }
 
-function extractValidFlag(raw: unknown): boolean | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const data =
-    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
-      ? (obj.data as Record<string, unknown>)
-      : null;
-  const result =
-    obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)
-      ? (obj.result as Record<string, unknown>)
-      : null;
+function cleanRegionValue(val: unknown, maxLen = 40): string | null {
+  if (typeof val !== 'string' && typeof val !== 'number') return null;
+  const clean = String(val).replace(/[\r\n\0]/g, '').trim();
+  if (!clean || clean.length > maxLen) return null;
+  const lower = clean.toLowerCase();
+  // Note: keep "NA" (North America) valid! Only reject explicit empty/null placeholders.
+  if (['null', 'undefined', 'n/a', '-', 'none', 'unknown'].includes(lower)) {
+    return null;
+  }
+  return clean;
+}
 
-  if (data && typeof data.valid === 'boolean') return data.valid;
-  if (typeof obj.valid === 'boolean') return obj.valid;
-  if (result && typeof result.valid === 'boolean') return result.valid;
-  if (data && typeof data.found === 'boolean') return data.found;
-  if (typeof obj.found === 'boolean') return obj.found;
+function collectObjectsInPriorityOrder(
+  root: unknown,
+  maxDepth = 5,
+): Record<string, unknown>[] {
+  const results: Record<string, unknown>[] = [];
+  const seen = new Set<object>();
+
+  const visit = (node: unknown, depth: number) => {
+    const obj = normalizeJsonRoot(node);
+    if (!obj || depth > maxDepth || seen.has(obj)) return;
+    seen.add(obj);
+
+    // Visit nested `data` / `result` / `response` wrappers BEFORE outer envelope
+    // so `data.valid`, `data.nickname`, `data.region_code` always take priority.
+    for (const key of WRAPPER_KEYS) {
+      const child = obj[key];
+      if (child && typeof child === 'object') {
+        visit(child, depth + 1);
+      }
+    }
+
+    results.push(obj);
+  };
+
+  visit(root, 0);
+  return results;
+}
+
+function extractValidFlag(raw: unknown): boolean | null {
+  const objects = collectObjectsInPriorityOrder(raw);
+  for (const obj of objects) {
+    for (const key of ['valid', 'is_valid', 'isValid']) {
+      const parsed = parseBooleanLike(obj[key]);
+      if (parsed !== null) return parsed;
+    }
+  }
+  for (const obj of objects) {
+    for (const key of ['found', 'exists']) {
+      const parsed = parseBooleanLike(obj[key]);
+      if (parsed !== null) return parsed;
+    }
+  }
   return null;
 }
 
 function extractPlayerNameFromJson(raw: unknown): string | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-
+  const objects = collectObjectsInPriorityOrder(raw);
   const directKeys = [
     'nickname',
     'nick_name',
+    'nickName',
     'playerName',
     'player_name',
     'username',
+    'user_name',
     'role_name',
     'roleName',
     'ign',
     'displayName',
+    'display_name',
     'name',
   ];
 
-  // Prioritize `data.nickname` / nested `data` before root keys
-  for (const nestedKey of ['data', 'result', 'player', 'user']) {
-    const nested = obj[nestedKey];
-    if (Array.isArray(nested) && nested.length > 0) {
-      const fromFirst = extractPlayerNameFromJson(nested[0]);
-      if (fromFirst) return fromFirst;
-    } else if (nested && typeof nested === 'object') {
-      const fromNested = extractPlayerNameFromJson(nested);
-      if (fromNested) return fromNested;
+  for (const obj of objects) {
+    for (const key of directKeys) {
+      const clean = cleanNicknameValue(obj[key], key, 100);
+      if (clean) return clean;
     }
   }
-
-  for (const key of directKeys) {
-    const clean = cleanDisplayValue(obj[key], 100);
-    if (clean) return clean;
-  }
-
   return null;
 }
 
 function extractRegionCodeFromJson(raw: unknown): string | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-
-  for (const nestedKey of ['data', 'result', 'player', 'user']) {
-    const nested = obj[nestedKey];
-    if (Array.isArray(nested) && nested.length > 0) {
-      const fromFirst = extractRegionCodeFromJson(nested[0]);
-      if (fromFirst) return fromFirst;
-    } else if (nested && typeof nested === 'object') {
-      const fromNested = extractRegionCodeFromJson(nested);
-      if (fromNested) return fromNested;
-    }
-  }
-
+  const objects = collectObjectsInPriorityOrder(raw);
   const regionKeys = [
     'region_code',
     'regionCode',
@@ -264,49 +349,81 @@ function extractRegionCodeFromJson(raw: unknown): string | null {
     'serverRegion',
     'country_code',
     'countryCode',
+    'server_code',
+    'serverCode',
+    'zone_code',
+    'zoneCode',
     'region',
     'server_name',
     'serverName',
     'country',
   ];
 
-  for (const key of regionKeys) {
-    const clean = cleanDisplayValue(obj[key], 40);
-    if (clean) return clean;
+  for (const obj of objects) {
+    for (const key of regionKeys) {
+      const clean = cleanRegionValue(obj[key], 40);
+      if (clean) return clean;
+    }
   }
-
   return null;
 }
 
+function extractUpstreamMessage(raw: unknown): string {
+  const obj = normalizeJsonRoot(raw);
+  if (!obj) return '';
+  const data = normalizeJsonRoot(obj.data);
+  const candidates = [
+    data?.message,
+    data?.error,
+    obj.message,
+    obj.error,
+    obj.detail,
+  ];
+  for (const item of candidates) {
+    if (typeof item === 'string' && item.trim()) {
+      return redactPotentialSecrets(item.trim());
+    }
+  }
+  return '';
+}
+
 function indicatesExplicitNotFound(raw: unknown): boolean {
-  if (!raw || typeof raw !== 'object') return false;
-  const obj = raw as Record<string, unknown>;
-  const data =
-    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
-      ? (obj.data as Record<string, unknown>)
-      : null;
+  const obj = normalizeJsonRoot(raw);
+  if (!obj) return false;
+  const data = normalizeJsonRoot(obj.data);
 
   if (
-    obj.valid === false ||
-    data?.valid === false ||
-    obj.found === false ||
-    data?.found === false ||
-    obj.success === false ||
-    obj.status === false
+    parseBooleanLike(obj.valid) === false ||
+    parseBooleanLike(data?.valid) === false ||
+    parseBooleanLike(obj.found) === false ||
+    parseBooleanLike(data?.found) === false ||
+    parseBooleanLike(obj.success) === false ||
+    parseBooleanLike(obj.status) === false
   ) {
     return true;
   }
   const code = Number(obj.code);
   if (code === 404 || code === 400) return true;
-  const msg = typeof obj.message === 'string' ? obj.message.toLowerCase() : '';
-  const err = typeof obj.error === 'string' ? obj.error.toLowerCase() : '';
+  const msg = extractUpstreamMessage(obj).toLowerCase();
   return (
     msg.includes('not found') ||
     msg.includes('does not exist') ||
     msg.includes('invalid id') ||
     msg.includes('invalid player') ||
-    err.includes('not found')
+    msg.includes('invalid user') ||
+    msg.includes('invalid zone')
   );
+}
+
+function describeObjectKeys(raw: unknown): string {
+  const obj = normalizeJsonRoot(raw);
+  if (!obj) return 'none';
+  const topKeys = Object.keys(obj).slice(0, 10);
+  const dataObj = normalizeJsonRoot(obj.data);
+  const dataKeys = dataObj ? Object.keys(dataObj).slice(0, 10) : [];
+  return dataKeys.length > 0
+    ? `top=[${topKeys.join(',')}] data=[${dataKeys.join(',')}]`
+    : `top=[${topKeys.join(',')}]`;
 }
 
 async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResult['payload']> {
@@ -347,12 +464,18 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
             : username;
         return {
           ok: true,
+          success: true,
           valid: true,
           found: true,
           nickname: formatted,
           playerName: formatted,
           region_code: 'Global',
           regionCode: 'Global',
+          data: {
+            valid: true,
+            nickname: formatted,
+            region_code: 'Global',
+          },
           gameCode: 'roblox',
           source: 'roblox_official',
         };
@@ -380,12 +503,18 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
                 : username;
             return {
               ok: true,
+              success: true,
               valid: true,
               found: true,
               nickname: formatted,
               playerName: formatted,
               region_code: 'Global',
               regionCode: 'Global',
+              data: {
+                valid: true,
+                nickname: formatted,
+                region_code: 'Global',
+              },
               gameCode: 'roblox',
               source: 'roblox_official_id',
             };
@@ -395,8 +524,10 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
 
       return {
         ok: true,
+        success: false,
         valid: false,
         found: false,
+        data: { valid: false },
         gameCode: 'roblox',
         source: 'roblox_official',
         message: 'Roblox username not found. Please check spelling.',
@@ -405,6 +536,7 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
 
     return {
       ok: true,
+      success: false,
       valid: false,
       found: false,
       unavailable: true,
@@ -415,6 +547,7 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
   } catch {
     return {
       ok: true,
+      success: false,
       valid: false,
       found: false,
       unavailable: true,
@@ -474,7 +607,7 @@ async function lookupViaConfiguredApi(params: {
         .replace(/\{zoneId\}/g, encodeURIComponent(params.serverId))
         .replace(/\{zone_id\}/g, encodeURIComponent(params.serverId))
         .replace(/\{region\}/g, encodeURIComponent(params.region));
-      res = await fetchWithTimeout(filledUrl, { method: 'GET', headers }, 6500);
+      res = await fetchWithTimeout(filledUrl, { method: 'GET', headers }, 10000);
     } else {
       const requestBody: Record<string, string> = {
         game: params.gameCode,
@@ -491,7 +624,7 @@ async function lookupViaConfiguredApi(params: {
           headers,
           body: JSON.stringify(requestBody),
         },
-        6500,
+        10000,
       );
 
       if (res.status === 405) {
@@ -501,39 +634,83 @@ async function lookupViaConfiguredApi(params: {
         if (params.serverId) {
           getUrl.searchParams.set('zone_id', params.serverId);
         }
-        res = await fetchWithTimeout(getUrl.toString(), { method: 'GET', headers }, 6500);
+        res = await fetchWithTimeout(getUrl.toString(), { method: 'GET', headers }, 10000);
       }
     }
 
-    const json = await res.json().catch(() => null);
+    const rawText = await res.text().catch(() => '');
+    const json = parseResponseJson(rawText);
     if (!json || typeof json !== 'object') {
       console.warn(
-        `[playerLookup] Upstream returned non-JSON HTTP ${res.status} for game=${params.gameCode}`,
+        `[playerLookup] Upstream returned non-JSON HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} bodyLen=${rawText.length}`,
       );
       return { handled: false };
     }
 
-    const obj = json as Record<string, unknown>;
     const explicitValid = extractValidFlag(json);
     const nickname = extractPlayerNameFromJson(json);
     const regionCode = extractRegionCodeFromJson(json);
-    const rawMsg =
-      typeof obj.message === 'string'
-        ? obj.message.trim()
-        : typeof obj.error === 'string'
-          ? obj.error.trim()
-          : '';
+    const rawMsg = extractUpstreamMessage(json);
+    const keyShape = describeObjectKeys(json);
 
-    // RapidAPI explicitly reports valid: false
-    if (explicitValid === false) {
+    // 1. Explicit valid: true (or outer success: true with parsed nickname/region)
+    const rootObj = normalizeJsonRoot(json);
+    const outerSuccess = parseBooleanLike(rootObj?.success);
+
+    if (
+      explicitValid === true ||
+      (explicitValid === null &&
+        res.ok &&
+        (nickname || regionCode) &&
+        (outerSuccess !== false || Boolean(nickname)))
+    ) {
       return {
         handled: true,
         result: {
           ok: true,
+          success: true,
+          valid: true,
+          found: true,
+          ...(nickname ? { nickname, playerName: nickname } : {}),
+          ...(regionCode ? { region_code: regionCode, regionCode } : {}),
+          data: {
+            valid: true,
+            ...(nickname ? { nickname } : {}),
+            ...(regionCode ? { region_code: regionCode } : {}),
+          },
+          gameCode: params.gameCode,
+          source: params.sourceLabel,
+        },
+      };
+    }
+
+    // 2. Upstream auth / rate-limit / server errors should degrade gracefully as unavailable (not "Not found")
+    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+      console.warn(
+        `[playerLookup] Upstream service HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} keys=${keyShape} msg=${rawMsg || 'none'}`,
+      );
+      return { handled: false };
+    }
+
+    // 3. Explicit valid: false or explicit player-not-found response
+    if (explicitValid === false || indicatesExplicitNotFound(json) || res.status === 404) {
+      console.info(
+        `[playerLookup] Player not valid/found HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} hasNick=${Boolean(nickname)} hasRegion=${Boolean(regionCode)} keys=${keyShape} msg=${rawMsg || 'none'}`,
+      );
+      return {
+        handled: true,
+        result: {
+          ok: true,
+          success: false,
           valid: false,
           found: false,
           ...(nickname ? { nickname, playerName: nickname } : {}),
           ...(regionCode ? { region_code: regionCode, regionCode } : {}),
+          data: {
+            valid: false,
+            ...(nickname ? { nickname } : {}),
+            ...(regionCode ? { region_code: regionCode } : {}),
+          },
           gameCode: params.gameCode,
           source: params.sourceLabel,
           message:
@@ -544,44 +721,13 @@ async function lookupViaConfiguredApi(params: {
       };
     }
 
-    // RapidAPI explicitly reports valid: true (or returned nickname/region cleanly)
-    if (explicitValid === true || (res.ok && (nickname || regionCode) && !indicatesExplicitNotFound(json))) {
-      return {
-        handled: true,
-        result: {
-          ok: true,
-          valid: true,
-          found: true,
-          ...(nickname ? { nickname, playerName: nickname } : {}),
-          ...(regionCode ? { region_code: regionCode, regionCode } : {}),
-          gameCode: params.gameCode,
-          source: params.sourceLabel,
-        },
-      };
-    }
-
-    if (indicatesExplicitNotFound(json) || res.status === 404) {
-      return {
-        handled: true,
-        result: {
-          ok: true,
-          valid: false,
-          found: false,
-          gameCode: params.gameCode,
-          source: params.sourceLabel,
-          message:
-            'Player ID not found. Please double-check your ID / Zone ID, or continue placing your order.',
-        },
-      };
-    }
-
     console.warn(
-      `[playerLookup] Unhandled upstream response HTTP ${res.status} for game=${params.gameCode}: ${rawMsg || 'no details'}`,
+      `[playerLookup] Unrecognized upstream payload HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} hasNick=${Boolean(nickname)} hasRegion=${Boolean(regionCode)} keys=${keyShape} msg=${rawMsg || 'none'}`,
     );
     return { handled: false };
   } catch (err) {
     console.warn(
-      `[playerLookup] Upstream request failed for game=${params.gameCode}:`,
+      `[playerLookup] Upstream request failed (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)}:`,
       err instanceof Error ? err.message : 'Unknown error',
     );
     return { handled: false };
@@ -608,6 +754,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       statusCode: 200,
       payload: {
         ok: true,
+        success: false,
         valid: false,
         found: false,
         unavailable: true,
@@ -622,6 +769,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       statusCode: 400,
       payload: {
         ok: false,
+        success: false,
         valid: false,
         found: false,
         gameCode,
@@ -635,6 +783,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       statusCode: 400,
       payload: {
         ok: false,
+        success: false,
         valid: false,
         found: false,
         gameCode,
@@ -649,8 +798,9 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     return { statusCode: 200, payload: cached.payload };
   }
 
+  // Only cache confirmed valid lookups so re-checks after temporary errors or fixes always run live
   const storeCache = (payload: PlayerLookupResult['payload']) => {
-    if (!payload.unavailable) {
+    if (payload.valid && payload.found && !payload.unavailable) {
       if (LOOKUP_CACHE.size >= 200) {
         const oldestKey = LOOKUP_CACHE.keys().next().value;
         if (oldestKey) LOOKUP_CACHE.delete(oldestKey);
@@ -687,6 +837,10 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       }
       return storeCache(customRes.result);
     }
+  } else {
+    console.info(
+      `[playerLookup] PLAYER_LOOKUP_API_URL is unset or invalid; falling back for game=${gameCode}`,
+    );
   }
 
   // 2. Official Roblox Public Users API fallback
@@ -700,6 +854,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     statusCode: 200,
     payload: {
       ok: true,
+      success: false,
       valid: false,
       found: false,
       unavailable: true,

@@ -38,6 +38,91 @@ type LookupState =
   | { status: 'not_found'; nickname?: string; regionCode?: string; message: string }
   | { status: 'unavailable'; message: string };
 
+function toBoolFlag(val: unknown): boolean | null {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+  }
+  if (typeof val === 'string') {
+    const clean = val.trim().toLowerCase();
+    if (clean === 'true' || clean === '1' || clean === 'yes') return true;
+    if (clean === 'false' || clean === '0' || clean === 'no') return false;
+  }
+  return null;
+}
+
+function extractClientLookupFields(raw: unknown): {
+  valid: boolean | null;
+  found: boolean | null;
+  nickname: string;
+  regionCode: string;
+  unavailable: boolean;
+  message: string;
+} {
+  const objects: Record<string, unknown>[] = [];
+  const seen = new Set<object>();
+
+  const collect = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 4) return;
+    const obj = Array.isArray(node)
+      ? (node[0] as Record<string, unknown> | undefined)
+      : (node as Record<string, unknown>);
+    if (!obj || typeof obj !== 'object' || seen.has(obj)) return;
+    seen.add(obj);
+    for (const key of ['data', 'result', 'response', 'payload', 'player']) {
+      if (obj[key] && typeof obj[key] === 'object') {
+        collect(obj[key], depth + 1);
+      }
+    }
+    objects.push(obj);
+  };
+
+  collect(raw, 0);
+
+  let valid: boolean | null = null;
+  let found: boolean | null = null;
+  let nickname = '';
+  let regionCode = '';
+  let unavailable = false;
+  let message = '';
+
+  for (const obj of objects) {
+    if (valid === null) {
+      valid = toBoolFlag(obj.valid ?? obj.is_valid ?? obj.isValid);
+    }
+    if (found === null) {
+      found = toBoolFlag(obj.found ?? obj.exists);
+    }
+    if (!nickname) {
+      for (const key of ['nickname', 'playerName', 'nick_name', 'player_name', 'username', 'ign']) {
+        const val = obj[key];
+        if (typeof val === 'string' && val.trim()) {
+          nickname = val.trim();
+          break;
+        }
+      }
+    }
+    if (!regionCode) {
+      for (const key of ['region_code', 'regionCode', 'server_region', 'country_code', 'region']) {
+        const val = obj[key];
+        if (typeof val === 'string' && val.trim()) {
+          regionCode = val.trim();
+          break;
+        }
+      }
+    }
+    if (!unavailable && obj.unavailable === true) {
+      unavailable = true;
+    }
+    if (!message && typeof obj.message === 'string' && obj.message.trim()) {
+      message = obj.message.trim();
+    }
+  }
+
+  return { valid, found, nickname, regionCode, unavailable, message };
+}
+
 interface PurchaseModalProps {
   isOpen: boolean;
   game: GameItem | null;
@@ -159,47 +244,31 @@ export function PurchaseModal({
         signal: controller.signal,
       })
         .then(async (res) => {
-          const data = (await res.json().catch(() => ({}))) as {
-            ok?: boolean;
-            valid?: boolean;
-            found?: boolean;
-            nickname?: string;
-            playerName?: string;
-            region_code?: string;
-            regionCode?: string;
-            unavailable?: boolean;
-            message?: string;
-          };
+          const rawJson = await res.json().catch(() => ({}));
           if (controller.signal.aborted) return;
 
-          const resolvedNickname =
-            (typeof data.nickname === 'string' && data.nickname.trim()) ||
-            (typeof data.playerName === 'string' && data.playerName.trim()) ||
-            '';
-          const resolvedRegion =
-            (typeof data.region_code === 'string' && data.region_code.trim()) ||
-            (typeof data.regionCode === 'string' && data.regionCode.trim()) ||
-            '';
+          const parsed = extractClientLookupFields(rawJson);
           const isValid =
-            typeof data.valid === 'boolean'
-              ? data.valid
-              : Boolean(data.found && (resolvedNickname || resolvedRegion));
+            parsed.valid === true ||
+            (parsed.valid !== false &&
+              parsed.found === true &&
+              Boolean(parsed.nickname || parsed.regionCode));
 
           if (isValid) {
             setLookupState({
               status: 'found',
-              nickname: resolvedNickname,
-              regionCode: resolvedRegion || undefined,
+              nickname: parsed.nickname,
+              regionCode: parsed.regionCode || undefined,
               valid: true,
             });
             return;
           }
 
-          if (data.unavailable || !res.ok) {
+          if (parsed.unavailable || !res.ok) {
             setLookupState({
               status: 'unavailable',
               message:
-                data.message ||
+                parsed.message ||
                 'Live nickname & region check is currently unavailable. Please double-check your ID and proceed.',
             });
             return;
@@ -207,10 +276,10 @@ export function PurchaseModal({
 
           setLookupState({
             status: 'not_found',
-            nickname: resolvedNickname || undefined,
-            regionCode: resolvedRegion || undefined,
+            nickname: parsed.nickname || undefined,
+            regionCode: parsed.regionCode || undefined,
             message:
-              data.message ||
+              parsed.message ||
               'Player not found. Please double-check your entered ID, or proceed with your order.',
           });
         })
@@ -255,8 +324,8 @@ export function PurchaseModal({
   const vipPreset = vipTier ? getVipColorPreset(vipTier.badgeColor) : null;
 
   const handleManualLookup = () => {
-    if (inputConfig.showPrimaryInput && !trimmedUserId) {
-      onNotify(`${inputConfig.primaryLabel} ကို အရင်ထည့်သွင်းပါ။`, 'warn');
+    if (inputConfig.showPrimaryInput && trimmedUserId.length < 2) {
+      onNotify(`${inputConfig.primaryLabel} ကို အနည်းဆုံး ၂ လုံး ထည့်သွင်းပါ။`, 'warn');
       return;
     }
     if (inputConfig.showServerInput && !trimmedServerId) {
