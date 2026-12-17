@@ -23,10 +23,14 @@ export interface PlayerLookupResult {
   };
 }
 
+const DEFAULT_RAPIDAPI_CHECK_URL =
+  'https://game-id-checker-api.p.rapidapi.com/checkPlayer';
+
 const LOOKUP_CACHE = new Map<
   string,
   { expiresAt: number; payload: PlayerLookupResult['payload'] }
 >();
+const RESOLVED_ENDPOINT_CACHE = new Map<string, string>();
 const CACHE_TTL_MS = 120_000;
 
 const WRAPPER_KEYS = [
@@ -42,6 +46,19 @@ const WRAPPER_KEYS = [
   'info',
 ] as const;
 
+const GAME_CODE_FALLBACK_ALIASES: Record<string, string[]> = {
+  pubg: ['pubgm'],
+  freefire: ['ff', 'free_fire'],
+  hok: ['honor_of_kings', 'honor-of-kings'],
+  hsr: ['honkai_star_rail', 'honkai-star-rail'],
+  genshin: ['genshin_impact', 'genshin-impact'],
+  bloodstrike: ['blood_strike', 'blood-strike'],
+  mcgg: ['magic_chess', 'magic-chess'],
+  sausageman: ['sausage_man', 'sausage-man'],
+  aov: ['arena_of_valor', 'arena-of-valor'],
+  codm: ['cod_mobile', 'call_of_duty_mobile'],
+};
+
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
@@ -54,12 +71,33 @@ function cleanEnvValue(raw: string | undefined): string {
   return trimmed;
 }
 
+function cleanRapidApiKey(raw: string | undefined): string {
+  let cleaned = cleanEnvValue(raw);
+  if (!cleaned) return '';
+  cleaned = cleaned
+    .replace(/^x-rapidapi-key\s*:\s*/i, '')
+    .replace(/^bearer\s+/i, '')
+    .trim();
+  return cleaned;
+}
+
 function sanitizeInputField(raw: unknown, maxLen = 80): string {
   if (typeof raw !== 'string' && typeof raw !== 'number') return '';
   return String(raw)
     .replace(/[\r\n\0<>]/g, '')
     .trim()
     .slice(0, maxLen);
+}
+
+function cleanZoneIdInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Handle common copy-pasted Zone IDs like "(1234)" -> "1234"
+  const parenDigits = /^\((\d{1,12})\)$/.exec(trimmed);
+  if (parenDigits?.[1]) {
+    return parenDigits[1];
+  }
+  return trimmed;
 }
 
 function redactPotentialSecrets(text: string): string {
@@ -162,6 +200,17 @@ function parseValidatedUpstreamUrl(rawUrl: string | undefined): URL | null {
     if (isPrivateOrBlockedHost(parsed.hostname)) {
       return null;
     }
+    // Strip trailing slash from non-root pathnames so POST requests never hit 301/308 redirects
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    // If bare RapidAPI host is provided without an endpoint path, target /checkPlayer
+    if (
+      parsed.pathname === '/' &&
+      parsed.hostname.toLowerCase() === 'game-id-checker-api.p.rapidapi.com'
+    ) {
+      parsed.pathname = '/checkPlayer';
+    }
     return parsed;
   } catch {
     return null;
@@ -171,7 +220,7 @@ function parseValidatedUpstreamUrl(rawUrl: string | undefined): URL | null {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 10000,
+  timeoutMs = 18000,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -190,7 +239,6 @@ function parseResponseJson(rawText: string): unknown {
   if (!cleaned) return null;
   try {
     let parsed: unknown = JSON.parse(cleaned);
-    // Unwrap double-encoded JSON strings if any proxy returns JSON as a string
     for (let i = 0; i < 2 && typeof parsed === 'string'; i++) {
       const inner = parsed.trim();
       if (inner.startsWith('{') || inner.startsWith('[')) {
@@ -238,7 +286,6 @@ function cleanNicknameValue(val: unknown, keyName: string, maxLen = 100): string
   if (['null', 'undefined', 'n/a', '-'].includes(lower)) {
     return null;
   }
-  // Only filter status-like strings for generic fallback keys like `name`
   const isStrictNameKey = [
     'nickname',
     'nick_name',
@@ -261,7 +308,6 @@ function cleanRegionValue(val: unknown, maxLen = 40): string | null {
   const clean = String(val).replace(/[\r\n\0]/g, '').trim();
   if (!clean || clean.length > maxLen) return null;
   const lower = clean.toLowerCase();
-  // Note: keep "NA" (North America) valid! Only reject explicit empty/null placeholders.
   if (['null', 'undefined', 'n/a', '-', 'none', 'unknown'].includes(lower)) {
     return null;
   }
@@ -280,8 +326,6 @@ function collectObjectsInPriorityOrder(
     if (!obj || depth > maxDepth || seen.has(obj)) return;
     seen.add(obj);
 
-    // Visit nested `data` / `result` / `response` wrappers BEFORE outer envelope
-    // so `data.valid`, `data.nickname`, `data.region_code` always take priority.
     for (const key of WRAPPER_KEYS) {
       const child = obj[key];
       if (child && typeof child === 'object') {
@@ -368,13 +412,37 @@ function extractRegionCodeFromJson(raw: unknown): string | null {
   return null;
 }
 
+function extractUpstreamErrorCode(raw: unknown): string {
+  const obj = normalizeJsonRoot(raw);
+  if (!obj) return '';
+  const errObj = normalizeJsonRoot(obj.error);
+  const dataObj = normalizeJsonRoot(obj.data);
+  const candidates = [errObj?.code, dataObj?.code, obj.code, errObj?.type];
+  for (const item of candidates) {
+    if (typeof item === 'string' && item.trim()) {
+      return item.trim().slice(0, 60);
+    }
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      return String(item);
+    }
+  }
+  return '';
+}
+
 function extractUpstreamMessage(raw: unknown): string {
   const obj = normalizeJsonRoot(raw);
   if (!obj) return '';
   const data = normalizeJsonRoot(obj.data);
-  const candidates = [
+  const errObj = normalizeJsonRoot(obj.error);
+  const dataErrObj = normalizeJsonRoot(data?.error);
+  const candidates: unknown[] = [
     data?.message,
+    dataErrObj?.message,
     data?.error,
+    errObj?.message,
+    errObj?.detail,
+    errObj?.title,
+    errObj?.error,
     obj.message,
     obj.error,
     obj.detail,
@@ -384,10 +452,73 @@ function extractUpstreamMessage(raw: unknown): string {
       return redactPotentialSecrets(item.trim());
     }
   }
+  // Handle structured validation details array like error.details = [{ message: "..." }]
+  const details = errObj?.details ?? obj.details;
+  if (Array.isArray(details) && details.length > 0) {
+    const first = details[0];
+    if (typeof first === 'string' && first.trim()) {
+      return redactPotentialSecrets(first.trim());
+    }
+    const firstObj = normalizeJsonRoot(first);
+    if (typeof firstObj?.message === 'string' && firstObj.message.trim()) {
+      return redactPotentialSecrets(firstObj.message.trim());
+    }
+  }
   return '';
 }
 
-function indicatesExplicitNotFound(raw: unknown): boolean {
+function isEndpointOrGatewayError(status: number, msg: string): boolean {
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('endpoint') ||
+    lower.includes('cannot post') ||
+    lower.includes('cannot get') ||
+    lower.includes('route not found') ||
+    lower.includes('not subscribed') ||
+    lower.includes('api key') ||
+    lower.includes('rapidapi')
+  ) {
+    return true;
+  }
+  if (status === 404 && (lower === 'not found' || lower === 'page not found' || !lower)) {
+    return true;
+  }
+  return false;
+}
+
+function isUnsupportedGameError(msg: string, errorCode = ''): boolean {
+  const lower = msg.toLowerCase();
+  const codeLower = errorCode.toLowerCase();
+  return (
+    lower.includes('unsupported game') ||
+    lower.includes('game not supported') ||
+    lower.includes('invalid game') ||
+    lower.includes('unknown game') ||
+    lower.includes('game not found') ||
+    codeLower.includes('unsupported_game') ||
+    codeLower.includes('invalid_game')
+  );
+}
+
+function isInputValidationError(status: number, msg: string, errorCode = ''): boolean {
+  if (status !== 400) return false;
+  const lower = msg.toLowerCase();
+  const codeLower = errorCode.toLowerCase();
+  return (
+    codeLower.includes('validation') ||
+    codeLower.includes('invalid_input') ||
+    codeLower.includes('invalid_param') ||
+    codeLower.includes('bad_request') ||
+    lower.includes('player_id') ||
+    lower.includes('zone_id') ||
+    lower.includes('must be') ||
+    lower.includes('required') ||
+    lower.includes('invalid format') ||
+    lower.includes('digits')
+  );
+}
+
+function indicatesExplicitPlayerNotFound(raw: unknown, msg: string): boolean {
   const obj = normalizeJsonRoot(raw);
   if (!obj) return false;
   const data = normalizeJsonRoot(obj.data);
@@ -396,22 +527,27 @@ function indicatesExplicitNotFound(raw: unknown): boolean {
     parseBooleanLike(obj.valid) === false ||
     parseBooleanLike(data?.valid) === false ||
     parseBooleanLike(obj.found) === false ||
-    parseBooleanLike(data?.found) === false ||
-    parseBooleanLike(obj.success) === false ||
-    parseBooleanLike(obj.status) === false
+    parseBooleanLike(data?.found) === false
   ) {
     return true;
   }
-  const code = Number(obj.code);
-  if (code === 404 || code === 400) return true;
-  const msg = extractUpstreamMessage(obj).toLowerCase();
+
+  const lower = msg.toLowerCase();
+  if (isEndpointOrGatewayError(0, lower) || isUnsupportedGameError(lower)) {
+    return false;
+  }
+
   return (
-    msg.includes('not found') ||
-    msg.includes('does not exist') ||
-    msg.includes('invalid id') ||
-    msg.includes('invalid player') ||
-    msg.includes('invalid user') ||
-    msg.includes('invalid zone')
+    lower.includes('player not found') ||
+    lower.includes('user not found') ||
+    lower.includes('account not found') ||
+    lower.includes('character not found') ||
+    lower.includes('id not found') ||
+    lower.includes('does not exist') ||
+    lower.includes('invalid id') ||
+    lower.includes('invalid player') ||
+    lower.includes('invalid user') ||
+    lower.includes('invalid zone')
   );
 }
 
@@ -420,10 +556,25 @@ function describeObjectKeys(raw: unknown): string {
   if (!obj) return 'none';
   const topKeys = Object.keys(obj).slice(0, 10);
   const dataObj = normalizeJsonRoot(obj.data);
-  const dataKeys = dataObj ? Object.keys(dataObj).slice(0, 10) : [];
-  return dataKeys.length > 0
-    ? `top=[${topKeys.join(',')}] data=[${dataKeys.join(',')}]`
-    : `top=[${topKeys.join(',')}]`;
+  const errObj = normalizeJsonRoot(obj.error);
+  const parts = [`top=[${topKeys.join(',')}]`];
+  if (dataObj) parts.push(`data=[${Object.keys(dataObj).slice(0, 10).join(',')}]`);
+  if (errObj) parts.push(`error=[${Object.keys(errObj).slice(0, 10).join(',')}]`);
+  return parts.join(' ');
+}
+
+function getAlternateEndpointUrl(url: URL): URL | null {
+  const lowerPath = url.pathname.toLowerCase();
+  const next = new URL(url.toString());
+  if (lowerPath.endsWith('/checkplayer')) {
+    next.pathname = url.pathname.replace(/\/checkplayer$/i, '/check');
+    return next;
+  }
+  if (lowerPath.endsWith('/check')) {
+    next.pathname = url.pathname.replace(/\/check$/i, '/checkPlayer');
+    return next;
+  }
+  return null;
 }
 
 async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResult['payload']> {
@@ -481,7 +632,6 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
         };
       }
 
-      // Optional fallback: if user entered a numeric Roblox User ID
       if (/^\d{2,15}$/.test(cleanUserId)) {
         const byIdRes = await fetchWithTimeout(
           `https://users.roblox.com/v1/users/${encodeURIComponent(cleanUserId)}`,
@@ -558,16 +708,15 @@ async function lookupRobloxPlayer(cleanUserId: string): Promise<PlayerLookupResu
   }
 }
 
-async function lookupViaConfiguredApi(params: {
-  baseUrl: URL;
-  apiKey?: string;
-  gameCode: string;
+async function sendConfiguredLookupRequest(params: {
+  targetUrl: URL;
+  headers: Record<string, string>;
+  gameToSend: string;
   userId: string;
   serverId: string;
   region: string;
-  sourceLabel: string;
-}): Promise<{ handled: boolean; result?: PlayerLookupResult['payload'] }> {
-  const rawTemplate = params.baseUrl.toString();
+}): Promise<{ res: Response; rawText: string; json: unknown }> {
+  const rawTemplate = params.targetUrl.toString();
   const hasPlaceholders =
     rawTemplate.includes('{userId}') ||
     rawTemplate.includes('{playerId}') ||
@@ -577,29 +726,10 @@ async function lookupViaConfiguredApi(params: {
     rawTemplate.includes('{zoneId}') ||
     rawTemplate.includes('{zone_id}');
 
-  const isRapidApi = params.baseUrl.hostname.toLowerCase().includes('rapidapi');
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'Content-Type': 'application/json',
-  };
-  if (params.apiKey) {
-    headers['X-RapidAPI-Key'] = params.apiKey;
-    headers['X-RapidAPI-Host'] = params.baseUrl.hostname;
-    if (!isRapidApi) {
-      headers.Authorization = `Bearer ${params.apiKey}`;
-      headers['x-api-key'] = params.apiKey;
-    }
-  } else if (isRapidApi) {
-    console.warn(
-      '[playerLookup] PLAYER_LOOKUP RapidAPI key is missing while PLAYER_LOOKUP_API_URL points to RapidAPI.',
-    );
-  }
-
-  try {
-    let res: Response;
+  const executeOnce = async (): Promise<Response> => {
     if (hasPlaceholders) {
       const filledUrl = rawTemplate
-        .replace(/\{game\}/g, encodeURIComponent(params.gameCode))
+        .replace(/\{game\}/g, encodeURIComponent(params.gameToSend))
         .replace(/\{userId\}/g, encodeURIComponent(params.userId))
         .replace(/\{playerId\}/g, encodeURIComponent(params.userId))
         .replace(/\{player_id\}/g, encodeURIComponent(params.userId))
@@ -607,42 +737,164 @@ async function lookupViaConfiguredApi(params: {
         .replace(/\{zoneId\}/g, encodeURIComponent(params.serverId))
         .replace(/\{zone_id\}/g, encodeURIComponent(params.serverId))
         .replace(/\{region\}/g, encodeURIComponent(params.region));
-      res = await fetchWithTimeout(filledUrl, { method: 'GET', headers }, 10000);
-    } else {
-      const requestBody: Record<string, string> = {
-        game: params.gameCode,
-        player_id: params.userId,
-      };
+      return fetchWithTimeout(filledUrl, { method: 'GET', headers: params.headers }, 18000);
+    }
+
+    const requestBody: Record<string, string> = {
+      game: params.gameToSend,
+      player_id: params.userId,
+    };
+    if (params.serverId) {
+      requestBody.zone_id = params.serverId;
+    }
+
+    let response = await fetchWithTimeout(
+      rawTemplate,
+      {
+        method: 'POST',
+        headers: params.headers,
+        body: JSON.stringify(requestBody),
+      },
+      18000,
+    );
+
+    if (response.status === 405) {
+      const getUrl = new URL(rawTemplate);
+      getUrl.searchParams.set('game', params.gameToSend);
+      getUrl.searchParams.set('player_id', params.userId);
       if (params.serverId) {
-        requestBody.zone_id = params.serverId;
+        getUrl.searchParams.set('zone_id', params.serverId);
       }
-
-      res = await fetchWithTimeout(
-        rawTemplate,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(requestBody),
-        },
-        10000,
+      response = await fetchWithTimeout(
+        getUrl.toString(),
+        { method: 'GET', headers: params.headers },
+        18000,
       );
+    }
 
-      if (res.status === 405) {
-        const getUrl = new URL(rawTemplate);
-        getUrl.searchParams.set('game', params.gameCode);
-        getUrl.searchParams.set('player_id', params.userId);
-        if (params.serverId) {
-          getUrl.searchParams.set('zone_id', params.serverId);
+    return response;
+  };
+
+  let res: Response;
+  try {
+    res = await executeOnce();
+  } catch (err) {
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
+    if (isAbort) {
+      throw err;
+    }
+    // Single quick retry on fast transient socket/network reset
+    res = await executeOnce();
+  }
+
+  const rawText = await res.text().catch(() => '');
+  const json = parseResponseJson(rawText);
+  return { res, rawText, json };
+}
+
+async function lookupViaConfiguredApi(params: {
+  baseUrl: URL;
+  apiKey?: string;
+  gameCode: string;
+  userId: string;
+  serverId: string;
+  region: string;
+  sourceLabel: string;
+}): Promise<{ handled: boolean; result?: PlayerLookupResult['payload'] }> {
+  const isRapidApi = params.baseUrl.hostname.toLowerCase().includes('rapidapi');
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+  if (params.apiKey) {
+    headers['X-RapidAPI-Key'] = params.apiKey;
+    headers['X-RapidAPI-Host'] = params.baseUrl.host;
+    if (!isRapidApi) {
+      headers.Authorization = `Bearer ${params.apiKey}`;
+      headers['x-api-key'] = params.apiKey;
+    }
+  } else if (isRapidApi) {
+    console.warn(
+      '[playerLookup] PLAYER_LOOKUP RapidAPI key is missing while targeting RapidAPI.',
+    );
+  }
+
+  try {
+    const cachedUrlStr = RESOLVED_ENDPOINT_CACHE.get(params.baseUrl.toString());
+    let activeUrl = cachedUrlStr ? new URL(cachedUrlStr) : params.baseUrl;
+    let activeGameCode = params.gameCode;
+    let attempt = await sendConfiguredLookupRequest({
+      targetUrl: activeUrl,
+      headers,
+      gameToSend: activeGameCode,
+      userId: params.userId,
+      serverId: params.serverId,
+      region: params.region,
+    });
+
+    // If RapidAPI gateway returns an endpoint-not-found 404 (e.g. /checkPlayer vs /check), try the alternate route
+    const firstMsg = attempt.json ? extractUpstreamMessage(attempt.json) : attempt.rawText.slice(0, 120);
+    if (attempt.res.status === 404 && isEndpointOrGatewayError(404, firstMsg)) {
+      const altUrl = getAlternateEndpointUrl(activeUrl);
+      if (altUrl) {
+        console.info(
+          `[playerLookup] Route ${activeUrl.pathname} returned gateway 404 (${redactPotentialSecrets(firstMsg) || 'empty'}); retrying ${altUrl.pathname}`,
+        );
+        activeUrl = altUrl;
+        attempt = await sendConfiguredLookupRequest({
+          targetUrl: activeUrl,
+          headers,
+          gameToSend: activeGameCode,
+          userId: params.userId,
+          serverId: params.serverId,
+          region: params.region,
+        });
+        if (attempt.res.status !== 404) {
+          RESOLVED_ENDPOINT_CACHE.set(params.baseUrl.toString(), activeUrl.toString());
         }
-        res = await fetchWithTimeout(getUrl.toString(), { method: 'GET', headers }, 10000);
       }
     }
 
-    const rawText = await res.text().catch(() => '');
-    const json = parseResponseJson(rawText);
+    // If API reports unsupported game slug (e.g. pubg -> pubgm), retry with alias once
+    const postRouteMsg = attempt.json
+      ? extractUpstreamMessage(attempt.json)
+      : attempt.rawText.slice(0, 120);
+    const postRouteCode = attempt.json ? extractUpstreamErrorCode(attempt.json) : '';
+    const aliases = GAME_CODE_FALLBACK_ALIASES[params.gameCode] || [];
+    if (
+      aliases.length > 0 &&
+      (attempt.res.status === 400 ||
+        attempt.res.status === 404 ||
+        parseBooleanLike(normalizeJsonRoot(attempt.json)?.success) === false) &&
+      isUnsupportedGameError(postRouteMsg, postRouteCode)
+    ) {
+      for (const alias of aliases) {
+        console.info(
+          `[playerLookup] Game '${activeGameCode}' unsupported on ${activeUrl.hostname}; retrying alias '${alias}'`,
+        );
+        activeGameCode = alias;
+        attempt = await sendConfiguredLookupRequest({
+          targetUrl: activeUrl,
+          headers,
+          gameToSend: activeGameCode,
+          userId: params.userId,
+          serverId: params.serverId,
+          region: params.region,
+        });
+        const aliasMsg = attempt.json ? extractUpstreamMessage(attempt.json) : '';
+        const aliasCode = attempt.json ? extractUpstreamErrorCode(attempt.json) : '';
+        if (!isUnsupportedGameError(aliasMsg, aliasCode)) {
+          break;
+        }
+      }
+    }
+
+    const { res, rawText, json } = attempt;
     if (!json || typeof json !== 'object') {
       console.warn(
-        `[playerLookup] Upstream returned non-JSON HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} bodyLen=${rawText.length}`,
+        `[playerLookup] Upstream returned non-JSON HTTP ${res.status} (${activeUrl.hostname}${activeUrl.pathname}) game=${activeGameCode} hasZone=${Boolean(params.serverId)} bodyLen=${rawText.length}`,
       );
       return { handled: false };
     }
@@ -651,12 +903,13 @@ async function lookupViaConfiguredApi(params: {
     const nickname = extractPlayerNameFromJson(json);
     const regionCode = extractRegionCodeFromJson(json);
     const rawMsg = extractUpstreamMessage(json);
+    const errorCode = extractUpstreamErrorCode(json);
     const keyShape = describeObjectKeys(json);
 
-    // 1. Explicit valid: true (or outer success: true with parsed nickname/region)
     const rootObj = normalizeJsonRoot(json);
     const outerSuccess = parseBooleanLike(rootObj?.success);
 
+    // 1. Valid player profile returned
     if (
       explicitValid === true ||
       (explicitValid === null &&
@@ -684,18 +937,29 @@ async function lookupViaConfiguredApi(params: {
       };
     }
 
-    // 2. Upstream auth / rate-limit / server errors should degrade gracefully as unavailable (not "Not found")
-    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+    // 2. Auth, subscription, rate limit, gateway 404, or server errors -> non-blocking "unavailable"
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      res.status === 429 ||
+      res.status >= 500 ||
+      isEndpointOrGatewayError(res.status, rawMsg) ||
+      isUnsupportedGameError(rawMsg, errorCode)
+    ) {
       console.warn(
-        `[playerLookup] Upstream service HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} keys=${keyShape} msg=${rawMsg || 'none'}`,
+        `[playerLookup] Upstream service HTTP ${res.status} (${activeUrl.hostname}${activeUrl.pathname}) game=${activeGameCode} hasZone=${Boolean(params.serverId)} code=${errorCode || 'none'} keys=${keyShape} msg=${rawMsg || 'none'}`,
       );
       return { handled: false };
     }
 
-    // 3. Explicit valid: false or explicit player-not-found response
-    if (explicitValid === false || indicatesExplicitNotFound(json) || res.status === 404) {
+    // 3. Explicit player invalid / not found or parameter validation 400 response
+    if (
+      explicitValid === false ||
+      indicatesExplicitPlayerNotFound(json, rawMsg) ||
+      isInputValidationError(res.status, rawMsg, errorCode)
+    ) {
       console.info(
-        `[playerLookup] Player not valid/found HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} hasNick=${Boolean(nickname)} hasRegion=${Boolean(regionCode)} keys=${keyShape} msg=${rawMsg || 'none'}`,
+        `[playerLookup] Player not valid/found HTTP ${res.status} (${activeUrl.hostname}${activeUrl.pathname}) game=${activeGameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} code=${errorCode || 'none'} keys=${keyShape} msg=${rawMsg || 'none'}`,
       );
       return {
         handled: true,
@@ -721,15 +985,32 @@ async function lookupViaConfiguredApi(params: {
       };
     }
 
+    // 4. Structured HTTP 400 / 4xx error envelope (e.g. { success: false, error, request_id }) -> graceful unavailable
+    if (res.status >= 400 || outerSuccess === false) {
+      console.info(
+        `[playerLookup] Upstream rejected request HTTP ${res.status} (${activeUrl.hostname}${activeUrl.pathname}) game=${activeGameCode} hasZone=${Boolean(params.serverId)} code=${errorCode || 'none'} keys=${keyShape} msg=${rawMsg || 'none'}`,
+      );
+      return { handled: false };
+    }
+
     console.warn(
-      `[playerLookup] Unrecognized upstream payload HTTP ${res.status} (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} hasNick=${Boolean(nickname)} hasRegion=${Boolean(regionCode)} keys=${keyShape} msg=${rawMsg || 'none'}`,
+      `[playerLookup] Unrecognized upstream payload HTTP ${res.status} (${activeUrl.hostname}${activeUrl.pathname}) game=${activeGameCode} hasZone=${Boolean(params.serverId)} valid=${String(explicitValid)} hasNick=${Boolean(nickname)} hasRegion=${Boolean(regionCode)} code=${errorCode || 'none'} keys=${keyShape} msg=${rawMsg || 'none'}`,
     );
     return { handled: false };
   } catch (err) {
-    console.warn(
-      `[playerLookup] Upstream request failed (${params.baseUrl.hostname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)}:`,
-      err instanceof Error ? err.message : 'Unknown error',
-    );
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
+    if (isAbort) {
+      console.info(
+        `[playerLookup] Upstream lookup timed out after 18s (${params.baseUrl.hostname}${params.baseUrl.pathname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)}; returning non-blocking fallback`,
+      );
+    } else {
+      console.warn(
+        `[playerLookup] Upstream request failed (${params.baseUrl.hostname}${params.baseUrl.pathname}) game=${params.gameCode} hasZone=${Boolean(params.serverId)}:`,
+        err instanceof Error ? err.message : 'Unknown error',
+      );
+    }
     return { handled: false };
   }
 }
@@ -744,8 +1025,8 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
   const userId = sanitizeInputField(
     src.player_id ?? src.userId ?? src.playerId ?? src.id,
   );
-  const serverId = sanitizeInputField(
-    src.zone_id ?? src.serverId ?? src.zoneId ?? src.server,
+  const serverId = cleanZoneIdInput(
+    sanitizeInputField(src.zone_id ?? src.serverId ?? src.zoneId ?? src.server),
   );
   const region = sanitizeInputField(src.region || 'Global', 24) || 'Global';
 
@@ -798,7 +1079,6 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     return { statusCode: 200, payload: cached.payload };
   }
 
-  // Only cache confirmed valid lookups so re-checks after temporary errors or fixes always run live
   const storeCache = (payload: PlayerLookupResult['payload']) => {
     if (payload.valid && payload.found && !payload.unavailable) {
       if (LOOKUP_CACHE.size >= 200) {
@@ -811,16 +1091,20 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
   };
 
   // 1. Configurable RapidAPI / Player Lookup API (PLAYER_LOOKUP_API_URL + PLAYER_LOOKUP)
-  const customLookupUrl = parseValidatedUpstreamUrl(process.env.PLAYER_LOOKUP_API_URL);
   const apiKey =
-    cleanEnvValue(process.env.PLAYER_LOOKUP) ||
-    cleanEnvValue(process.env.PLAYER_LOOKUP_API_KEY) ||
-    cleanEnvValue(process.env.RAPIDAPI_KEY) ||
+    cleanRapidApiKey(process.env.PLAYER_LOOKUP) ||
+    cleanRapidApiKey(process.env.PLAYER_LOOKUP_API_KEY) ||
+    cleanRapidApiKey(process.env.RAPIDAPI_KEY) ||
     undefined;
 
-  if (customLookupUrl) {
+  const configuredLookupUrl = parseValidatedUpstreamUrl(process.env.PLAYER_LOOKUP_API_URL);
+  const effectiveLookupUrl =
+    configuredLookupUrl ||
+    (apiKey ? parseValidatedUpstreamUrl(DEFAULT_RAPIDAPI_CHECK_URL) : null);
+
+  if (effectiveLookupUrl) {
     const customRes = await lookupViaConfiguredApi({
-      baseUrl: customLookupUrl,
+      baseUrl: effectiveLookupUrl,
       apiKey,
       gameCode,
       userId,
@@ -839,7 +1123,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
     }
   } else {
     console.info(
-      `[playerLookup] PLAYER_LOOKUP_API_URL is unset or invalid; falling back for game=${gameCode}`,
+      `[playerLookup] PLAYER_LOOKUP_API_URL and PLAYER_LOOKUP are unset; falling back for game=${gameCode}`,
     );
   }
 
@@ -859,7 +1143,7 @@ export async function handlePlayerLookup(rawInput: unknown): Promise<PlayerLooku
       found: false,
       unavailable: true,
       gameCode,
-      message: customLookupUrl
+      message: effectiveLookupUrl
         ? 'Live nickname & region check is currently unavailable. Please double-check your ID and continue with your order.'
         : 'Player Lookup API is not configured yet (PLAYER_LOOKUP_API_URL). Please double-check your ID and continue with your order.',
     },

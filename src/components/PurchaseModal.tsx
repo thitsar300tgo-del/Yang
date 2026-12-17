@@ -177,26 +177,35 @@ export function PurchaseModal({
   const [lookupState, setLookupState] = useState<LookupState>({ status: 'idle' });
   const [lookupNonce, setLookupNonce] = useState(0);
   const manualLookupImmediateRef = useRef(false);
+  const lastInitializedKeyRef = useRef<string | null>(null);
 
   const inputConfig = useMemo(() => resolveGameInputConfig(game, pkg), [game, pkg]);
 
   useEffect(() => {
-    if (isOpen && game) {
-      const resolved = resolveGameInputConfig(game, pkg);
-      setGameUserId(resolved.showPrimaryInput ? savedId?.userId || '' : '');
-      setGameServerId(
-        resolved.showServerInput
-          ? savedId?.serverId ||
-              (resolved.inputMode === 'server_only' ? savedId?.userId || '' : '')
-          : '',
-      );
-      setQuantity(1);
-      setSaveIdChecked(true);
-      setConfirmedChecked(false);
-      setIsSubmitting(false);
-      setLookupState({ status: 'idle' });
-      manualLookupImmediateRef.current = false;
+    if (!isOpen || !game || !pkg) {
+      lastInitializedKeyRef.current = null;
+      return;
     }
+    const initKey = `${game.id}::${pkg.id}`;
+    if (lastInitializedKeyRef.current === initKey) {
+      return;
+    }
+    lastInitializedKeyRef.current = initKey;
+
+    const resolved = resolveGameInputConfig(game, pkg);
+    setGameUserId(resolved.showPrimaryInput ? savedId?.userId || '' : '');
+    setGameServerId(
+      resolved.showServerInput
+        ? savedId?.serverId ||
+            (resolved.inputMode === 'server_only' ? savedId?.userId || '' : '')
+        : '',
+    );
+    setQuantity(1);
+    setSaveIdChecked(true);
+    setConfirmedChecked(false);
+    setIsSubmitting(false);
+    setLookupState({ status: 'idle' });
+    manualLookupImmediateRef.current = false;
   }, [isOpen, game, pkg, savedId]);
 
   const trimmedUserId = gameUserId.trim();
@@ -216,14 +225,26 @@ export function PurchaseModal({
     return false;
   }, [inputConfig, trimmedUserId, trimmedServerId]);
 
+  const isAutoLookupReady = useMemo(() => {
+    if (!isLookupReady) return false;
+    if (inputConfig.lookupCode === 'mlbb') {
+      return trimmedUserId.length >= 5 && trimmedServerId.length >= 3;
+    }
+    return true;
+  }, [isLookupReady, inputConfig.lookupCode, trimmedUserId, trimmedServerId]);
+
   useEffect(() => {
+    const immediate = manualLookupImmediateRef.current;
     if (!isOpen || !game || !inputConfig.supportsLookup || !isLookupReady) {
+      manualLookupImmediateRef.current = false;
+      return;
+    }
+    if (!immediate && !isAutoLookupReady) {
       return;
     }
 
-    const immediate = manualLookupImmediateRef.current;
     manualLookupImmediateRef.current = false;
-    const delayMs = immediate ? 0 : 500;
+    const delayMs = immediate ? 0 : 650;
     const controller = new AbortController();
 
     const timer = window.setTimeout(() => {
