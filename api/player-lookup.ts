@@ -18,9 +18,9 @@ export default async function handler(
         return Array.isArray(val) ? val[0] : val;
       };
       const result = await handlePlayerLookup({
-        gameCode: pick('gameCode') ?? pick('game') ?? pick('lookupCode'),
-        userId: pick('userId') ?? pick('playerId') ?? pick('id'),
-        serverId: pick('serverId') ?? pick('zoneId') ?? pick('server'),
+        game: pick('game') ?? pick('gameCode') ?? pick('lookupCode'),
+        player_id: pick('player_id') ?? pick('userId') ?? pick('playerId') ?? pick('id'),
+        zone_id: pick('zone_id') ?? pick('serverId') ?? pick('zoneId') ?? pick('server'),
         region: pick('region'),
       });
       sendJson(res, result.statusCode, result.payload);
@@ -38,6 +38,7 @@ export default async function handler(
   } catch (err) {
     sendJson(res, 200, {
       ok: true,
+      valid: false,
       found: false,
       unavailable: true,
       gameCode: 'none',

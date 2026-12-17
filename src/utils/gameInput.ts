@@ -60,32 +60,67 @@ export const GAME_LOOKUP_CODE_OPTIONS: GameLookupCodeOption[] = [
   {
     value: 'mlbb',
     label: 'mlbb — Mobile Legends: Bang Bang',
-    hint: 'Checks Player ID + Zone/Server ID',
-  },
-  {
-    value: 'roblox',
-    label: 'roblox — Roblox (Official Public API)',
-    hint: 'Instant live Roblox username verification (no API key needed)',
-  },
-  {
-    value: 'pubg',
-    label: 'pubg — PUBG Mobile',
-    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
+    hint: 'Checks Player ID + Zone ID via RapidAPI / Player Lookup API',
   },
   {
     value: 'freefire',
     label: 'freefire — Free Fire',
-    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'pubg',
+    label: 'pubg — PUBG Mobile',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
   },
   {
     value: 'hok',
     label: 'hok — Honor of Kings',
-    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'roblox',
+    label: 'roblox — Roblox',
+    hint: 'Checks Username via RapidAPI or official Roblox public API',
   },
   {
     value: 'sausageman',
     label: 'sausageman — Sausage Man',
-    hint: 'Uses configured Player Lookup API (PLAYER_LOOKUP_API_URL)',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'hsr',
+    label: 'hsr — Honkai: Star Rail',
+    hint: 'Checks UID + Server via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'genshin',
+    label: 'genshin — Genshin Impact',
+    hint: 'Checks UID + Server via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'bloodstrike',
+    label: 'bloodstrike — Blood Strike',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'codm',
+    label: 'codm — Call of Duty: Mobile',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'valorant',
+    label: 'valorant — Valorant',
+    hint: 'Checks Riot ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'mcgg',
+    label: 'mcgg — Magic Chess: Go Go',
+    hint: 'Checks Player ID + Zone ID via RapidAPI / Player Lookup API',
+  },
+  {
+    value: 'aov',
+    label: 'aov — Arena of Valor',
+    hint: 'Checks Player ID via RapidAPI / Player Lookup API',
   },
 ];
 
@@ -104,6 +139,13 @@ const VALID_LOOKUP_CODES = new Set<GameLookupCode>([
   'hok',
   'roblox',
   'sausageman',
+  'hsr',
+  'genshin',
+  'bloodstrike',
+  'codm',
+  'valorant',
+  'mcgg',
+  'aov',
   'none',
 ]);
 
@@ -130,13 +172,28 @@ export function inferGameLookupCode(game: Partial<GameItem> | null | undefined):
   }
   if (haystack.includes('roblox')) return 'roblox';
   if (haystack.includes('pubg')) return 'pubg';
-  if (haystack.includes('free-fire') || haystack.includes('free fire')) return 'freefire';
+  if (haystack.includes('free-fire') || haystack.includes('free fire') || haystack.includes('freefire')) {
+    return 'freefire';
+  }
   if (haystack.includes('honor-of-kings') || haystack.includes('honor of kings') || haystack.includes('hok')) {
     return 'hok';
   }
   if (haystack.includes('sausage-man') || haystack.includes('sausage man')) {
     return 'sausageman';
   }
+  if (haystack.includes('honkai-star-rail') || haystack.includes('honkai star rail') || haystack.includes('hsr')) {
+    return 'hsr';
+  }
+  if (haystack.includes('genshin')) return 'genshin';
+  if (haystack.includes('blood-strike') || haystack.includes('blood strike') || haystack.includes('bloodstrike')) {
+    return 'bloodstrike';
+  }
+  if (haystack.includes('codm') || haystack.includes('call of duty')) return 'codm';
+  if (haystack.includes('valorant')) return 'valorant';
+  if (haystack.includes('magic-chess') || haystack.includes('magic chess') || haystack.includes('mcgg')) {
+    return 'mcgg';
+  }
+  if (haystack.includes('arena of valor') || haystack.includes('arena-of-valor')) return 'aov';
   return 'none';
 }
 

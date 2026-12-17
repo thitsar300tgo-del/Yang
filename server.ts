@@ -164,9 +164,11 @@ async function bootstrapServer() {
   app.get('/api/player-lookup', async (req: Request, res: Response) => {
     try {
       const result = await handlePlayerLookup({
-        gameCode: req.query.gameCode ?? req.query.game ?? req.query.lookupCode,
-        userId: req.query.userId ?? req.query.playerId ?? req.query.id,
-        serverId: req.query.serverId ?? req.query.zoneId ?? req.query.server,
+        game: req.query.game ?? req.query.gameCode ?? req.query.lookupCode,
+        player_id:
+          req.query.player_id ?? req.query.userId ?? req.query.playerId ?? req.query.id,
+        zone_id:
+          req.query.zone_id ?? req.query.serverId ?? req.query.zoneId ?? req.query.server,
         region: req.query.region,
       });
       res.status(result.statusCode).json(result.payload);

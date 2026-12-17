@@ -6,11 +6,13 @@ import {
   Check,
   CheckCircle2,
   Crown,
+  Globe,
   Loader2,
   Minus,
   Plus,
   Search,
   ShieldCheck,
+  User,
   Wallet,
   X,
   Zap,
@@ -32,8 +34,8 @@ import { calculateVipDiscount, getVipColorPreset } from '../utils/vip';
 type LookupState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'found'; playerName: string }
-  | { status: 'not_found'; message: string }
+  | { status: 'found'; nickname: string; regionCode?: string; valid: boolean }
+  | { status: 'not_found'; nickname?: string; regionCode?: string; message: string }
   | { status: 'unavailable'; message: string };
 
 interface PurchaseModalProps {
@@ -141,16 +143,17 @@ export function PurchaseModal({
 
     const timer = window.setTimeout(() => {
       setLookupState({ status: 'loading' });
+      const primaryPlayerId =
+        inputConfig.inputMode === 'server_only' ? trimmedServerId : trimmedUserId;
+      const zoneValue = inputConfig.showServerInput ? trimmedServerId : '';
+
       void fetch('/api/player-lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          gameCode: inputConfig.lookupCode,
-          userId:
-            inputConfig.inputMode === 'server_only'
-              ? trimmedServerId
-              : trimmedUserId,
-          serverId: inputConfig.showServerInput ? trimmedServerId : '',
+          game: inputConfig.lookupCode,
+          player_id: primaryPlayerId,
+          ...(zoneValue ? { zone_id: zoneValue } : {}),
           region: server,
         }),
         signal: controller.signal,
@@ -158,17 +161,36 @@ export function PurchaseModal({
         .then(async (res) => {
           const data = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
+            valid?: boolean;
             found?: boolean;
+            nickname?: string;
             playerName?: string;
+            region_code?: string;
+            regionCode?: string;
             unavailable?: boolean;
             message?: string;
           };
           if (controller.signal.aborted) return;
 
-          if (data.found && typeof data.playerName === 'string' && data.playerName.trim()) {
+          const resolvedNickname =
+            (typeof data.nickname === 'string' && data.nickname.trim()) ||
+            (typeof data.playerName === 'string' && data.playerName.trim()) ||
+            '';
+          const resolvedRegion =
+            (typeof data.region_code === 'string' && data.region_code.trim()) ||
+            (typeof data.regionCode === 'string' && data.regionCode.trim()) ||
+            '';
+          const isValid =
+            typeof data.valid === 'boolean'
+              ? data.valid
+              : Boolean(data.found && (resolvedNickname || resolvedRegion));
+
+          if (isValid) {
             setLookupState({
               status: 'found',
-              playerName: data.playerName.trim(),
+              nickname: resolvedNickname,
+              regionCode: resolvedRegion || undefined,
+              valid: true,
             });
             return;
           }
@@ -178,16 +200,18 @@ export function PurchaseModal({
               status: 'unavailable',
               message:
                 data.message ||
-                'Live nickname check is currently unavailable. Please double-check your ID and proceed.',
+                'Live nickname & region check is currently unavailable. Please double-check your ID and proceed.',
             });
             return;
           }
 
           setLookupState({
             status: 'not_found',
+            nickname: resolvedNickname || undefined,
+            regionCode: resolvedRegion || undefined,
             message:
               data.message ||
-              'Player not found. Please double-check your entered ID.',
+              'Player not found. Please double-check your entered ID, or proceed with your order.',
           });
         })
         .catch((err) => {
@@ -307,7 +331,9 @@ export function PurchaseModal({
         gameUserId: submittedUserId,
         gameServerId: submittedServerId,
         playerName:
-          lookupState.status === 'found' ? lookupState.playerName : undefined,
+          lookupState.status === 'found' && lookupState.nickname
+            ? lookupState.nickname
+            : undefined,
         quantity,
         saveIdChecked: inputConfig.hasAnyInput ? saveIdChecked : false,
       });
@@ -502,34 +528,117 @@ export function PurchaseModal({
                 )}
               </div>
 
-              {/* Live Player Name Lookup Status */}
-              {inputConfig.supportsLookup && lookupState.status === 'loading' && (
-                <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--ink-muted)]">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--theme-accent-text)] shrink-0" />
-                  <span>Checking player name...</span>
-                </div>
-              )}
+              {/* Live Player Nickname & Region/Server Display Boxes */}
+              {inputConfig.supportsLookup && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
+                    {/* Nickname Display Box */}
+                    <div
+                      className={`min-w-0 rounded-xl border px-2.5 py-2 transition-colors ${
+                        lookupState.status === 'found'
+                          ? 'bg-emerald-50 border-emerald-200 text-[#15803d]'
+                          : lookupState.status === 'not_found'
+                            ? 'bg-amber-50 border-amber-200 text-[#92400e]'
+                            : 'bg-[var(--bg-subtle)] border-[var(--border-soft)] text-[var(--ink-muted)]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 text-[10px] font-semibold opacity-80">
+                        {lookupState.status === 'loading' ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-[var(--theme-accent-text)] shrink-0" />
+                        ) : lookupState.status === 'found' ? (
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        ) : lookupState.status === 'not_found' ? (
+                          <AlertTriangle className="w-3 h-3 shrink-0 text-[#d97706]" />
+                        ) : (
+                          <User className="w-3 h-3 shrink-0" />
+                        )}
+                        <span className="truncate">Nickname</span>
+                      </div>
+                      <div
+                        title={
+                          lookupState.status === 'found' || lookupState.status === 'not_found'
+                            ? lookupState.nickname
+                            : undefined
+                        }
+                        className={`mt-0.5 text-xs truncate ${
+                          lookupState.status === 'found'
+                            ? 'font-extrabold text-[#15803d]'
+                            : lookupState.status === 'not_found'
+                              ? 'font-bold text-[#92400e]'
+                              : 'font-semibold text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        {lookupState.status === 'loading'
+                          ? 'Checking...'
+                          : lookupState.status === 'found'
+                            ? lookupState.nickname || 'Verified (No nickname)'
+                            : lookupState.status === 'not_found'
+                              ? lookupState.nickname || 'Not found'
+                              : lookupState.status === 'unavailable'
+                                ? 'Unavailable'
+                                : 'Enter ID to check'}
+                      </div>
+                    </div>
 
-              {inputConfig.supportsLookup && lookupState.status === 'found' && (
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center gap-2 text-xs text-[#15803d]">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span className="truncate">
-                    Player Name:{' '}
-                    <span className="font-extrabold">{lookupState.playerName}</span>
-                  </span>
-                </div>
-              )}
+                    {/* Region / Server Display Box */}
+                    <div
+                      className={`min-w-0 rounded-xl border px-2.5 py-2 transition-colors ${
+                        lookupState.status === 'found' && lookupState.regionCode
+                          ? 'bg-emerald-50 border-emerald-200 text-[#15803d]'
+                          : lookupState.status === 'not_found'
+                            ? 'bg-amber-50 border-amber-200 text-[#92400e]'
+                            : 'bg-[var(--bg-subtle)] border-[var(--border-soft)] text-[var(--ink-muted)]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 text-[10px] font-semibold opacity-80">
+                        {lookupState.status === 'loading' ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-[var(--theme-accent-text)] shrink-0" />
+                        ) : (
+                          <Globe className="w-3 h-3 shrink-0" />
+                        )}
+                        <span className="truncate">Region / Server</span>
+                      </div>
+                      <div
+                        title={
+                          lookupState.status === 'found' || lookupState.status === 'not_found'
+                            ? lookupState.regionCode
+                            : undefined
+                        }
+                        className={`mt-0.5 text-xs truncate font-mono-num ${
+                          lookupState.status === 'found' && lookupState.regionCode
+                            ? 'font-extrabold text-[#15803d]'
+                            : lookupState.status === 'not_found' && lookupState.regionCode
+                              ? 'font-bold text-[#92400e]'
+                              : 'font-semibold text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        {lookupState.status === 'loading'
+                          ? 'Checking...'
+                          : lookupState.status === 'found'
+                            ? lookupState.regionCode || 'Unavailable'
+                            : lookupState.status === 'not_found'
+                              ? lookupState.regionCode || 'Unavailable'
+                              : lookupState.status === 'unavailable'
+                                ? 'Unavailable'
+                                : 'Auto-detect'}
+                      </div>
+                    </div>
+                  </div>
 
-              {inputConfig.supportsLookup && lookupState.status === 'not_found' && (
-                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-start gap-2 text-[11px] text-[#92400e]">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#d97706]" />
-                  <span>{lookupState.message}</span>
-                </div>
-              )}
+                  {lookupState.status === 'not_found' && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-start gap-2 text-[11px] text-[#92400e] leading-relaxed">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#d97706]" />
+                      <span>
+                        {lookupState.message} You can still place your order normally.
+                      </span>
+                    </div>
+                  )}
 
-              {inputConfig.supportsLookup && lookupState.status === 'unavailable' && (
-                <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2 text-[10px] text-[var(--ink-muted)] leading-relaxed">
-                  {lookupState.message}
+                  {lookupState.status === 'unavailable' && (
+                    <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2 text-[10px] text-[var(--ink-muted)] leading-relaxed">
+                      {lookupState.message}
+                    </div>
+                  )}
                 </div>
               )}
 

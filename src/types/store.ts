@@ -167,6 +167,13 @@ export type GameLookupCode =
   | 'hok'
   | 'roblox'
   | 'sausageman'
+  | 'hsr'
+  | 'genshin'
+  | 'bloodstrike'
+  | 'codm'
+  | 'valorant'
+  | 'mcgg'
+  | 'aov'
   | 'none';
 
 export interface GamePackage {
