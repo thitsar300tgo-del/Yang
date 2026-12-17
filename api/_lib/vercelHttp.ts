@@ -26,15 +26,18 @@ export async function readJsonBody(req: VercelRequestLike): Promise<unknown> {
   if (req.body !== undefined && req.body !== null) {
     if (typeof req.body === 'string') {
       try {
-        return JSON.parse(req.body);
-      } catch {
+        return req.body.trim() ? JSON.parse(req.body) : {};
+      } catch (err) {
+        console.warn('[readJsonBody] Failed to parse string req.body:', err instanceof Error ? err.message : err);
         return {};
       }
     }
     if (Buffer.isBuffer(req.body)) {
       try {
-        return JSON.parse(req.body.toString('utf8'));
-      } catch {
+        const text = req.body.toString('utf8').trim();
+        return text ? JSON.parse(text) : {};
+      } catch (err) {
+        console.warn('[readJsonBody] Failed to parse Buffer req.body:', err instanceof Error ? err.message : err);
         return {};
       }
     }
@@ -43,10 +46,21 @@ export async function readJsonBody(req: VercelRequestLike): Promise<unknown> {
     }
   }
 
+  if (req.readableEnded) {
+    return {};
+  }
+
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     const maxBytes = 1_048_576; // 1MB cap
+    let settled = false;
+
+    const finish = (val: unknown) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
 
     req.on('data', (chunk: Buffer | string) => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
@@ -58,18 +72,23 @@ export async function readJsonBody(req: VercelRequestLike): Promise<unknown> {
 
     req.on('end', () => {
       if (chunks.length === 0) {
-        resolve({});
+        finish({});
         return;
       }
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
-        resolve(text ? JSON.parse(text) : {});
-      } catch {
-        resolve({});
+        finish(text ? JSON.parse(text) : {});
+      } catch (err) {
+        console.warn('[readJsonBody] Failed to parse stream body:', err instanceof Error ? err.message : err);
+        finish({});
       }
     });
 
-    req.on('error', () => resolve({}));
+    req.on('close', () => finish({}));
+    req.on('error', (err) => {
+      console.warn('[readJsonBody] Stream read error:', err instanceof Error ? err.message : err);
+      finish({});
+    });
   });
 }
 

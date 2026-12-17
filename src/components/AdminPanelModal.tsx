@@ -137,6 +137,12 @@ import {
   resolveNewsEvents,
 } from '../utils/newsAndBanner';
 import {
+  BANNER_SEASON_OPTIONS,
+  detectBannerSeason,
+  normalizeBannerSeasonSetting,
+  type BannerSeasonSetting,
+} from '../utils/seasonalOverlay';
+import {
   GAME_INPUT_MODE_OPTIONS,
   GAME_LOOKUP_CODE_OPTIONS,
   formatOrderAccountValue,
@@ -821,6 +827,8 @@ export function AdminPanelModal({
   const [newBannerTitleInput, setNewBannerTitleInput] = useState('');
   const [newBannerAnnouncementInput, setNewBannerAnnouncementInput] = useState('');
   const [newBannerImageInput, setNewBannerImageInput] = useState('');
+  const [newBannerSeasonalTheme, setNewBannerSeasonalTheme] =
+    useState<BannerSeasonSetting>('auto');
   const [newBannerEnabledInput, setNewBannerEnabledInput] = useState(true);
   const [isUploadingNewBannerImg, setIsUploadingNewBannerImg] = useState(false);
 
@@ -830,6 +838,8 @@ export function AdminPanelModal({
   const [editBannerTitleInput, setEditBannerTitleInput] = useState('');
   const [editBannerAnnouncementInput, setEditBannerAnnouncementInput] = useState('');
   const [editBannerImageInput, setEditBannerImageInput] = useState('');
+  const [editBannerSeasonalTheme, setEditBannerSeasonalTheme] =
+    useState<BannerSeasonSetting>('auto');
   const [editBannerEnabledInput, setEditBannerEnabledInput] = useState(true);
   const [isUploadingEditBannerImg, setIsUploadingEditBannerImg] = useState(false);
 
@@ -2589,10 +2599,17 @@ export function AdminPanelModal({
           // Fallback to compressed data URL if Storage bucket is unavailable
         }
       }
+      const detectedFromFile = detectBannerSeason({ src: file.name });
       if (mode === 'new') {
         setNewBannerImageInput(finalUrl);
+        if (detectedFromFile !== 'none' && newBannerSeasonalTheme === 'auto') {
+          setNewBannerSeasonalTheme(detectedFromFile);
+        }
       } else {
         setEditBannerImageInput(finalUrl);
+        if (detectedFromFile !== 'none' && editBannerSeasonalTheme === 'auto') {
+          setEditBannerSeasonalTheme(detectedFromFile);
+        }
       }
       onNotify('Banner ပုံကို Upload တင်ပြီးပါပြီ။ Save နှိပ်၍ သိမ်းဆည်းပါ။', 'success');
     } catch {
@@ -2641,6 +2658,9 @@ export function AdminPanelModal({
       title: cleanTitle,
       announcementText: newBannerAnnouncementInput.trim(),
       ...(newBannerImageInput.trim() ? { imageUrl: newBannerImageInput.trim() } : {}),
+      ...(newBannerSeasonalTheme !== 'auto'
+        ? { seasonalTheme: newBannerSeasonalTheme }
+        : {}),
     };
     const nextCards = [...bannerCards, newCard];
     setBannerCards(nextCards);
@@ -2649,6 +2669,7 @@ export function AdminPanelModal({
     setNewBannerTitleInput('');
     setNewBannerAnnouncementInput('');
     setNewBannerImageInput('');
+    setNewBannerSeasonalTheme('auto');
     setNewBannerEnabledInput(true);
     setAddBannerCardOpen(false);
     onNotify('Banner Card အသစ်ကို ထည့်သွင်းပြီး Supabase သို့ သိမ်းဆည်းပြီးပါပြီ။', 'success');
@@ -2661,6 +2682,7 @@ export function AdminPanelModal({
     setEditBannerTitleInput(card.title || '');
     setEditBannerAnnouncementInput(card.announcementText || '');
     setEditBannerImageInput(card.imageUrl || '');
+    setEditBannerSeasonalTheme(normalizeBannerSeasonSetting(card.seasonalTheme));
     setEditBannerEnabledInput(card.enabled !== false);
   };
 
@@ -2681,6 +2703,9 @@ export function AdminPanelModal({
             ...(editBannerImageInput.trim()
               ? { imageUrl: editBannerImageInput.trim() }
               : { imageUrl: undefined }),
+            ...(editBannerSeasonalTheme !== 'auto'
+              ? { seasonalTheme: editBannerSeasonalTheme }
+              : { seasonalTheme: undefined }),
           }
         : card,
     );
@@ -6819,6 +6844,27 @@ export function AdminPanelModal({
                         </div>
                       </div>
 
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                          Seasonal Overlay Effect (ရာသီပွဲတော် Animation ရွေးချယ်ရန်)
+                        </label>
+                        <select
+                          value={newBannerSeasonalTheme}
+                          onChange={(e) =>
+                            setNewBannerSeasonalTheme(
+                              normalizeBannerSeasonSetting(e.target.value),
+                            )
+                          }
+                          className="w-full px-2.5 py-2 rounded-lg bg-white border border-[#e8cfa0] text-xs font-medium text-[#292012] outline-none focus:border-purple-500"
+                        >
+                          {BANNER_SEASON_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
                       <div className="flex items-center justify-between gap-2 pt-1">
                         <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#292012] cursor-pointer">
                           <input
@@ -7072,6 +7118,27 @@ export function AdminPanelModal({
                                       </button>
                                     )}
                                   </div>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Seasonal Overlay Effect (ရာသီပွဲတော် Animation)
+                                  </label>
+                                  <select
+                                    value={editBannerSeasonalTheme}
+                                    onChange={(e) =>
+                                      setEditBannerSeasonalTheme(
+                                        normalizeBannerSeasonSetting(e.target.value),
+                                      )
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-200 text-xs font-medium text-[#292012] outline-none focus:border-purple-600"
+                                  >
+                                    {BANNER_SEASON_OPTIONS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
                                 </div>
 
                                 <div className="flex items-center justify-between gap-2 pt-1">

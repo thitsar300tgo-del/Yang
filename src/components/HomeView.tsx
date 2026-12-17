@@ -11,7 +11,9 @@ import {
 } from 'lucide-react';
 import type { GameItem, NavTab, PromoSlide, ShopSettings } from '../types/store';
 import { resolveMainBannerSettings } from '../utils/newsAndBanner';
+import { detectBannerSeason } from '../utils/seasonalOverlay';
 import { GameArtwork } from './GameArtwork';
+import { SeasonalBannerOverlay } from './SeasonalBannerOverlay';
 
 interface HomeViewProps {
   games: GameItem[];
@@ -257,13 +259,30 @@ export function HomeView({
               {visibleMainCards.map((card, cardIdx) => {
                 const imgFailed = Boolean(failedMainBannerIds[card.id]);
                 const HeadingTag = cardIdx === 0 ? 'h1' : 'h2';
+                const cardSeason = detectBannerSeason({
+                  explicitSeason: card.seasonalTheme,
+                  src: card.imageUrl,
+                  alt: card.title,
+                  textHints: [card.badgeText, card.announcementText],
+                });
                 return (
                   <div
                     key={card.id}
+                    data-season={cardSeason}
                     aria-hidden={cardIdx !== safeMainBannerIndex}
-                    className="w-full shrink-0 p-4 md:p-5 flex items-center justify-between gap-3.5 md:gap-5"
+                    className="relative overflow-hidden w-full shrink-0 p-4 md:p-5 flex items-center justify-between gap-3.5 md:gap-5"
                   >
-                    <div className="min-w-0 flex-1 space-y-1.5">
+                    {cardSeason !== 'none' && (
+                      <SeasonalBannerOverlay
+                        explicitSeason={card.seasonalTheme}
+                        dataSeason={cardSeason}
+                        src={card.imageUrl}
+                        alt={card.title}
+                        textHints={[card.badgeText, card.announcementText]}
+                      />
+                    )}
+
+                    <div className="relative z-10 min-w-0 flex-1 space-y-1.5">
                       {card.badgeText && (
                         <div className="inline-flex max-w-full items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
                           <Sparkles className="w-3 h-3 shrink-0" />
@@ -283,7 +302,7 @@ export function HomeView({
                     </div>
 
                     {card.imageUrl && !imgFailed && (
-                      <div className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-24 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/75 shrink-0 shadow-xs">
+                      <div className="relative z-[2] w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-24 rounded-xl overflow-hidden border border-[#c4b5fd]/80 bg-white/75 shrink-0 shadow-xs">
                         <img
                           src={card.imageUrl}
                           alt={card.title}
@@ -339,9 +358,16 @@ export function HomeView({
       )}
 
       {/* Promo Slides Carousel (Admin Controlled) */}
-      {activeSlide && (
+      {activeSlide && (() => {
+        const promoSeason = detectBannerSeason({
+          src: activeSlide.image,
+          alt: activeSlide.title,
+          textHints: [activeSlide.kicker, activeSlide.subtitle],
+        });
+        return (
         <section
           aria-label="Featured promotions"
+          data-season={promoSeason}
           className="relative rounded-2xl overflow-hidden bg-[var(--theme-banner-bg)] text-[var(--theme-banner-ink)] border border-[var(--theme-banner-border)] shadow-[0_6px_20px_rgba(0,0,0,0.16)]"
         >
           {activeSlide.image && !bannerImgFailed && (
@@ -351,6 +377,15 @@ export function HomeView({
               referrerPolicy="no-referrer"
               onError={() => setBannerImgFailed(true)}
               className="absolute inset-0 w-full h-full object-cover opacity-20 mix-blend-luminosity"
+            />
+          )}
+
+          {promoSeason !== 'none' && (
+            <SeasonalBannerOverlay
+              dataSeason={promoSeason}
+              src={activeSlide.image}
+              alt={activeSlide.title}
+              textHints={[activeSlide.kicker, activeSlide.subtitle]}
             />
           )}
 
@@ -403,7 +438,8 @@ export function HomeView({
             </div>
           </div>
         </section>
-      )}
+        );
+      })()}
 
       {/* 4 Quick-Action Tiles */}
       <section aria-label="Quick actions" className="grid grid-cols-4 gap-2 md:gap-3">

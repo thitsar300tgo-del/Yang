@@ -126,6 +126,7 @@ export interface MainBannerCard {
   title: string;
   announcementText: string;
   imageUrl?: string;
+  seasonalTheme?: 'auto' | 'none' | 'thingyan' | 'christmas' | 'newyear';
 }
 
 export interface MainBannerSettings {

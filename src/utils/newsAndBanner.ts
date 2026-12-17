@@ -5,6 +5,7 @@ import type {
   NewsEventItem,
 } from '../types/store.js';
 import { sanitizeMediaUrl } from './crypto.js';
+import { normalizeBannerSeasonSetting } from './seasonalOverlay.js';
 
 export const DEFAULT_MAIN_BANNER_INTERVAL_SECONDS = 5;
 
@@ -94,6 +95,10 @@ export function sanitizeMainBannerCards(
       typeof obj.imageUrl === 'string'
         ? sanitizeMediaUrl(obj.imageUrl)
         : undefined;
+    const seasonalTheme =
+      obj.seasonalTheme !== undefined
+        ? normalizeBannerSeasonSetting(obj.seasonalTheme)
+        : undefined;
 
     cleaned.push({
       id,
@@ -102,6 +107,7 @@ export function sanitizeMainBannerCards(
       title,
       announcementText,
       ...(imageUrl ? { imageUrl } : {}),
+      ...(seasonalTheme && seasonalTheme !== 'auto' ? { seasonalTheme } : {}),
     });
   });
 

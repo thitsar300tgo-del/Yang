@@ -143,6 +143,212 @@ body {
   padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
 }
 
+/* ==========================================================================
+   Seasonal Anime Banner Overlays (Isolated, Gentle, GPU-Composited)
+   ========================================================================== */
+.yy-seasonal-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  z-index: 6;
+  border-radius: inherit;
+}
+
+.yy-seasonal-tint {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.yy-seasonal-tint--thingyan {
+  background:
+    radial-gradient(circle at 92% 14%, rgba(253, 230, 138, 0.14) 0%, transparent 45%),
+    radial-gradient(circle at 12% 88%, rgba(186, 230, 253, 0.12) 0%, transparent 48%);
+}
+
+.yy-seasonal-tint--christmas {
+  background:
+    radial-gradient(circle at 50% 0%, rgba(254, 243, 199, 0.10) 0%, transparent 42%),
+    radial-gradient(circle at 88% 92%, rgba(224, 242, 254, 0.10) 0%, transparent 45%);
+}
+
+.yy-seasonal-tint--newyear {
+  background:
+    radial-gradient(circle at 85% 18%, rgba(254, 243, 199, 0.13) 0%, transparent 46%),
+    radial-gradient(circle at 14% 82%, rgba(224, 231, 255, 0.10) 0%, transparent 44%);
+}
+
+/* Thingyan: Delicate Padauk flower petals & soft falling water droplets */
+.yy-seasonal-petal {
+  position: absolute;
+  top: -14px;
+  border-radius: 75% 15% 75% 15%;
+  background: linear-gradient(135deg, rgba(253, 230, 138, 0.85) 0%, rgba(245, 194, 73, 0.72) 100%);
+  box-shadow: 0 1px 3px rgba(180, 130, 25, 0.14);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalPetalFall;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.yy-seasonal-droplet {
+  position: absolute;
+  top: -14px;
+  width: 2px;
+  border-radius: 9999px;
+  background: linear-gradient(to bottom, rgba(224, 242, 254, 0), rgba(186, 230, 253, 0.85));
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalDropletFall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* Christmas: Soft matte snowflakes & subtle top fairy lights */
+.yy-seasonal-wire {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 22px;
+  opacity: 0.7;
+}
+
+.yy-seasonal-bulb {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+  will-change: transform, opacity;
+  animation-name: yySeasonalFairyTwinkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.yy-seasonal-snow {
+  position: absolute;
+  top: -10px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.92) 0%, rgba(224, 242, 254, 0.55) 75%, transparent 100%);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalSnowFall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* New Year: Gentle celebratory champagne sparkles */
+.yy-seasonal-sparkle {
+  position: absolute;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalSparkleTwinkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.yy-seasonal-mote {
+  position: absolute;
+  border-radius: 9999px;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: yySeasonalMoteFloat;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+@keyframes yySeasonalPetalFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  14% {
+    opacity: var(--yy-op, 0.62);
+  }
+  85% {
+    opacity: var(--yy-op, 0.58);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--yy-drift, 14px), 210px, 0) rotate(var(--yy-rot, 110deg));
+  }
+}
+
+@keyframes yySeasonalDropletFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0);
+  }
+  18% {
+    opacity: var(--yy-op, 0.42);
+  }
+  85% {
+    opacity: var(--yy-op, 0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-4px, 210px, 0);
+  }
+}
+
+@keyframes yySeasonalSnowFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0);
+  }
+  15% {
+    opacity: var(--yy-op, 0.65);
+  }
+  85% {
+    opacity: var(--yy-op, 0.58);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--yy-drift, 10px), 210px, 0);
+  }
+}
+
+@keyframes yySeasonalFairyTwinkle {
+  0%, 100% {
+    opacity: 0.32;
+    transform: translate(-50%, -50%) scale(0.9);
+  }
+  50% {
+    opacity: 0.85;
+    transform: translate(-50%, -50%) scale(1.1);
+  }
+}
+
+@keyframes yySeasonalSparkleTwinkle {
+  0%, 100% {
+    opacity: 0.08;
+    transform: scale(0.65) rotate(0deg);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.06) rotate(18deg);
+  }
+}
+
+@keyframes yySeasonalMoteFloat {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.8);
+  }
+  45% {
+    opacity: 0.55;
+    transform: translate3d(3px, -8px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-3px, -24px, 0) scale(0.75);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
