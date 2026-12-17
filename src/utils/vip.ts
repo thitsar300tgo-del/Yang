@@ -117,7 +117,7 @@ export function sanitizeVipTiers(raw: unknown): VipTier[] {
           : `vip-${cleaned.length + 1}`,
       name,
       requiredAmountMmk: Math.round(req),
-      discountPercent: Math.min(90, Math.round(disc * 10) / 10),
+      discountPercent: Math.min(90, Math.round(disc * 100) / 100),
       bonusAmountMmk: Number.isFinite(bonusRaw) && bonusRaw >= 0 ? Math.round(bonusRaw) : 0,
       badgeColor: (validColors.has(colorRaw) ? colorRaw : 'amber') as VipBadgeColor,
       badgeIcon:

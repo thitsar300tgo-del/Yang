@@ -35,11 +35,13 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
           <div
             key={toast.id}
             role="status"
-            className={`pointer-events-auto flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-lg text-xs font-medium transition-all duration-150 ${toneClasses}`}
+            className={`pointer-events-auto flex items-start justify-between gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-lg text-xs font-medium transition-all duration-150 ${toneClasses}`}
           >
-            <div className="flex items-start gap-2 min-w-0">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
               <Icon className="w-4 h-4 shrink-0 text-[#fbbf24] mt-0.5" />
-              <span className="leading-snug break-words">{toast.message}</span>
+              <span className="leading-relaxed break-words min-w-0 flex-1">
+                {toast.message}
+              </span>
             </div>
             <button
               type="button"

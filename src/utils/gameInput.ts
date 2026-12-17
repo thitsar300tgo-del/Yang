@@ -1,4 +1,9 @@
-import type { GameInputMode, GameItem, GameLookupCode } from '../types/store.js';
+import type {
+  GameInputMode,
+  GameItem,
+  GameLookupCode,
+  GamePackage,
+} from '../types/store.js';
 
 export interface GameInputModeOption {
   value: GameInputMode;
@@ -196,11 +201,20 @@ export function getDefaultLabelsForInputMode(mode: GameInputMode): {
 
 export function resolveGameInputConfig(
   game: Partial<GameItem> | null | undefined,
+  pkg?: Partial<GamePackage> | null | undefined,
 ): ResolvedGameInputConfig {
-  const inputMode = normalizeGameInputMode(
+  const gameMode = normalizeGameInputMode(
     game?.inputMode,
     game?.hasServerId !== false,
   );
+  const hasPkgMode = Boolean(
+    pkg?.inputMode && VALID_INPUT_MODES.has(pkg.inputMode as GameInputMode),
+  );
+  const inputMode = hasPkgMode
+    ? normalizeGameInputMode(pkg?.inputMode, game?.hasServerId !== false)
+    : gameMode;
+  const isPkgModeOverride = Boolean(hasPkgMode && inputMode !== gameMode);
+
   const lookupCode = inferGameLookupCode(game);
   const defaults = getDefaultLabelsForInputMode(inputMode);
 
@@ -209,22 +223,45 @@ export function resolveGameInputConfig(
   const showServerInput = inputMode === 'id_server' || inputMode === 'server_only';
   const hasAnyInput = inputMode !== 'none';
 
+  const pkgIdLabel = typeof pkg?.idLabel === 'string' ? pkg.idLabel.trim() : '';
+  const pkgIdPlaceholder =
+    typeof pkg?.idPlaceholder === 'string' ? pkg.idPlaceholder.trim() : '';
+  const pkgServerLabel =
+    typeof pkg?.serverIdLabel === 'string' ? pkg.serverIdLabel.trim() : '';
+  const pkgServerPlaceholder =
+    typeof pkg?.serverIdPlaceholder === 'string' ? pkg.serverIdPlaceholder.trim() : '';
+
+  const gameIdLabel = typeof game?.idLabel === 'string' ? game.idLabel.trim() : '';
+  const gameIdPlaceholder =
+    typeof game?.idPlaceholder === 'string' ? game.idPlaceholder.trim() : '';
+  const gameServerLabel =
+    typeof game?.serverIdLabel === 'string' ? game.serverIdLabel.trim() : '';
+  const gameServerPlaceholder =
+    typeof game?.serverIdPlaceholder === 'string' ? game.serverIdPlaceholder.trim() : '';
+
   const primaryLabel =
-    typeof game?.idLabel === 'string' && game.idLabel.trim()
-      ? game.idLabel.trim()
-      : defaults.idLabel;
+    pkgIdLabel || (isPkgModeOverride ? defaults.idLabel : gameIdLabel || defaults.idLabel);
   const primaryPlaceholder =
-    typeof game?.idPlaceholder === 'string' && game.idPlaceholder.trim()
-      ? game.idPlaceholder.trim()
-      : defaults.idPlaceholder;
+    pkgIdPlaceholder ||
+    (pkgIdLabel
+      ? `Enter ${pkgIdLabel}`
+      : isPkgModeOverride
+        ? defaults.idPlaceholder
+        : gameIdPlaceholder || defaults.idPlaceholder);
+
   const serverLabel =
-    typeof game?.serverIdLabel === 'string' && game.serverIdLabel.trim()
-      ? game.serverIdLabel.trim()
-      : defaults.serverIdLabel;
+    pkgServerLabel ||
+    (isPkgModeOverride ? defaults.serverIdLabel : gameServerLabel || defaults.serverIdLabel);
   const serverPlaceholder =
-    typeof game?.serverIdPlaceholder === 'string' && game.serverIdPlaceholder.trim()
-      ? game.serverIdPlaceholder.trim()
-      : defaults.serverIdPlaceholder;
+    pkgServerPlaceholder ||
+    (pkgServerLabel
+      ? `Enter ${pkgServerLabel}`
+      : isPkgModeOverride
+        ? defaults.serverIdPlaceholder
+        : gameServerPlaceholder || defaults.serverIdPlaceholder);
+
+  const lookupCompatible =
+    lookupCode !== 'none' && (lookupCode !== 'mlbb' || inputMode === 'id_server');
 
   return {
     inputMode,
@@ -236,6 +273,21 @@ export function resolveGameInputConfig(
     primaryPlaceholder,
     serverLabel,
     serverPlaceholder,
-    supportsLookup: hasAnyInput && lookupCode !== 'none',
+    supportsLookup: hasAnyInput && lookupCompatible,
   };
 }
+
+export function formatOrderAccountValue(
+  gameUserId: string,
+  gameServerId?: string | null,
+): string {
+  const uid = (gameUserId || '').trim();
+  const sid = (gameServerId || '').trim();
+  if (!uid) return sid || '';
+  if (uid === 'No ID Required') return 'No ID Required';
+  if (sid && sid !== uid) {
+    return `${uid} (${sid})`;
+  }
+  return uid;
+}
+

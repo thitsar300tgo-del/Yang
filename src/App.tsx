@@ -189,12 +189,14 @@ export default function App() {
     }) => {
       if (!purchaseTarget || !purchaseGame) return;
 
-      const gameInputConfig = resolveGameInputConfig(purchaseGame);
+      const gameInputConfig = resolveGameInputConfig(purchaseGame, purchaseTarget.pkg);
       if (params.saveIdChecked && gameInputConfig.hasAnyInput) {
         store.saveGameId(
           purchaseGame.id,
           params.gameUserId,
-          params.gameServerId,
+          gameInputConfig.inputMode === 'server_only'
+            ? params.gameUserId
+            : params.gameServerId,
         );
       }
 
@@ -212,6 +214,13 @@ export default function App() {
           gameUserId: params.gameUserId,
           gameServerId: params.gameServerId,
           playerName: params.playerName,
+          inputMode: gameInputConfig.inputMode,
+          idLabel: gameInputConfig.showPrimaryInput
+            ? gameInputConfig.primaryLabel
+            : undefined,
+          serverIdLabel: gameInputConfig.showServerInput
+            ? gameInputConfig.serverLabel
+            : undefined,
           onTelegramResult: (tg) => {
             if (!tg.ok) {
               const msg = `Telegram Error: ${tg.error || 'Telegram Bot ဆီ Order message မပို့နိုင်ပါ။'}`;

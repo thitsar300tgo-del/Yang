@@ -150,14 +150,17 @@ export function captureAppError(input: CaptureAppErrorInput): CapturedAppError |
   const details = extractErrorDetails(input.error, input.details);
   const nowMs = Date.now();
 
-  // Deduplicate rapid identical errors within 5 seconds
+  // Deduplicate rapid identical errors (or matching endpoint+message) within 5 seconds
   const duplicate = errorHistory.find(
     (item) =>
       !item.dismissed &&
-      item.action === input.action &&
-      item.message === message &&
-      item.endpoint === input.endpoint &&
-      nowMs - new Date(item.timestamp).getTime() < 5000,
+      nowMs - new Date(item.timestamp).getTime() < 5000 &&
+      ((item.action === input.action &&
+        item.message === message &&
+        item.endpoint === input.endpoint) ||
+        (Boolean(input.endpoint) &&
+          item.endpoint === input.endpoint &&
+          item.message === message)),
   );
   if (duplicate) {
     return duplicate;
@@ -294,7 +297,19 @@ export function isTransientFetchFailure(errOrMsg: unknown): boolean {
     lower.includes('econnreset') ||
     lower.includes('etimedout') ||
     lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('epipe') ||
+    lower.includes('und_err_') ||
     lower.includes('socket hang up') ||
+    lower.includes('connection reset') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('aborted') ||
+    lower.includes('telegram request failed') ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout') ||
     lower.includes('network connection was lost') ||
     lower.includes('internet connection appears to be offline')
   );
@@ -336,7 +351,7 @@ export async function fetchWithAutoRetry(
           await sleepMs(retryDelayMs);
           continue;
         }
-        if (response.status === 500) {
+        if (response.status >= 500) {
           const errBodyText = await response
             .clone()
             .text()

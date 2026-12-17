@@ -32,6 +32,7 @@ import {
 import type {
   BannedUserRecord,
   CustomerWalletRecord,
+  GameInputMode,
   GameItem,
   GamePackage,
   InboxMessage,
@@ -507,6 +508,7 @@ export function useStoreState() {
     user,
     orders,
     recharges,
+    vipClaims,
     adminOrders,
     adminRecharges,
     banStatus: effectiveBanStatus,
@@ -519,6 +521,7 @@ export function useStoreState() {
     user,
     orders,
     recharges,
+    vipClaims,
     adminOrders,
     adminRecharges,
     banStatus: effectiveBanStatus,
@@ -1010,6 +1013,7 @@ export function useStoreState() {
       if (!isSupabaseConfigured) {
         setAdminOrders(latestRef.current.orders);
         setAdminRecharges(latestRef.current.recharges);
+        setAdminVipClaims(latestRef.current.vipClaims);
         setAdminBannedUsers(
           readArrayStorage<BannedUserRecord>(STORAGE_KEYS.bannedUsers, []).filter(
             (b) => b && b.isActive,
@@ -1320,6 +1324,9 @@ export function useStoreState() {
       gameUserId: string;
       gameServerId?: string;
       playerName?: string;
+      inputMode?: GameInputMode;
+      idLabel?: string;
+      serverIdLabel?: string;
       onTelegramResult?: (result: TelegramNotifyResult) => void;
     }): Promise<OrderRecord | null> => {
       if (latestRef.current.banStatus?.isActive) {
@@ -1357,6 +1364,9 @@ export function useStoreState() {
           game_id_value: orderRecord.gameUserId,
           server_id_value: orderRecord.gameServerId ?? null,
           player_name: orderRecord.playerName ?? cleanPlayerName ?? null,
+          input_mode: orderRecord.inputMode ?? params.inputMode ?? null,
+          id_label: orderRecord.idLabel ?? params.idLabel ?? null,
+          server_id_label: orderRecord.serverIdLabel ?? params.serverIdLabel ?? null,
           quantity: orderRecord.quantity,
           unit_amount: orderRecord.unitPriceMmk,
           original_amount: orderRecord.originalPriceMmk ?? null,
@@ -1368,23 +1378,9 @@ export function useStoreState() {
           created_at: new Date().toISOString(),
         })
           .then((res) => {
-            if (!res.ok && !res.skipped) {
-              captureAppError({
-                source: 'api',
-                action: 'Order Telegram Notification',
-                message: res.error || 'Telegram notification failed',
-                endpoint: '/api/telegram/notify-order',
-              });
-            }
             params.onTelegramResult?.(res);
           })
           .catch((err) => {
-            captureAppError({
-              source: 'api',
-              action: 'Order Telegram Notification',
-              error: err,
-              endpoint: '/api/telegram/notify-order',
-            });
             params.onTelegramResult?.({
               ok: false,
               error: err instanceof Error ? err.message : 'Telegram notification failed',
@@ -1413,11 +1409,14 @@ export function useStoreState() {
             discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
           discountAmountMmk:
             discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
-          vipLevelName: discountCalc.vipLevelName,
+          vipLevelName: discountCalc.vipLevelName ?? currentVipTierRef.current?.name,
           totalPriceMmk,
           gameUserId: params.gameUserId,
           gameServerId: params.gameServerId,
           playerName: cleanPlayerName,
+          inputMode: params.inputMode,
+          idLabel: params.idLabel,
+          serverIdLabel: params.serverIdLabel,
           status: 'စစ်ဆေးဆဲ',
           createdAt: createdAtFallback,
         };
@@ -1447,7 +1446,7 @@ export function useStoreState() {
               discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
             discountAmountMmk:
               discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
-            vipLevelName: discountCalc.vipLevelName,
+            vipLevelName: discountCalc.vipLevelName ?? currentVipTierRef.current?.name,
             totalPriceMmk,
             gameUserId: params.gameUserId,
             gameServerId: params.gameServerId,
@@ -1460,15 +1459,22 @@ export function useStoreState() {
           throw err;
         }
 
+        const finalizedCreated: OrderRecord = {
+          ...created,
+          inputMode: created.inputMode ?? params.inputMode,
+          idLabel: created.idLabel ?? params.idLabel,
+          serverIdLabel: created.serverIdLabel ?? params.serverIdLabel,
+        };
+
         setOrders((prev) =>
           prev.some((o) => o.id === id)
-            ? prev.map((o) => (o.id === id ? created : o))
-            : [created, ...prev],
+            ? prev.map((o) => (o.id === id ? finalizedCreated : o))
+            : [finalizedCreated, ...prev],
         );
-        setMessages((prev) => upsertOrderInboxMessage(prev, created));
+        setMessages((prev) => upsertOrderInboxMessage(prev, finalizedCreated));
 
-        dispatchOrderTelegramInBackground(created);
-        return created;
+        dispatchOrderTelegramInBackground(finalizedCreated);
+        return finalizedCreated;
       }
 
       const nextCounter = orderCounter + 1;
@@ -1494,11 +1500,14 @@ export function useStoreState() {
           discountCalc.discountPercent > 0 ? discountCalc.discountPercent : undefined,
         discountAmountMmk:
           discountCalc.discountAmountMmk > 0 ? discountCalc.discountAmountMmk : undefined,
-        vipLevelName: discountCalc.vipLevelName,
+        vipLevelName: discountCalc.vipLevelName ?? currentVipTierRef.current?.name,
         totalPriceMmk,
         gameUserId: params.gameUserId,
         gameServerId: params.gameServerId,
         playerName: cleanPlayerName,
+        inputMode: params.inputMode,
+        idLabel: params.idLabel,
+        serverIdLabel: params.serverIdLabel,
         status: 'စစ်ဆေးဆဲ',
         createdAt: createdAtFallback,
       };
@@ -1729,23 +1738,9 @@ export function useStoreState() {
           created_at: new Date().toISOString(),
         })
           .then((res) => {
-            if (!res.ok && !res.skipped) {
-              captureAppError({
-                source: 'api',
-                action: 'Recharge Telegram Notification',
-                message: res.error || 'Telegram notification failed',
-                endpoint: '/api/telegram/notify-recharge',
-              });
-            }
             params.onTelegramResult?.(res);
           })
           .catch((err) => {
-            captureAppError({
-              source: 'api',
-              action: 'Recharge Telegram Notification',
-              error: err,
-              endpoint: '/api/telegram/notify-recharge',
-            });
             params.onTelegramResult?.({
               ok: false,
               error: err instanceof Error ? err.message : 'Telegram notification failed',
@@ -2397,6 +2392,11 @@ export function useStoreState() {
             if (prev.some((c) => c.id === result.claim.id)) return prev;
             return [result.claim, ...prev];
           });
+          setAdminVipClaims((prev) => {
+            if (prev.length === 0 && !adminPinRef.current) return prev;
+            if (prev.some((c) => c.id === result.claim.id)) return prev;
+            return [result.claim, ...prev];
+          });
           if (typeof result.walletBalance === 'number') {
             setWalletBalance(result.walletBalance);
           } else {
@@ -2440,6 +2440,7 @@ export function useStoreState() {
       };
 
       setVipClaims((prev) => [newClaim, ...prev]);
+      setAdminVipClaims((prev) => [newClaim, ...prev]);
       setWalletBalance((bal) => bal + bonusAmount);
       setMessages((msgs) => [
         {

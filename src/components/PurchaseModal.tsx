@@ -91,11 +91,11 @@ export function PurchaseModal({
   const [lookupNonce, setLookupNonce] = useState(0);
   const manualLookupImmediateRef = useRef(false);
 
-  const inputConfig = useMemo(() => resolveGameInputConfig(game), [game]);
+  const inputConfig = useMemo(() => resolveGameInputConfig(game, pkg), [game, pkg]);
 
   useEffect(() => {
     if (isOpen && game) {
-      const resolved = resolveGameInputConfig(game);
+      const resolved = resolveGameInputConfig(game, pkg);
       setGameUserId(resolved.showPrimaryInput ? savedId?.userId || '' : '');
       setGameServerId(
         resolved.showServerInput
@@ -110,7 +110,7 @@ export function PurchaseModal({
       setLookupState({ status: 'idle' });
       manualLookupImmediateRef.current = false;
     }
-  }, [isOpen, game, savedId]);
+  }, [isOpen, game, pkg, savedId]);
 
   const trimmedUserId = gameUserId.trim();
   const trimmedServerId = gameServerId.trim();
@@ -298,11 +298,14 @@ export function PurchaseModal({
         ? trimmedServerId
         : trimmedUserId;
 
+    const submittedServerId =
+      inputConfig.inputMode === 'id_server' ? trimmedServerId : undefined;
+
     setIsSubmitting(true);
     try {
       await onConfirmPurchase({
         gameUserId: submittedUserId,
-        gameServerId: inputConfig.showServerInput ? trimmedServerId : undefined,
+        gameServerId: submittedServerId,
         playerName:
           lookupState.status === 'found' ? lookupState.playerName : undefined,
         quantity,
@@ -349,7 +352,7 @@ export function PurchaseModal({
         </div>
 
         {/* Scrollable Body */}
-        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 overflow-y-auto">
+        <form onSubmit={handleSubmit} noValidate className="p-4 space-y-3.5 overflow-y-auto">
           {isAccountBanned && (
             <div
               role="alert"
@@ -424,7 +427,7 @@ export function PurchaseModal({
             <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[var(--ink-main)]">
-                  Player Account Details
+                  အချက်အလက်များဖြည့်သွင်းပါ
                 </span>
                 <div className="flex items-center gap-1.5">
                   {inputConfig.supportsLookup && (
@@ -463,10 +466,11 @@ export function PurchaseModal({
                 {inputConfig.showPrimaryInput && (
                   <div>
                     <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
-                      {inputConfig.primaryLabel}
+                      {inputConfig.primaryLabel} <span className="text-red-500">*</span>
                     </label>
                     <input
                       type="text"
+                      required
                       value={gameUserId}
                       onChange={(e) => {
                         setGameUserId(e.target.value);
@@ -481,10 +485,11 @@ export function PurchaseModal({
                 {inputConfig.showServerInput && (
                   <div>
                     <label className="block text-[11px] font-semibold text-[var(--ink-muted)] mb-1">
-                      {inputConfig.serverLabel}
+                      {inputConfig.serverLabel} <span className="text-red-500">*</span>
                     </label>
                     <input
                       type="text"
+                      required
                       value={gameServerId}
                       onChange={(e) => {
                         setGameServerId(e.target.value);
@@ -585,7 +590,7 @@ export function PurchaseModal({
             <div className="flex items-center justify-between text-xs">
               <span className="text-[var(--ink-muted)]">
                 {hasDiscount
-                  ? `မူရင်းဈေး (${quantity}x)`
+                  ? `မူလဈေး (Original Price · ${quantity}x)`
                   : `Total Price (${quantity}x)`}
               </span>
               <span
@@ -605,7 +610,7 @@ export function PurchaseModal({
                   <span className="inline-flex items-center gap-1.5 font-bold text-[#15803d]">
                     <Crown className="w-3.5 h-3.5 text-[var(--theme-accent-text)]" />
                     <span>
-                      {vipTier.badgeIcon || '⭐'} {vipTier.name} Discount (-{vipDiscount.discountPercent}%)
+                      {vipTier.badgeIcon || '⭐'} {vipTier.name} (-{vipDiscount.discountPercent}% OFF)
                     </span>
                   </span>
                   <span className="font-mono-num font-bold text-[#15803d]">
@@ -614,7 +619,7 @@ export function PurchaseModal({
                 </div>
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-[var(--ink-main)]">
-                    ပေးချေရမည့်ဈေး (Final Total)
+                    ဖြတ်တောက်မည့်ဈေး (Final Paid Price)
                   </span>
                   <span className="font-mono-num font-extrabold text-[var(--theme-accent-text)] text-sm">
                     {formatMmk(totalMmk)}
@@ -626,7 +631,15 @@ export function PurchaseModal({
             {user && vipTier && hasDiscount && vipPreset && (
               <div className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-2 ${vipPreset.badgeClass}`}>
                 <span>
-                  {vipTier.badgeIcon || '⭐'} {vipTier.name} အဖွဲ့ဝင်ဖြစ်၍ {vipDiscount.discountPercent}% လျှော့ဈေး အလိုအလျောက် တွက်ချက်ပေးပြီးပါပြီ။
+                  {vipTier.badgeIcon || '⭐'} {vipTier.name} (-{vipDiscount.discountPercent}% OFF) အလိုအလျောက် တွက်ချက်ပေးပြီးပါပြီ။
+                </span>
+              </div>
+            )}
+
+            {user && vipTier && !hasDiscount && vipPreset && (
+              <div className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-2 ${vipPreset.badgeClass}`}>
+                <span>
+                  {vipTier.badgeIcon || '⭐'} {vipTier.name} ({Number(vipTier.discountPercent) || 0}% OFF) Active Member
                 </span>
               </div>
             )}

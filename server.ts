@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { handlePlayerLookup } from './api/_lib/playerLookup.js';
@@ -191,6 +191,34 @@ async function bootstrapServer() {
       });
     }
   });
+
+  app.use(
+    (err: unknown, req: Request, res: Response, next: NextFunction) => {
+      if (!req.path.startsWith('/api/')) {
+        next(err);
+        return;
+      }
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? ((err as { status: number }).status)
+          : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+            ? ((err as { statusCode: number }).statusCode)
+            : 500;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Internal server error';
+      console.error(`[server:${req.method} ${req.path}] Middleware caught error:`, err);
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        ok: false,
+        error: message,
+      });
+    },
+  );
 
   if (!IS_PROD) {
     if (process.env.DISABLE_HMR === undefined) {

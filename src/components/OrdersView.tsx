@@ -25,6 +25,7 @@ import type {
   OrdersSubView,
   UserWarningRecord,
 } from '../types/store';
+import { formatOrderAccountValue } from '../utils/gameInput';
 import {
   getWarningLevelLabel,
   getWarningShortBadge,
@@ -182,9 +183,11 @@ export function OrdersView({
                   : 'bg-[#fffbeb] border-[#f59e0b] text-[#92400e]'
               }`}
             >
-              <div className="flex items-start gap-2 min-w-0">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{telegramNotice.message}</span>
+                <span className="leading-relaxed min-w-0 flex-1 break-words">
+                  {telegramNotice.message}
+                </span>
               </div>
               {onDismissTelegramNotice && (
                 <button
@@ -348,8 +351,7 @@ export function OrdersView({
                           </td>
                           <td className="py-3 px-4 font-mono-num text-[var(--ink-main)]">
                             <div>
-                              {order.gameUserId}
-                              {order.gameServerId ? ` (${order.gameServerId})` : ''}
+                              {formatOrderAccountValue(order.gameUserId, order.gameServerId)}
                             </div>
                             {order.playerName && (
                               <div className="text-[10px] font-bold text-[#15803d] mt-0.5">
@@ -357,8 +359,27 @@ export function OrdersView({
                               </div>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono-num font-extrabold text-[var(--theme-accent-text)]">
-                            {formatMmk(order.totalPriceMmk)}
+                          <td className="py-3 px-4 text-right font-mono-num">
+                            <div className="font-extrabold text-[var(--theme-accent-text)]">
+                              {formatMmk(order.totalPriceMmk)}
+                            </div>
+                            {order.discountAmountMmk && order.discountAmountMmk > 0 ? (
+                              <div className="mt-0.5 space-y-0.5">
+                                <div className="text-[10px] text-[var(--ink-soft)] line-through">
+                                  {formatMmk(
+                                    order.originalPriceMmk ??
+                                      order.totalPriceMmk + order.discountAmountMmk,
+                                  )}
+                                </div>
+                                <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-bold text-[#15803d]">
+                                  <span>
+                                    {order.vipLevelName || 'VIP'} (-{order.discountPercent || 0}%)
+                                  </span>
+                                  <span>·</span>
+                                  <span>-{formatMmk(order.discountAmountMmk)}</span>
+                                </div>
+                              </div>
+                            ) : null}
                           </td>
                           <td className="py-3 px-4">
                             <div
@@ -464,14 +485,38 @@ export function OrdersView({
 
                       <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
                         <span className="font-mono-num truncate">
-                          ID: {order.gameUserId}
-                          {order.gameServerId ? ` (${order.gameServerId})` : ''}
+                          {order.inputMode === 'server_only'
+                            ? `${order.serverIdLabel || 'Server'}: `
+                            : order.idLabel
+                              ? `${order.idLabel}: `
+                              : 'ID: '}
+                          {formatOrderAccountValue(order.gameUserId, order.gameServerId)}
                           {order.playerName ? ` · ${order.playerName}` : ''}
                         </span>
-                        <span className="font-mono-num font-extrabold text-[var(--theme-accent-text)] shrink-0">
-                          {formatMmk(order.totalPriceMmk)}
-                        </span>
+                        <div className="text-right shrink-0">
+                          <span className="font-mono-num font-extrabold text-[var(--theme-accent-text)]">
+                            {formatMmk(order.totalPriceMmk)}
+                          </span>
+                          {order.discountAmountMmk && order.discountAmountMmk > 0 ? (
+                            <span className="ml-1.5 font-mono-num text-[10px] text-[var(--ink-soft)] line-through">
+                              {formatMmk(
+                                order.originalPriceMmk ??
+                                  order.totalPriceMmk + order.discountAmountMmk,
+                              )}
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
+
+                      {order.discountAmountMmk && order.discountAmountMmk > 0 ? (
+                        <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 font-mono-num text-[10px] font-bold text-[#15803d]">
+                          <span>
+                            👑 {order.vipLevelName || 'VIP'} (-{order.discountPercent || 0}% OFF)
+                          </span>
+                          <span>·</span>
+                          <span>-{formatMmk(order.discountAmountMmk)}</span>
+                        </div>
+                      ) : null}
 
                       <div className="flex items-center justify-between gap-2 pt-0.5">
                         <span className="font-mono-num text-[10px] text-[var(--ink-soft)]">
@@ -692,9 +737,10 @@ export function OrdersView({
           detail.status === 'အတည်ပြုပြီး' || detail.status === 'ပြီးစီးပါပြီ';
         const isRejected = detail.status === 'ပယ်ဖျက်ပြီး';
         const isProcessing = detail.status === 'လုပ်ဆောင်နေပါသည်';
-        const playerIdDisplay = detail.gameServerId
-          ? `${detail.gameUserId} (${detail.gameServerId})`
-          : detail.gameUserId;
+        const playerIdDisplay = formatOrderAccountValue(
+          detail.gameUserId,
+          detail.gameServerId,
+        );
         const defaultRejectedText =
           'Order ပယ်ဖျက်ပြီး Wallet ထဲသို့ ငွေပြန်အမ်းပြီးပါပြီ။';
         const hasCustomRejectReason =
@@ -747,9 +793,11 @@ export function OrdersView({
                 {/* Total Price & Status Card */}
                 <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="text-[11px] font-bold text-[var(--ink-muted)]">
-                        Total Price (စုစုပေါင်း ကျသင့်ငွေ)
+                        {detail.discountAmountMmk && detail.discountAmountMmk > 0
+                          ? 'Final Paid Price (VIP Discount နှုတ်ပြီး ကျသင့်ငွေ)'
+                          : 'Total Price (စုစုပေါင်း ကျသင့်ငွေ)'}
                       </div>
                       <div className="font-mono-num text-xl font-extrabold text-[var(--theme-accent-text)] mt-0.5">
                         {formatMmk(detail.totalPriceMmk)}
@@ -758,17 +806,30 @@ export function OrdersView({
                         {formatMmk(detail.unitPriceMmk)} × {detail.quantity}
                       </div>
                       {detail.discountAmountMmk && detail.discountAmountMmk > 0 ? (
-                        <div className="mt-1.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 font-mono-num text-[10px] font-bold text-[#15803d]">
-                          <span>
-                            {detail.vipLevelName || 'VIP'} (-{detail.discountPercent}%)
-                          </span>
-                          <span>·</span>
-                          <span>-{formatMmk(detail.discountAmountMmk)}</span>
-                          {detail.originalPriceMmk && (
-                            <span className="line-through text-[#9c8665]">
-                              {formatMmk(detail.originalPriceMmk)}
+                        <div className="mt-2 rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2 space-y-1 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--ink-muted)]">မူလဈေး (Original Price)</span>
+                            <span className="font-mono-num text-[var(--ink-soft)] line-through">
+                              {formatMmk(
+                                detail.originalPriceMmk ??
+                                  detail.totalPriceMmk + detail.discountAmountMmk,
+                              )}
                             </span>
-                          )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 font-bold text-[#15803d]">
+                            <span>
+                              👑 {detail.vipLevelName || 'VIP'} (-{detail.discountPercent || 0}% OFF)
+                            </span>
+                            <span className="font-mono-num">
+                              -{formatMmk(detail.discountAmountMmk)}
+                            </span>
+                          </div>
+                          <div className="pt-1 border-t border-emerald-200/80 flex items-center justify-between gap-2 font-extrabold text-[var(--ink-main)]">
+                            <span>Final Paid Price</span>
+                            <span className="font-mono-num text-[var(--theme-accent-text)]">
+                              {formatMmk(detail.totalPriceMmk)}
+                            </span>
+                          </div>
                         </div>
                       ) : null}
                     </div>
@@ -915,7 +976,11 @@ export function OrdersView({
                   <div className="pt-2.5 border-t border-[var(--border-soft)] flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[10px] font-bold text-[var(--ink-soft)]">
-                        Player Game ID &amp; Server ID
+                        {detail.inputMode === 'server_only'
+                          ? detail.serverIdLabel || 'Server ID'
+                          : detail.gameServerId && detail.gameServerId !== detail.gameUserId
+                            ? `${detail.idLabel || 'Player Game ID'} & ${detail.serverIdLabel || 'Server ID'}`
+                            : detail.idLabel || 'Player Game ID'}
                       </div>
                       <div className="font-mono-num text-sm font-extrabold text-[var(--ink-main)] mt-0.5 break-all">
                         {playerIdDisplay}

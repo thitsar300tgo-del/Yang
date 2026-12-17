@@ -183,6 +183,11 @@ export interface GamePackage {
   customNote?: string;
   isPlaceholder?: boolean;
   enabled?: boolean;
+  inputMode?: GameInputMode;
+  idLabel?: string;
+  idPlaceholder?: string;
+  serverIdLabel?: string;
+  serverIdPlaceholder?: string;
 }
 
 export interface GameItem {
@@ -262,6 +267,9 @@ export interface OrderRecord {
   gameUserId: string;
   gameServerId?: string;
   playerName?: string;
+  inputMode?: GameInputMode;
+  idLabel?: string;
+  serverIdLabel?: string;
   status: OrderStatus;
   adminNote?: string;
   createdAt: string;

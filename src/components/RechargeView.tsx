@@ -227,7 +227,9 @@ export function RechargeView({
       return;
     }
 
-    const numericAmount = Number(amountInput.replace(/[^0-9]/g, ''));
+    const numericAmount = Math.round(
+      Number(amountInput.replace(/,/g, '').replace(/[^0-9.]/g, '')),
+    );
     if (!numericAmount || numericAmount < 1000) {
       onNotify('အနည်းဆုံး 1,000 MMK မှစတင်၍ ဖြည့်သွင်းနိုင်ပါသည်။', 'warn');
       return;
@@ -371,9 +373,11 @@ export function RechargeView({
                   : 'bg-[#fffbeb] border-[#f59e0b] text-[#92400e]'
               }`}
             >
-              <div className="flex items-start gap-2 min-w-0">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{telegramNotice.message}</span>
+                <span className="leading-relaxed min-w-0 flex-1 break-words">
+                  {telegramNotice.message}
+                </span>
               </div>
               <button
                 type="button"
@@ -614,7 +618,7 @@ export function RechargeView({
                   id="recharge-amount"
                   type="number"
                   min={1000}
-                  step={500}
+                  step="any"
                   value={amountInput}
                   onChange={(e) => setAmountInput(e.target.value)}
                   placeholder="ဥပမာ - 10000"

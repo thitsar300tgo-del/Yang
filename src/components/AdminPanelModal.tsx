@@ -36,6 +36,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -138,6 +139,7 @@ import {
 import {
   GAME_INPUT_MODE_OPTIONS,
   GAME_LOOKUP_CODE_OPTIONS,
+  formatOrderAccountValue,
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
 } from '../utils/gameInput';
@@ -738,6 +740,9 @@ export function AdminPanelModal({
   const [newItemIconBadge, setNewItemIconBadge] = useState('💎');
   const [newItemApplyBothServers, setNewItemApplyBothServers] = useState(false);
   const [newItemEnabled, setNewItemEnabled] = useState(true);
+  const [newItemInputMode, setNewItemInputMode] = useState<GameInputMode | 'inherit'>('inherit');
+  const [newItemIdLabel, setNewItemIdLabel] = useState('');
+  const [newItemServerIdLabel, setNewItemServerIdLabel] = useState('');
 
   // Package Inline Editor State
   const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
@@ -750,6 +755,9 @@ export function AdminPanelModal({
   const [pkgImageInput, setPkgImageInput] = useState('');
   const [pkgIconBadgeInput, setPkgIconBadgeInput] = useState('');
   const [pkgEnabledInput, setPkgEnabledInput] = useState(true);
+  const [pkgInputMode, setPkgInputMode] = useState<GameInputMode | 'inherit'>('inherit');
+  const [pkgIdLabelInput, setPkgIdLabelInput] = useState('');
+  const [pkgServerIdLabelInput, setPkgServerIdLabelInput] = useState('');
 
   // Payment Channels Editor State
   const [addPayOpen, setAddPayOpen] = useState(false);
@@ -863,6 +871,7 @@ export function AdminPanelModal({
   const [confirmDeleteVipId, setConfirmDeleteVipId] = useState<string | null>(null);
   const [confirmResetClaimId, setConfirmResetClaimId] = useState<string | null>(null);
   const [confirmResetAllClaims, setConfirmResetAllClaims] = useState(false);
+  const [vipClaimSearchInput, setVipClaimSearchInput] = useState('');
   const [editVipName, setEditVipName] = useState('');
   const [editVipRequiredMmk, setEditVipRequiredMmk] = useState('');
   const [editVipDiscountPercent, setEditVipDiscountPercent] = useState('');
@@ -1051,6 +1060,85 @@ export function AdminPanelModal({
       ),
     [safeVipLevels],
   );
+  const enrichedVipClaims = useMemo(() => {
+    const byUid = new Map<string, CustomerWalletRecord>();
+    const byPhone = new Map<string, CustomerWalletRecord>();
+    const byEmail = new Map<string, CustomerWalletRecord>();
+    safeCustomerWallets.forEach((w) => {
+      if (w.userId) byUid.set(w.userId, w);
+      const np = w.userPhone ? normalizePhone(w.userPhone) : '';
+      if (np) byPhone.set(np, w);
+      const ne = (w.userEmail || '').trim().toLowerCase();
+      if (ne) byEmail.set(ne, w);
+    });
+
+    const tierById = new Map<string, VipTier>();
+    const tierByName = new Map<string, VipTier>();
+    sortedVipLevels.forEach((t) => {
+      if (t.id) tierById.set(t.id, t);
+      if (t.name) tierByName.set(t.name.trim().toLowerCase(), t);
+    });
+
+    return safeVipClaims.map((claim) => {
+      const cleanPhone = claim.userPhone ? normalizePhone(claim.userPhone) : '';
+      const cleanEmail = (claim.userEmail || '').trim().toLowerCase();
+      const matchedWallet =
+        (claim.userId ? byUid.get(claim.userId) : undefined) ||
+        (cleanPhone ? byPhone.get(cleanPhone) : undefined) ||
+        (cleanEmail ? byEmail.get(cleanEmail) : undefined);
+
+      const displayName =
+        (claim.userName || '').trim() ||
+        (matchedWallet?.userName || '').trim() ||
+        'Customer';
+      const displayPhone =
+        (claim.userPhone || '').trim() ||
+        (matchedWallet?.userPhone || '').trim() ||
+        '';
+      const displayEmail =
+        (claim.userEmail || '').trim() ||
+        (matchedWallet?.userEmail || '').trim() ||
+        '';
+
+      const matchedTier =
+        (claim.tierId ? tierById.get(claim.tierId) : undefined) ||
+        (claim.tierName ? tierByName.get(claim.tierName.trim().toLowerCase()) : undefined);
+
+      return {
+        ...claim,
+        displayName,
+        displayPhone,
+        displayEmail,
+        bonusAmountMmk: Math.max(0, Math.round(Number(claim.bonusAmountMmk) || 0)),
+        tierIcon: matchedTier?.badgeIcon || '👑',
+        tierColor: matchedTier?.badgeColor || ('amber' as VipBadgeColor),
+      };
+    });
+  }, [safeVipClaims, safeCustomerWallets, sortedVipLevels]);
+
+  const totalVipBonusPaidMmk = useMemo(
+    () => enrichedVipClaims.reduce((sum, c) => sum + c.bonusAmountMmk, 0),
+    [enrichedVipClaims],
+  );
+
+  const filteredVipClaims = useMemo(() => {
+    const q = vipClaimSearchInput.trim().toLowerCase();
+    if (!q) return enrichedVipClaims;
+    return enrichedVipClaims.filter((c) => {
+      const hay = [
+        c.displayName,
+        c.displayPhone,
+        c.displayEmail,
+        c.userId,
+        c.tierName,
+        c.claimedAt,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [enrichedVipClaims, vipClaimSearchInput]);
   const gameSectionHeadings = useMemo(
     () => collectGameSectionHeadings(selectedGame),
     [selectedGame],
@@ -2118,6 +2206,9 @@ export function AdminPanelModal({
     setPkgImageInput(pkg.image || '');
     setPkgIconBadgeInput(pkg.iconBadge || '');
     setPkgEnabledInput(pkg.enabled !== false);
+    setPkgInputMode(pkg.inputMode ?? 'inherit');
+    setPkgIdLabelInput(pkg.idLabel || '');
+    setPkgServerIdLabelInput(pkg.serverIdLabel || '');
   };
 
   const handleSavePackageEdit = (pkgId: string) => {
@@ -2130,6 +2221,16 @@ export function AdminPanelModal({
     const cleanHeading = pkgSectionHeadingInput.trim() || 'Packs';
     const inferredCategory = inferPackageCategoryFromHeading(cleanHeading);
     ensureHeadingOnGame(cleanHeading);
+
+    const gameInputCfg = resolveGameInputConfig(selectedGame);
+    const effectiveMode: GameInputMode =
+      pkgInputMode === 'inherit' ? gameInputCfg.inputMode : pkgInputMode;
+    const showPrimary =
+      effectiveMode === 'id_only' ||
+      effectiveMode === 'id_server' ||
+      effectiveMode === 'username_only';
+    const showServer =
+      effectiveMode === 'id_server' || effectiveMode === 'server_only';
 
     onUpdatePackage(selectedGame.id, selectedServer, pkgId, {
       name: pkgNameInput.trim(),
@@ -2144,6 +2245,11 @@ export function AdminPanelModal({
       iconBadge: pkgIconBadgeInput.trim() || undefined,
       enabled: pkgEnabledInput,
       isPlaceholder: !pkgEnabledInput && price === 0,
+      inputMode: pkgInputMode === 'inherit' ? undefined : pkgInputMode,
+      idLabel: showPrimary ? pkgIdLabelInput.trim() || undefined : undefined,
+      idPlaceholder: undefined,
+      serverIdLabel: showServer ? pkgServerIdLabelInput.trim() || undefined : undefined,
+      serverIdPlaceholder: undefined,
     });
     setEditingPkgId(null);
     onNotify('Item စျေးနှုန်း၊ ခေါင်းစဉ်နှင့် ပုံကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
@@ -2170,6 +2276,16 @@ export function AdminPanelModal({
       ? ['Global', 'Myanmar']
       : [selectedServer];
 
+    const gameInputCfg = resolveGameInputConfig(selectedGame);
+    const effectiveMode: GameInputMode =
+      newItemInputMode === 'inherit' ? gameInputCfg.inputMode : newItemInputMode;
+    const showPrimary =
+      effectiveMode === 'id_only' ||
+      effectiveMode === 'id_server' ||
+      effectiveMode === 'username_only';
+    const showServer =
+      effectiveMode === 'id_server' || effectiveMode === 'server_only';
+
     onAddPackage(selectedGame.id, targets, {
       name: newItemName.trim(),
       priceMmk: price,
@@ -2184,6 +2300,9 @@ export function AdminPanelModal({
       iconBadge: newItemIconBadge.trim() || undefined,
       enabled: newItemEnabled,
       isPlaceholder: false,
+      inputMode: newItemInputMode === 'inherit' ? undefined : newItemInputMode,
+      idLabel: showPrimary ? newItemIdLabel.trim() || undefined : undefined,
+      serverIdLabel: showServer ? newItemServerIdLabel.trim() || undefined : undefined,
     });
 
     setNewItemName('');
@@ -2191,6 +2310,9 @@ export function AdminPanelModal({
     setNewItemBadge('');
     setNewItemNote('');
     setNewItemImage('');
+    setNewItemInputMode('inherit');
+    setNewItemIdLabel('');
+    setNewItemServerIdLabel('');
     setAddItemOpen(false);
     onNotify(
       `${selectedGame.title} (${cleanHeading}) ထဲသို့ Item အသစ်ထည့်သွင်းပြီးပါပြီ။`,
@@ -2724,12 +2846,16 @@ export function AdminPanelModal({
 
   const handleSaveVipEdit = (id: string) => {
     const cleanName = editVipName.trim().slice(0, 40);
-    const reqAmount = Number(editVipRequiredMmk.replace(/[^0-9]/g, ''));
+    const reqAmount = Math.round(
+      Number(editVipRequiredMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')),
+    );
     const discountPct = Number(editVipDiscountPercent);
     const bonusAmount =
       editVipBonusMmk.trim() === ''
         ? 0
-        : Number(editVipBonusMmk.replace(/[^0-9]/g, ''));
+        : Math.round(
+            Number(editVipBonusMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')),
+          );
     if (!cleanName) {
       onNotify('VIP Level နာမည် ထည့်သွင်းပေးပါ (ဥပမာ VIP 1)။', 'warn');
       return;
@@ -2749,7 +2875,7 @@ export function AdminPanelModal({
     onUpdateVipLevel(id, {
       name: cleanName,
       requiredAmountMmk: Math.round(reqAmount),
-      discountPercent: Math.round(discountPct * 10) / 10,
+      discountPercent: Math.round(discountPct * 100) / 100,
       bonusAmountMmk: Math.round(bonusAmount),
       badgeColor: editVipColor,
       badgeIcon: editVipIcon.trim().slice(0, 4) || '⭐',
@@ -2762,12 +2888,16 @@ export function AdminPanelModal({
   const handleAddVipLevel = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newVipName.trim().slice(0, 40);
-    const reqAmount = Number(newVipRequiredMmk.replace(/[^0-9]/g, ''));
+    const reqAmount = Math.round(
+      Number(newVipRequiredMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')),
+    );
     const discountPct = Number(newVipDiscountPercent);
     const bonusAmount =
       newVipBonusMmk.trim() === ''
         ? 0
-        : Number(newVipBonusMmk.replace(/[^0-9]/g, ''));
+        : Math.round(
+            Number(newVipBonusMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')),
+          );
     if (!cleanName) {
       onNotify('VIP Level နာမည် ထည့်သွင်းပေးပါ (ဥပမာ VIP 2)။', 'warn');
       return;
@@ -2788,7 +2918,7 @@ export function AdminPanelModal({
     onAddVipLevel({
       name: cleanName,
       requiredAmountMmk: Math.round(reqAmount),
-      discountPercent: Math.round(discountPct * 10) / 10,
+      discountPercent: Math.round(discountPct * 100) / 100,
       bonusAmountMmk: Math.round(bonusAmount),
       badgeColor: newVipColor,
       badgeIcon: newVipIcon.trim().slice(0, 4) || '⭐',
@@ -2848,7 +2978,7 @@ export function AdminPanelModal({
   const handleAddSpinDepositRule = (e: React.FormEvent) => {
     e.preventDefault();
     const minDeposit = Math.round(
-      Number(newRuleMinDepositInput.replace(/[^0-9]/g, '')) || 0,
+      Number(newRuleMinDepositInput.replace(/,/g, '').replace(/[^0-9.]/g, '')) || 0,
     );
     const spinCount = Math.floor(Number(newRuleSpinsInput) || 0);
     if (!Number.isFinite(minDeposit) || minDeposit <= 0) {
@@ -2895,7 +3025,7 @@ export function AdminPanelModal({
 
   const handleSaveSpinRuleEdit = (id: string) => {
     const minDeposit = Math.round(
-      Number(editRuleMinDepositInput.replace(/[^0-9]/g, '')) || 0,
+      Number(editRuleMinDepositInput.replace(/,/g, '').replace(/[^0-9.]/g, '')) || 0,
     );
     const spinCount = Math.floor(Number(editRuleSpinsInput) || 0);
     if (!Number.isFinite(minDeposit) || minDeposit <= 0) {
@@ -2938,7 +3068,7 @@ export function AdminPanelModal({
     const cleanLabel = newSpinLabel.trim().slice(0, 32);
     const bonusNum = Math.max(
       0,
-      Math.round(Number(newSpinBonusMmk.replace(/[^0-9]/g, '')) || 0),
+      Math.round(Number(newSpinBonusMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')) || 0),
     );
     const weightNum = Math.max(
       0,
@@ -2986,7 +3116,7 @@ export function AdminPanelModal({
     const cleanLabel = editSpinLabel.trim().slice(0, 32);
     const bonusNum = Math.max(
       0,
-      Math.round(Number(editSpinBonusMmk.replace(/[^0-9]/g, '')) || 0),
+      Math.round(Number(editSpinBonusMmk.replace(/,/g, '').replace(/[^0-9.]/g, '')) || 0),
     );
     const weightNum = Math.max(
       0,
@@ -3691,8 +3821,7 @@ export function AdminPanelModal({
                             </div>
                             <div className="font-mono-num text-[11px] text-[#786446] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                               <span>
-                                ID: {order.gameUserId}
-                                {order.gameServerId ? ` (${order.gameServerId})` : ''} ·{' '}
+                                ID: {formatOrderAccountValue(order.gameUserId, order.gameServerId)} ·{' '}
                               </span>
                               {order.playerName && (
                                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#15803d] text-[10px] font-bold">
@@ -4398,6 +4527,7 @@ export function AdminPanelModal({
                           <input
                             type="number"
                             min={0}
+                            step="any"
                             value={newItemPrice}
                             onChange={(e) => setNewItemPrice(e.target.value)}
                             placeholder="e.g. 25000"
@@ -4526,6 +4656,111 @@ export function AdminPanelModal({
                         </div>
                       </div>
 
+                      {(() => {
+                        const gameCfg = resolveGameInputConfig(selectedGame);
+                        const effectiveMode: GameInputMode =
+                          newItemInputMode === 'inherit'
+                            ? gameCfg.inputMode
+                            : newItemInputMode;
+                        const effectiveCfg = resolveGameInputConfig(selectedGame, {
+                          inputMode:
+                            newItemInputMode === 'inherit' ? undefined : newItemInputMode,
+                        });
+                        const gameDefaultOption = GAME_INPUT_MODE_OPTIONS.find(
+                          (o) => o.value === gameCfg.inputMode,
+                        );
+                        return (
+                          <div className="p-2.5 rounded-xl bg-white border border-[#e8cfa0] space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="text-[11px] font-bold text-[#292012]">
+                                Customer Input Fields (လိုအပ်သော အချက်အလက်)
+                              </span>
+                              <span className="text-[10px] text-[#786446]">
+                                Order Popup တွင် ပြမည့် အကွက်ပုံစံ
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <div>
+                                <label
+                                  htmlFor="admin-new-item-input-mode"
+                                  className="block text-[10px] font-bold text-[#786446] mb-1"
+                                >
+                                  Input Mode (ID / Server / Both)
+                                </label>
+                                <select
+                                  id="admin-new-item-input-mode"
+                                  value={newItemInputMode}
+                                  onChange={(e) =>
+                                    setNewItemInputMode(
+                                      e.target.value as GameInputMode | 'inherit',
+                                    )
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                                >
+                                  <option value="inherit">
+                                    Game Default ({gameDefaultOption?.shortLabel || gameCfg.inputMode})
+                                  </option>
+                                  <option value="id_only">
+                                    ID Only (Game ID / UID တစ်ခုတည်း)
+                                  </option>
+                                  <option value="server_only">
+                                    Server Only (Server / Zone ID တစ်ခုတည်း)
+                                  </option>
+                                  <option value="id_server">
+                                    ID + Server ID (Game ID နှင့် Server ID နှစ်ကွက်လုံး)
+                                  </option>
+                                  <option value="username_only">
+                                    Username Only (In-Game Username တစ်ခုတည်း)
+                                  </option>
+                                  <option value="none">
+                                    No ID Required (ID မလိုအပ်ပါ)
+                                  </option>
+                                </select>
+                              </div>
+
+                              {effectiveCfg.showPrimaryInput && (
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    {effectiveMode === 'username_only'
+                                      ? 'Custom Username Label (Optional)'
+                                      : 'Custom ID Label (Optional)'}
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={newItemIdLabel}
+                                    onChange={(e) => setNewItemIdLabel(e.target.value)}
+                                    placeholder={`Default: ${effectiveCfg.primaryLabel} (e.g. Game Id, Bigo ID)`}
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                                  />
+                                </div>
+                              )}
+
+                              {effectiveCfg.showServerInput && (
+                                <div>
+                                  <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                    Custom Server Label (Optional)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={newItemServerIdLabel}
+                                    onChange={(e) => setNewItemServerIdLabel(e.target.value)}
+                                    placeholder={`Default: ${effectiveCfg.serverLabel} (e.g. Server ID, Zone ID)`}
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            {effectiveMode === 'none' && (
+                              <p className="text-[10px] text-[#786446]">
+                                Customer ဘက်တွင် ID / Server အကွက်များ မပြသဘဲ တိုက်ရိုက်ဝယ်ယူနိုင်ပါမည်။
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#292012]">
                           <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -4606,7 +4841,7 @@ export function AdminPanelModal({
                                     </span>
                                   )}
                                 </div>
-                                <div className="text-[11px] text-[#786446] flex items-center gap-1.5">
+                                <div className="text-[11px] text-[#786446] flex flex-wrap items-center gap-1.5">
                                   <span className="font-mono-num font-bold text-[#d97706]">
                                     {formatMmk(pkg.priceMmk)}
                                   </span>
@@ -4617,6 +4852,18 @@ export function AdminPanelModal({
                                       <span>·</span>
                                       <span className="font-semibold text-[#b45309]">
                                         {pkg.badgeText}
+                                      </span>
+                                    </>
+                                  )}
+                                  {(pkg.inputMode || pkg.idLabel || pkg.serverIdLabel) && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="font-semibold text-[#15803d]">
+                                        {GAME_INPUT_MODE_OPTIONS.find(
+                                          (o) =>
+                                            o.value ===
+                                            resolveGameInputConfig(selectedGame, pkg).inputMode,
+                                        )?.shortLabel || 'Custom Input'}
                                       </span>
                                     </>
                                   )}
@@ -4671,6 +4918,7 @@ export function AdminPanelModal({
                                   <input
                                     type="number"
                                     min={0}
+                                    step="any"
                                     value={pkgPriceInput}
                                     onChange={(e) => setPkgPriceInput(e.target.value)}
                                     className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none"
@@ -4796,6 +5044,113 @@ export function AdminPanelModal({
                                   />
                                 </div>
                               </div>
+
+                              {(() => {
+                                const gameCfg = resolveGameInputConfig(selectedGame);
+                                const effectiveMode: GameInputMode =
+                                  pkgInputMode === 'inherit'
+                                    ? gameCfg.inputMode
+                                    : pkgInputMode;
+                                const effectiveCfg = resolveGameInputConfig(selectedGame, {
+                                  inputMode:
+                                    pkgInputMode === 'inherit' ? undefined : pkgInputMode,
+                                });
+                                const gameDefaultOption = GAME_INPUT_MODE_OPTIONS.find(
+                                  (o) => o.value === gameCfg.inputMode,
+                                );
+                                return (
+                                  <div className="p-2.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-1">
+                                      <span className="text-[11px] font-bold text-[#292012]">
+                                        Customer Input Fields (လိုအပ်သော အချက်အလက်)
+                                      </span>
+                                      <span className="text-[10px] text-[#786446]">
+                                        Order Popup တွင် ပြမည့် အကွက်ပုံစံ
+                                      </span>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                      <div>
+                                        <label
+                                          htmlFor={`admin-edit-item-input-mode-${pkg.id}`}
+                                          className="block text-[10px] font-bold text-[#786446] mb-1"
+                                        >
+                                          Input Mode (ID / Server / Both)
+                                        </label>
+                                        <select
+                                          id={`admin-edit-item-input-mode-${pkg.id}`}
+                                          value={pkgInputMode}
+                                          onChange={(e) =>
+                                            setPkgInputMode(
+                                              e.target.value as GameInputMode | 'inherit',
+                                            )
+                                          }
+                                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
+                                        >
+                                          <option value="inherit">
+                                            Game Default ({gameDefaultOption?.shortLabel || gameCfg.inputMode})
+                                          </option>
+                                          <option value="id_only">
+                                            ID Only (Game ID / UID တစ်ခုတည်း)
+                                          </option>
+                                          <option value="server_only">
+                                            Server Only (Server / Zone ID တစ်ခုတည်း)
+                                          </option>
+                                          <option value="id_server">
+                                            ID + Server ID (Game ID နှင့် Server ID နှစ်ကွက်လုံး)
+                                          </option>
+                                          <option value="username_only">
+                                            Username Only (In-Game Username တစ်ခုတည်း)
+                                          </option>
+                                          <option value="none">
+                                            No ID Required (ID မလိုအပ်ပါ)
+                                          </option>
+                                        </select>
+                                      </div>
+
+                                      {effectiveCfg.showPrimaryInput && (
+                                        <div>
+                                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                            {effectiveMode === 'username_only'
+                                              ? 'Custom Username Label (Optional)'
+                                              : 'Custom ID Label (Optional)'}
+                                          </label>
+                                          <input
+                                            type="text"
+                                            value={pkgIdLabelInput}
+                                            onChange={(e) => setPkgIdLabelInput(e.target.value)}
+                                            placeholder={`Default: ${effectiveCfg.primaryLabel} (e.g. Game Id, Bigo ID)`}
+                                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                                          />
+                                        </div>
+                                      )}
+
+                                      {effectiveCfg.showServerInput && (
+                                        <div>
+                                          <label className="block text-[10px] font-bold text-[#786446] mb-1">
+                                            Custom Server Label (Optional)
+                                          </label>
+                                          <input
+                                            type="text"
+                                            value={pkgServerIdLabelInput}
+                                            onChange={(e) =>
+                                              setPkgServerIdLabelInput(e.target.value)
+                                            }
+                                            placeholder={`Default: ${effectiveCfg.serverLabel} (e.g. Server ID, Zone ID)`}
+                                            className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#e8cfa0] text-xs text-[#292012] outline-none focus:border-[#d97706]"
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {effectiveMode === 'none' && (
+                                      <p className="text-[10px] text-[#786446]">
+                                        Customer ဘက်တွင် ID / Server အကွက်များ မပြသဘဲ တိုက်ရိုက်ဝယ်ယူနိုင်ပါမည်။
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })()}
 
                               <div className="flex items-center justify-between gap-2 pt-1">
                                 <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#292012] cursor-pointer">
@@ -5043,7 +5398,7 @@ export function AdminPanelModal({
                             <input
                               type="number"
                               min={1}
-                              step={1}
+                              step="any"
                               value={addWalletAmountInput}
                               onChange={(e) => setAddWalletAmountInput(e.target.value)}
                               placeholder="5000, 10000, or custom amount"
@@ -5136,7 +5491,7 @@ export function AdminPanelModal({
                           <input
                             type="number"
                             min={1}
-                            step={1}
+                            step="any"
                             value={deductAmountInput}
                             onChange={(e) => setDeductAmountInput(e.target.value)}
                             placeholder="500, 1000, or custom amount"
@@ -7239,7 +7594,7 @@ export function AdminPanelModal({
                           <input
                             type="number"
                             min={0}
-                            step={500}
+                            step="any"
                             value={newVipRequiredMmk}
                             onChange={(e) => setNewVipRequiredMmk(e.target.value)}
                             placeholder="100000"
@@ -7254,7 +7609,7 @@ export function AdminPanelModal({
                             type="number"
                             min={0}
                             max={90}
-                            step={0.5}
+                            step="any"
                             value={newVipDiscountPercent}
                             onChange={(e) => setNewVipDiscountPercent(e.target.value)}
                             placeholder="2"
@@ -7268,7 +7623,7 @@ export function AdminPanelModal({
                           <input
                             type="number"
                             min={0}
-                            step={1}
+                            step="any"
                             value={newVipBonusMmk}
                             onChange={(e) => setNewVipBonusMmk(e.target.value)}
                             placeholder="5"
@@ -7502,7 +7857,7 @@ export function AdminPanelModal({
                                   <input
                                     type="number"
                                     min={0}
-                                    step={500}
+                                    step="any"
                                     value={editVipRequiredMmk}
                                     onChange={(e) => setEditVipRequiredMmk(e.target.value)}
                                     className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
@@ -7516,7 +7871,7 @@ export function AdminPanelModal({
                                     type="number"
                                     min={0}
                                     max={90}
-                                    step={0.5}
+                                    step="any"
                                     value={editVipDiscountPercent}
                                     onChange={(e) => setEditVipDiscountPercent(e.target.value)}
                                     className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
@@ -7529,7 +7884,7 @@ export function AdminPanelModal({
                                   <input
                                     type="number"
                                     min={0}
-                                    step={1}
+                                    step="any"
                                     value={editVipBonusMmk}
                                     onChange={(e) => setEditVipBonusMmk(e.target.value)}
                                     className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
@@ -7625,15 +7980,22 @@ export function AdminPanelModal({
                 <div className="bg-white border border-[#f3e4c3] rounded-2xl p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h4 className="text-xs font-bold text-[#292012] inline-flex items-center gap-1.5">
-                        <Gift className="w-3.5 h-3.5 text-[#d97706]" />
-                        <span>VIP Bonus Claims History &amp; Reset ({safeVipClaims.length})</span>
-                      </h4>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-xs font-bold text-[#292012] inline-flex items-center gap-1.5">
+                          <Gift className="w-3.5 h-3.5 text-[#d97706]" />
+                          <span>VIP Bonus Claims History &amp; Reset ({enrichedVipClaims.length})</span>
+                        </h4>
+                        {totalVipBonusPaidMmk > 0 && (
+                          <span className="font-mono-num px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-extrabold">
+                            Total Paid: +{formatMmk(totalVipBonusPaidMmk)}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[11px] text-[#786446] mt-0.5">
-                        Customer တစ်ဦး Claim ယူပြီးသား Bonus ကို Admin မှ ပြန်လည်ခွင့်ပြု (Reset) ပေးနိုင်ပါသည်။
+                        Bonus ယူပြီးသော Customer အမည်/ဖုန်း၊ VIP Level၊ Bonus ပမာဏ နှင့် ရက်စွဲ/အချိန် မှတ်တမ်းများ ဖြစ်ပါသည်။
                       </p>
                     </div>
-                    {safeVipClaims.length > 0 && (
+                    {enrichedVipClaims.length > 0 && (
                       confirmResetAllClaims ? (
                         <div className="inline-flex items-center gap-1">
                           <button
@@ -7675,82 +8037,228 @@ export function AdminPanelModal({
                     )}
                   </div>
 
-                  {safeVipClaims.length === 0 ? (
+                  {enrichedVipClaims.length > 0 && (
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-[#9c8665] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={vipClaimSearchInput}
+                        onChange={(e) => setVipClaimSearchInput(e.target.value)}
+                        placeholder="Customer အမည် / ဖုန်း / VIP Level ဖြင့် ရှာဖွေရန်..."
+                        className="w-full pl-8 pr-8 py-1.5 rounded-xl bg-[#fffaf0] border border-[#e8cfa0] text-xs text-[#292012] placeholder-[#a89578] outline-none focus:border-[#d97706]"
+                      />
+                      {vipClaimSearchInput && (
+                        <button
+                          type="button"
+                          onClick={() => setVipClaimSearchInput('')}
+                          aria-label="Clear search"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9c8665] hover:text-[#292012] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {enrichedVipClaims.length === 0 ? (
                     <div className="rounded-xl bg-[#fffaf0] border border-dashed border-[#e8cfa0] p-4 text-center text-[11px] text-[#786446]">
                       VIP Bonus Claim ရယူထားသော မှတ်တမ်း မရှိသေးပါ။
                     </div>
+                  ) : filteredVipClaims.length === 0 ? (
+                    <div className="rounded-xl bg-[#fffaf0] border border-dashed border-[#e8cfa0] p-4 text-center text-[11px] text-[#786446]">
+                      &ldquo;{vipClaimSearchInput}&rdquo; နှင့် ကိုက်ညီသော VIP Bonus Claim မှတ်တမ်း မတွေ့ပါ။
+                    </div>
                   ) : (
-                    <div className="space-y-1.5">
-                      {safeVipClaims.map((claim) => {
-                        const isConfirmReset = confirmResetClaimId === claim.id;
-                        return (
-                          <div
-                            key={claim.id}
-                            className="flex items-center justify-between gap-2 rounded-xl bg-[#fffaf0] border border-[#f3e4c3] px-3 py-2"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#292012]">
-                                <span className="truncate">
-                                  {claim.userName || claim.userPhone || claim.userId}
-                                </span>
-                                {claim.userPhone && (
-                                  <span className="font-mono-num text-[10px] font-semibold text-[#786446]">
-                                    ({claim.userPhone})
-                                  </span>
-                                )}
-                                <span className="px-1.5 py-0.5 rounded bg-[#fef3c7] border border-[#e8cfa0] text-[#b45309] text-[10px] font-extrabold">
-                                  {claim.tierName}
-                                </span>
-                                <span className="font-mono-num text-[11px] font-extrabold text-[#15803d]">
-                                  +{formatMmk(Math.round(Number(claim.bonusAmountMmk) || 0))}
+                    <>
+                      {/* Desktop Table View */}
+                      <div className="hidden md:block overflow-x-auto rounded-xl border border-[#f3e4c3]">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="bg-[#fff7e6] border-b border-[#f3e4c3] text-[10px] font-extrabold uppercase tracking-wider text-[#786446]">
+                              <th className="py-2 px-3">Customer (အမည် / ဖုန်း)</th>
+                              <th className="py-2 px-3">VIP Level</th>
+                              <th className="py-2 px-3">Bonus (MMK)</th>
+                              <th className="py-2 px-3">Claimed Date &amp; Time</th>
+                              <th className="py-2 px-3 text-right">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#f3e4c3]/70 bg-white">
+                            {filteredVipClaims.map((claim) => {
+                              const isConfirmReset = confirmResetClaimId === claim.id;
+                              const tierPreset = getVipColorPreset(claim.tierColor);
+                              return (
+                                <tr key={claim.id} className="hover:bg-[#fffaf0]/80 transition-colors">
+                                  <td className="py-2 px-3 align-middle">
+                                    <div className="text-xs font-bold text-[#292012]">
+                                      {claim.displayName}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#786446] font-mono-num mt-0.5">
+                                      {claim.displayPhone ? (
+                                        <span className="inline-flex items-center gap-1">
+                                          <Phone className="w-2.5 h-2.5 text-[#b45309]" />
+                                          <span>{claim.displayPhone}</span>
+                                        </span>
+                                      ) : (
+                                        <span>{claim.displayEmail || claim.userId}</span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 align-middle">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${tierPreset.badgeClass}`}
+                                    >
+                                      <span>{claim.tierIcon}</span>
+                                      <span>{claim.tierName}</span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 align-middle">
+                                    <span className="font-mono-num text-xs font-extrabold text-[#15803d]">
+                                      +{formatMmk(claim.bonusAmountMmk)}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 align-middle">
+                                    <span className="font-mono-num text-[11px] text-[#5e4d34] inline-flex items-center gap-1">
+                                      <Clock className="w-3 h-3 text-[#9c8665]" />
+                                      <span>{claim.claimedAt || 'Recorded'}</span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 align-middle text-right">
+                                    {isConfirmReset ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            setConfirmResetClaimId(null);
+                                            try {
+                                              await onResetVipClaim(claim.id);
+                                              onNotify(
+                                                `${claim.tierName} Claim ကို Reset လုပ်ပြီးပါပြီ (ပြန် Claim နိုင်ပါပြီ)။`,
+                                                'info',
+                                              );
+                                            } catch (err) {
+                                              onNotify(
+                                                err instanceof Error
+                                                  ? err.message
+                                                  : 'Failed to reset VIP claim',
+                                                'error',
+                                              );
+                                            }
+                                          }}
+                                          className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Allow Re-claim
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmResetClaimId(null)}
+                                          className="px-2 py-1 rounded-lg bg-stone-100 text-[#786446] text-[10px] font-bold cursor-pointer"
+                                        >
+                                          No
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmResetClaimId(claim.id)}
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] hover:text-red-600 text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Reset Claim
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Mobile Card View */}
+                      <div className="md:hidden space-y-2">
+                        {filteredVipClaims.map((claim) => {
+                          const isConfirmReset = confirmResetClaimId === claim.id;
+                          const tierPreset = getVipColorPreset(claim.tierColor);
+                          return (
+                            <div
+                              key={claim.id}
+                              className="rounded-xl bg-[#fffaf0] border border-[#f3e4c3] p-2.5 space-y-2"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-[#292012] truncate">
+                                    {claim.displayName}
+                                  </div>
+                                  <div className="font-mono-num text-[10px] font-semibold text-[#786446] mt-0.5">
+                                    {claim.displayPhone || claim.displayEmail || claim.userId}
+                                  </div>
+                                </div>
+                                <span className="font-mono-num text-xs font-extrabold text-[#15803d] shrink-0">
+                                  +{formatMmk(claim.bonusAmountMmk)}
                                 </span>
                               </div>
-                              <div className="font-mono-num text-[10px] text-[#9c8665] mt-0.5">
-                                Claimed: {claim.claimedAt || 'Recorded'}
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#f3e4c3]/80">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${tierPreset.badgeClass}`}
+                                  >
+                                    <span>{claim.tierIcon}</span>
+                                    <span>{claim.tierName}</span>
+                                  </span>
+                                  <span className="font-mono-num text-[10px] text-[#786446] inline-flex items-center gap-1">
+                                    <Clock className="w-2.5 h-2.5 text-[#9c8665]" />
+                                    <span>{claim.claimedAt || 'Recorded'}</span>
+                                  </span>
+                                </div>
+
+                                {isConfirmReset ? (
+                                  <div className="inline-flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        setConfirmResetClaimId(null);
+                                        try {
+                                          await onResetVipClaim(claim.id);
+                                          onNotify(
+                                            `${claim.tierName} Claim ကို Reset လုပ်ပြီးပါပြီ (ပြန် Claim နိုင်ပါပြီ)။`,
+                                            'info',
+                                          );
+                                        } catch (err) {
+                                          onNotify(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Failed to reset VIP claim',
+                                            'error',
+                                          );
+                                        }
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Allow Re-claim
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmResetClaimId(null)}
+                                      className="px-2 py-1 rounded-lg bg-stone-100 text-[#786446] text-[10px] font-bold cursor-pointer"
+                                    >
+                                      No
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmResetClaimId(claim.id)}
+                                    className="px-2.5 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] hover:text-red-600 text-[10px] font-bold cursor-pointer shrink-0"
+                                  >
+                                    Reset Claim
+                                  </button>
+                                )}
                               </div>
                             </div>
-
-                            {isConfirmReset ? (
-                              <div className="inline-flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    setConfirmResetClaimId(null);
-                                    try {
-                                      await onResetVipClaim(claim.id);
-                                      onNotify(`${claim.tierName} Claim ကို Reset လုပ်ပြီးပါပြီ (ပြန် Claim နိုင်ပါပြီ)။`, 'info');
-                                    } catch (err) {
-                                      onNotify(
-                                        err instanceof Error ? err.message : 'Failed to reset VIP claim',
-                                        'error',
-                                      );
-                                    }
-                                  }}
-                                  className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
-                                >
-                                  Allow Re-claim
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmResetClaimId(null)}
-                                  className="px-2 py-1 rounded-lg bg-stone-100 text-[#786446] text-[10px] font-bold cursor-pointer"
-                                >
-                                  No
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmResetClaimId(claim.id)}
-                                className="px-2.5 py-1 rounded-lg bg-white border border-[#e8cfa0] text-[#786446] hover:text-red-600 text-[10px] font-bold cursor-pointer shrink-0"
-                              >
-                                Reset Claim
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
+                    </>
                   )}
                 </div>
               </div>
@@ -8120,8 +8628,8 @@ export function AdminPanelModal({
                           </label>
                           <input
                             type="number"
-                            min={100}
-                            step={500}
+                            min={1}
+                            step="any"
                             value={newRuleMinDepositInput}
                             onChange={(e) => setNewRuleMinDepositInput(e.target.value)}
                             placeholder="ဥပမာ 10000"
@@ -8272,8 +8780,8 @@ export function AdminPanelModal({
                                     </label>
                                     <input
                                       type="number"
-                                      min={100}
-                                      step={500}
+                                      min={1}
+                                      step="any"
                                       value={editRuleMinDepositInput}
                                       onChange={(e) =>
                                         setEditRuleMinDepositInput(e.target.value)
@@ -8369,7 +8877,7 @@ export function AdminPanelModal({
                           <input
                             type="number"
                             min={0}
-                            step={50}
+                            step="any"
                             value={newSpinBonusMmk}
                             onChange={(e) => setNewSpinBonusMmk(e.target.value)}
                             placeholder="100"
@@ -8384,7 +8892,7 @@ export function AdminPanelModal({
                             type="number"
                             min={0}
                             max={1000}
-                            step={1}
+                            step="any"
                             value={newSpinWeight}
                             onChange={(e) => setNewSpinWeight(e.target.value)}
                             placeholder="0"
@@ -8619,7 +9127,7 @@ export function AdminPanelModal({
                                 <input
                                   type="number"
                                   min={0}
-                                  step={50}
+                                  step="any"
                                   value={editSpinBonusMmk}
                                   onChange={(e) => setEditSpinBonusMmk(e.target.value)}
                                   className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
@@ -8633,7 +9141,7 @@ export function AdminPanelModal({
                                   type="number"
                                   min={0}
                                   max={1000}
-                                  step={1}
+                                  step="any"
                                   value={editSpinWeight}
                                   onChange={(e) => setEditSpinWeight(e.target.value)}
                                   className="w-full px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
@@ -10561,7 +11069,7 @@ export function AdminPanelModal({
                           id="admin-quick-deduct-amount"
                           type="number"
                           min={1}
-                          step={1}
+                          step="any"
                           autoFocus
                           value={deductModalAmountInput}
                           onChange={(e) => setDeductModalAmountInput(e.target.value)}
@@ -10706,7 +11214,7 @@ export function AdminPanelModal({
                           id="admin-quick-add-amount"
                           type="number"
                           min={1}
-                          step={1}
+                          step="any"
                           autoFocus
                           value={addModalAmountInput}
                           onChange={(e) => setAddModalAmountInput(e.target.value)}

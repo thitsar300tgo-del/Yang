@@ -1,6 +1,7 @@
 import type {
   BannedUserRecord,
   CustomerWalletRecord,
+  GameInputMode,
   GameItem,
   MainBannerSettings,
   NewsEventItem,
@@ -462,6 +463,7 @@ export async function checkCloudBanStatus(params?: {
   email?: string | null;
 } | null): Promise<BannedUserRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
   const cleanUid = params?.userId?.trim() || null;
   const cleanPhone = params?.phone ? normalizePhone(params.phone) : null;
   const cleanEmail = params?.email?.trim().toLowerCase() || null;
@@ -469,11 +471,20 @@ export async function checkCloudBanStatus(params?: {
   if (!cleanUid && !cleanPhone && !cleanEmail) return null;
 
   try {
-    const rpcRes = await supabase.rpc('check_my_ban_status', {
-      p_user_id: cleanUid,
-      p_phone: cleanPhone,
-      p_email: cleanEmail,
-    });
+    const rpcRes = await retryOnTransientError(
+      async () =>
+        sbClient.rpc('check_my_ban_status', {
+          p_user_id: cleanUid,
+          p_phone: cleanPhone,
+          p_email: cleanEmail,
+        }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
       const payload = rpcRes.data as {
         banned?: boolean;
@@ -501,14 +512,23 @@ export async function checkCloudBanStatus(params?: {
     }
     if (clauses.length === 0) return null;
 
-    const { data, error } = await supabase
-      .from('banned_users')
-      .select('*')
-      .eq('is_active', true)
-      .or(clauses.join(','))
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const { data, error } = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('banned_users')
+          .select('*')
+          .eq('is_active', true)
+          .or(clauses.join(','))
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!error && data) {
       return mapBannedUserRowToRecord(data as DbBannedUserRow);
@@ -525,6 +545,7 @@ export async function fetchCloudMyWarnings(params?: {
   email?: string | null;
 } | null): Promise<UserWarningRecord[]> {
   if (!isSupabaseConfigured || !supabase) return [];
+  const sbClient = supabase;
   const cleanUid = params?.userId?.trim() || null;
   const cleanPhone = params?.phone ? normalizePhone(params.phone) : null;
   const cleanEmail = params?.email?.trim().toLowerCase() || null;
@@ -532,11 +553,20 @@ export async function fetchCloudMyWarnings(params?: {
   if (!cleanUid && !cleanPhone && !cleanEmail) return [];
 
   try {
-    const rpcRes = await supabase.rpc('get_my_warnings', {
-      p_user_id: cleanUid,
-      p_phone: cleanPhone,
-      p_email: cleanEmail,
-    });
+    const rpcRes = await retryOnTransientError(
+      async () =>
+        sbClient.rpc('get_my_warnings', {
+          p_user_id: cleanUid,
+          p_phone: cleanPhone,
+          p_email: cleanEmail,
+        }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
       const payload = rpcRes.data as { warnings?: DbUserWarningRow[] };
       if (Array.isArray(payload.warnings)) {
@@ -562,14 +592,23 @@ export async function fetchCloudMyWarnings(params?: {
     }
     if (clauses.length === 0) return [];
 
-    const { data, error } = await supabase
-      .from('user_warnings')
-      .select('*')
-      .eq('is_active', true)
-      .or(clauses.join(','))
-      .order('warning_level', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(20);
+    const { data, error } = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('user_warnings')
+          .select('*')
+          .eq('is_active', true)
+          .or(clauses.join(','))
+          .order('warning_level', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(20),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!error && Array.isArray(data)) {
       return (data as DbUserWarningRow[]).map(mapUserWarningRowToRecord);
@@ -669,6 +708,7 @@ export async function fetchCloudSnapshot(
   } | null,
 ): Promise<CloudSnapshot | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
 
   let session = (await supabase.auth.getSession().catch(() => ({ data: { session: null } })))?.data
     ?.session ?? null;
@@ -719,7 +759,7 @@ export async function fetchCloudSnapshot(
 
   const settingsPromise = retryOnTransientError(
     async () =>
-      supabase
+      sbClient
         .from('shop_settings')
         .select('*')
         .eq('id', 'default')
@@ -1650,18 +1690,22 @@ async function syncPasswordHashToCloud(params: {
 }): Promise<void> {
   if (params.accessToken) {
     try {
-      await fetch('/api/customer/password-action', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.accessToken}`,
+      await fetchWithAutoRetry(
+        '/api/customer/password-action',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.accessToken}`,
+          },
+          body: JSON.stringify({
+            action: 'sync_password_hash',
+            phone: params.phone,
+            passwordHash: params.passwordHash,
+          }),
         },
-        body: JSON.stringify({
-          action: 'sync_password_hash',
-          phone: params.phone,
-          passwordHash: params.passwordHash,
-        }),
-      });
+        { maxRetries: 2, retryDelayMs: 1500 },
+      );
     } catch {
       // Fallback below
     }
@@ -1714,15 +1758,19 @@ export async function sendPasswordResetOtp(params: {
 
   let serverVerified = false;
   try {
-    const resp = await fetch('/api/customer/password-action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'verify_reset_target',
-        phone: normalizedPhone,
-        email: cleanEmail,
-      }),
-    });
+    const resp = await fetchWithAutoRetry(
+      '/api/customer/password-action',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'verify_reset_target',
+          phone: normalizedPhone,
+          email: cleanEmail,
+        }),
+      },
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const json = (await resp.json().catch(() => ({}))) as {
       ok?: boolean;
       matched?: boolean;
@@ -2054,9 +2102,19 @@ export async function syncShopSettingsToCloud(params: {
     ...(spinWheelPayload ? { spin_wheel: spinWheelPayload } : {}),
   };
 
-  let { error } = await supabase.from('shop_settings').upsert(fullPayload, {
-    onConflict: 'id',
-  });
+  const sbClient = supabase;
+  let { error } = await retryOnTransientError(
+    async () =>
+      sbClient.from('shop_settings').upsert(fullPayload, {
+        onConflict: 'id',
+      }),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (
     error &&
@@ -2070,17 +2128,35 @@ export async function syncShopSettingsToCloud(params: {
       giveaways: _omitGiveaways,
       ...compatPayload
     } = fullPayload;
-    const retryCompat = await supabase
-      .from('shop_settings')
-      .upsert(compatPayload, { onConflict: 'id' });
+    const retryCompat = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('shop_settings')
+          .upsert(compatPayload, { onConflict: 'id' }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     error = retryCompat.error;
   }
 
   if (error) {
     if (error.message?.includes('support_contact')) {
-      const retry = await supabase
-        .from('shop_settings')
-        .upsert(basePayload, { onConflict: 'id' });
+      const retry = await retryOnTransientError(
+        async () =>
+          sbClient
+            .from('shop_settings')
+            .upsert(basePayload, { onConflict: 'id' }),
+        {
+          maxRetries: 2,
+          retryDelayMs: 1500,
+          shouldRetryResult: (res) =>
+            Boolean(res.error && isTransientFetchFailure(res.error.message)),
+        },
+      );
       if (retry.error) throw retry.error;
       return;
     }
@@ -2514,20 +2590,31 @@ export async function createCloudRecharge(params: {
   const resolvedUserId =
     params.user?.userId || (normalizedUserPhone ? deriveUserIdFromPhone(normalizedUserPhone) : null);
 
+  const sbClient = supabase;
+
   // 1. Primary path: SECURITY DEFINER RPC submit_recharge_request (bypasses RLS insert+select edge cases safely)
   if (!cachedRechargeRpcMissing) {
-    const rpcRes = await supabase.rpc('submit_recharge_request', {
-      p_id: params.id,
-      p_user_id: resolvedUserId,
-      p_user_name: params.user?.name || null,
-      p_user_phone: normalizedUserPhone,
-      p_user_email: normalizedUserEmail,
-      p_payment_method: params.provider,
-      p_account_number: params.accountNumber,
-      p_amount: Math.round(params.amountMmk),
-      p_receipt_url: receiptUrl,
-      p_receipt_name: resolvedReceiptName,
-    });
+    const rpcRes = await retryOnTransientError(
+      async () =>
+        sbClient.rpc('submit_recharge_request', {
+          p_id: params.id,
+          p_user_id: resolvedUserId,
+          p_user_name: params.user?.name || null,
+          p_user_phone: normalizedUserPhone,
+          p_user_email: normalizedUserEmail,
+          p_payment_method: params.provider,
+          p_account_number: params.accountNumber,
+          p_amount: Math.round(params.amountMmk),
+          p_receipt_url: receiptUrl,
+          p_receipt_name: resolvedReceiptName,
+        }),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!rpcRes.error && rpcRes.data) {
       return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
@@ -2565,11 +2652,20 @@ export async function createCloudRecharge(params: {
     status: 'စစ်ဆေးဆဲ',
   };
 
-  const { data: inserted, error } = await supabase
-    .from('recharges')
-    .insert(insertPayload)
-    .select()
-    .single();
+  const { data: inserted, error } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('recharges')
+        .insert(insertPayload)
+        .select()
+        .single(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (!error && inserted) {
     return mapRechargeRowToRecord(inserted as DbRechargeRow);
@@ -2579,9 +2675,18 @@ export async function createCloudRecharge(params: {
     error &&
     (error.code === '42501' || error.message?.toLowerCase().includes('row-level security'))
   ) {
-    const { error: insertOnlyErr } = await supabase
-      .from('recharges')
-      .insert(insertPayload);
+    const { error: insertOnlyErr } = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('recharges')
+          .insert(insertPayload),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
 
     if (!insertOnlyErr) {
       const nowIso = new Date().toISOString();
@@ -2734,6 +2839,9 @@ export interface TelegramOrderPayload {
   game_id_value: string;
   server_id_value?: string | null;
   player_name?: string | null;
+  input_mode?: GameInputMode | null;
+  id_label?: string | null;
+  server_id_label?: string | null;
   quantity: number;
   unit_amount: number;
   original_amount?: number | null;
@@ -2773,6 +2881,9 @@ export async function notifyTelegramOrder(
           game_id_value: payload.game_id_value,
           server_id_value: payload.server_id_value ?? null,
           player_name: payload.player_name ?? null,
+          input_mode: payload.input_mode ?? null,
+          id_label: payload.id_label ?? null,
+          server_id_label: payload.server_id_label ?? null,
           quantity: payload.quantity,
           unit_amount: payload.unit_amount,
           original_amount: payload.original_amount ?? null,
@@ -2833,10 +2944,20 @@ export async function approveCloudRecharge(
   rechargeId: string,
 ): Promise<RechargeRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
 
-  const rpcRes = await supabase.rpc('admin_approve_recharge_atomic', {
-    p_recharge_id: rechargeId,
-  });
+  const rpcRes = await retryOnTransientError(
+    async () =>
+      sbClient.rpc('admin_approve_recharge_atomic', {
+        p_recharge_id: rechargeId,
+      }),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (!rpcRes.error && rpcRes.data) {
     return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
@@ -2844,22 +2965,40 @@ export async function approveCloudRecharge(
 
   // Fallback guarded transition if SQL RPC isn't present
   const nowIso = new Date().toISOString();
-  let { data: updated, error } = await supabase
-    .from('recharges')
-    .update({ status: 'အတည်ပြုပြီး', reviewed_at: nowIso })
-    .eq('id', rechargeId)
-    .eq('status', 'စစ်ဆေးဆဲ')
-    .select()
-    .maybeSingle();
+  let { data: updated, error } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('recharges')
+        .update({ status: 'အတည်ပြုပြီး', reviewed_at: nowIso })
+        .eq('id', rechargeId)
+        .eq('status', 'စစ်ဆေးဆဲ')
+        .select()
+        .maybeSingle(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (error && error.message?.includes('reviewed_at')) {
-    const retry = await supabase
-      .from('recharges')
-      .update({ status: 'အတည်ပြုပြီး' })
-      .eq('id', rechargeId)
-      .eq('status', 'စစ်ဆေးဆဲ')
-      .select()
-      .maybeSingle();
+    const retry = await retryOnTransientError(
+      async () =>
+        sbClient
+          .from('recharges')
+          .update({ status: 'အတည်ပြုပြီး' })
+          .eq('id', rechargeId)
+          .eq('status', 'စစ်ဆေးဆဲ')
+          .select()
+          .maybeSingle(),
+      {
+        maxRetries: 2,
+        retryDelayMs: 1500,
+        shouldRetryResult: (res) =>
+          Boolean(res.error && isTransientFetchFailure(res.error.message)),
+      },
+    );
     updated = retry.data;
     error = retry.error;
   }
@@ -2870,7 +3009,7 @@ export async function approveCloudRecharge(
 
   if (row.user_id) {
     try {
-      const { data: userRow } = await supabase
+      const { data: userRow } = await sbClient
         .from('users_activity')
         .select('wallet_balance')
         .eq('user_id', row.user_id)
@@ -2880,7 +3019,7 @@ export async function approveCloudRecharge(
         const nextBal =
           (Number((userRow as { wallet_balance: number }).wallet_balance) || 0) +
           (Number(row.amount) || 0);
-        await supabase
+        await sbClient
           .from('users_activity')
           .update({ wallet_balance: nextBal })
           .eq('user_id', row.user_id);
@@ -2898,26 +3037,45 @@ export async function rejectCloudRecharge(
   adminNote: string,
 ): Promise<RechargeRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
 
-  const rpcRes = await supabase.rpc('admin_reject_recharge_atomic', {
-    p_recharge_id: rechargeId,
-    p_admin_note: adminNote,
-  });
+  const rpcRes = await retryOnTransientError(
+    async () =>
+      sbClient.rpc('admin_reject_recharge_atomic', {
+        p_recharge_id: rechargeId,
+        p_admin_note: adminNote,
+      }),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (!rpcRes.error && rpcRes.data) {
     return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
   }
 
-  const { data: updated, error } = await supabase
-    .from('recharges')
-    .update({
-      status: 'ပယ်ဖျက်ပြီး',
-      admin_note: adminNote,
-    })
-    .eq('id', rechargeId)
-    .in('status', ['စစ်ဆေးဆဲ', 'pending'])
-    .select()
-    .maybeSingle();
+  const { data: updated, error } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('recharges')
+        .update({
+          status: 'ပယ်ဖျက်ပြီး',
+          admin_note: adminNote,
+        })
+        .eq('id', rechargeId)
+        .in('status', ['စစ်ဆေးဆဲ', 'pending'])
+        .select()
+        .maybeSingle(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (error) throw error;
   return updated ? mapRechargeRowToRecord(updated as DbRechargeRow) : null;
@@ -2927,22 +3085,41 @@ export async function approveCloudOrder(
   orderId: string,
 ): Promise<OrderRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
 
-  const rpcRes = await supabase.rpc('admin_approve_order_atomic', {
-    p_order_id: orderId,
-  });
+  const rpcRes = await retryOnTransientError(
+    async () =>
+      sbClient.rpc('admin_approve_order_atomic', {
+        p_order_id: orderId,
+      }),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (!rpcRes.error && rpcRes.data) {
     return mapOrderRowToRecord(rpcRes.data as DbOrderRow);
   }
 
-  const { data: updated, error } = await supabase
-    .from('orders')
-    .update({ status: 'အတည်ပြုပြီး', reviewed_by: 'admin_panel' })
-    .eq('id', orderId)
-    .in('status', ['စစ်ဆေးဆဲ', 'လုပ်ဆောင်နေပါသည်', 'pending', 'processing'])
-    .select()
-    .maybeSingle();
+  const { data: updated, error } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('orders')
+        .update({ status: 'အတည်ပြုပြီး', reviewed_by: 'admin_panel' })
+        .eq('id', orderId)
+        .in('status', ['စစ်ဆေးဆဲ', 'လုပ်ဆောင်နေပါသည်', 'pending', 'processing'])
+        .select()
+        .maybeSingle(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (error) throw error;
   return updated ? mapOrderRowToRecord(updated as DbOrderRow) : null;
@@ -2953,27 +3130,46 @@ export async function rejectCloudOrder(
   adminNote: string,
 ): Promise<OrderRecord | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  const sbClient = supabase;
 
-  const rpcRes = await supabase.rpc('admin_reject_order_atomic', {
-    p_order_id: orderId,
-    p_admin_note: adminNote,
-  });
+  const rpcRes = await retryOnTransientError(
+    async () =>
+      sbClient.rpc('admin_reject_order_atomic', {
+        p_order_id: orderId,
+        p_admin_note: adminNote,
+      }),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (!rpcRes.error && rpcRes.data) {
     return mapOrderRowToRecord(rpcRes.data as DbOrderRow);
   }
 
-  const { data: updated, error } = await supabase
-    .from('orders')
-    .update({
-      status: 'ပယ်ဖျက်ပြီး',
-      admin_note: adminNote,
-      reviewed_by: 'admin_panel',
-    })
-    .eq('id', orderId)
-    .in('status', ['စစ်ဆေးဆဲ', 'လုပ်ဆောင်နေပါသည်', 'pending', 'processing'])
-    .select()
-    .maybeSingle();
+  const { data: updated, error } = await retryOnTransientError(
+    async () =>
+      sbClient
+        .from('orders')
+        .update({
+          status: 'ပယ်ဖျက်ပြီး',
+          admin_note: adminNote,
+          reviewed_by: 'admin_panel',
+        })
+        .eq('id', orderId)
+        .in('status', ['စစ်ဆေးဆဲ', 'လုပ်ဆောင်နေပါသည်', 'pending', 'processing'])
+        .select()
+        .maybeSingle(),
+    {
+      maxRetries: 2,
+      retryDelayMs: 1500,
+      shouldRetryResult: (res) =>
+        Boolean(res.error && isTransientFetchFailure(res.error.message)),
+    },
+  );
 
   if (error) throw error;
   if (!updated) return null;
@@ -3438,24 +3634,28 @@ export async function performAdminCloudAction(params: {
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/admin/action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        adminPin: params.adminPin,
-        action: params.action,
-        id: params.id,
-        reason: params.reason,
-        userId: params.userId,
-        email: params.email,
-        phone: params.phone,
-        userName: params.userName,
-        warningLevel: params.warningLevel,
-        customMessage: params.customMessage,
-        amount: params.amount,
-        origin: params.origin,
-      }),
-    });
+    const res = await fetchWithAutoRetry(
+      '/api/admin/action',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminPin: params.adminPin,
+          action: params.action,
+          id: params.id,
+          reason: params.reason,
+          userId: params.userId,
+          email: params.email,
+          phone: params.phone,
+          userName: params.userName,
+          warningLevel: params.warningLevel,
+          customMessage: params.customMessage,
+          amount: params.amount,
+          origin: params.origin,
+        }),
+      },
+      { maxRetries: 2, retryDelayMs: 1500 },
+    );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       serviceRoleConfigured?: boolean;

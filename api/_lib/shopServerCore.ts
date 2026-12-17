@@ -101,6 +101,9 @@ export interface DbOrderRow {
   reviewed_by: string | null;
   reviewed_at: string | null;
   created_at: string;
+  input_mode?: string | null;
+  id_label?: string | null;
+  server_id_label?: string | null;
 }
 
 export interface DbBannedUserRow {
@@ -534,12 +537,26 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
         ? '⚙️ လုပ်ဆောင်နေပါသည် (Processing)'
         : '⏳ စစ်ဆေးဆဲ (Admin အတည်ပြုရန် စောင့်ဆိုင်းနေသည်)';
 
+  const cleanGameIdVal = (row.game_id_value || '').trim();
+  const cleanServerIdVal = (row.server_id_value || '').trim();
+  const hasDistinctServerId = Boolean(cleanServerIdVal && cleanServerIdVal !== cleanGameIdVal);
+
   const playerIdDisplay =
-    row.game_id_value === 'No ID Required'
+    cleanGameIdVal === 'No ID Required' || row.input_mode === 'none'
       ? 'No ID Required'
-      : row.server_id_value
-        ? `${row.game_id_value} (${row.server_id_value})`
-        : row.game_id_value;
+      : hasDistinctServerId
+        ? `${cleanGameIdVal} (${cleanServerIdVal})`
+        : cleanGameIdVal || cleanServerIdVal;
+
+  const accountFieldLabel =
+    cleanGameIdVal === 'No ID Required' || row.input_mode === 'none'
+      ? 'Account Info'
+      : row.input_mode === 'server_only'
+        ? row.server_id_label?.trim() || 'Server ID'
+        : hasDistinctServerId
+          ? `${row.id_label?.trim() || 'Player ID'} / ${row.server_id_label?.trim() || 'Server ID'}`
+          : row.id_label?.trim() || 'Player ID';
+
   const playerNameDisplay = resolveOrderPlayerName(row);
 
   const customerParts = [
@@ -554,7 +571,7 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
     '',
     `🆔 <b>Order No:</b> <code>${escapeHtml(truncatePlainText(row.order_code, 40))}</code>`,
     `🎮 <b>Game &amp; Package:</b> ${escapeHtml(truncatePlainText(row.game_title, 80))} - ${escapeHtml(truncatePlainText(row.pack_name, 100))} × ${escapeHtml(row.quantity)} (${escapeHtml(truncatePlainText(row.server_region, 32))})`,
-    `🪪 <b>Player ID / Server ID:</b> <code>${escapeHtml(truncatePlainText(playerIdDisplay, 100))}</code>`,
+    `🪪 <b>${escapeHtml(truncatePlainText(accountFieldLabel, 80))}:</b> <code>${escapeHtml(truncatePlainText(playerIdDisplay, 100))}</code>`,
   ];
 
   if (playerNameDisplay) {
@@ -563,14 +580,32 @@ function buildOrderMessageHtml(row: DbOrderRow): string {
     );
   }
 
-  if (row.discount_amount && row.discount_amount > 0 && row.original_amount) {
+  const hasVipDiscount = Boolean(row.discount_amount && row.discount_amount > 0);
+  const effectiveOriginal =
+    row.original_amount && row.original_amount > 0
+      ? row.original_amount
+      : row.total_amount + (row.discount_amount || 0);
+  const vipPctLabel = String(row.discount_percent || 0);
+
+  if (hasVipDiscount) {
     lines.push(
-      `🏷 <b>VIP Discount (${escapeHtml(truncatePlainText(row.vip_level || 'VIP', 40))} · -${escapeHtml(row.discount_percent || 0)}%):</b> -${escapeHtml(formatMmkAmount(row.discount_amount))} <i>(Original: ${escapeHtml(formatMmkAmount(row.original_amount))})</i>`,
+      `👑 <b>VIP Level:</b> ${escapeHtml(truncatePlainText(row.vip_level || 'VIP', 40))} (-${escapeHtml(vipPctLabel)}% OFF)`,
+      `💰 <b>Original Price:</b> <s>${escapeHtml(formatMmkAmount(effectiveOriginal))}</s>`,
+      `🏷 <b>VIP Discount:</b> -${escapeHtml(formatMmkAmount(row.discount_amount || 0))} (-${escapeHtml(vipPctLabel)}%)`,
+      `💵 <b>Final Paid:</b> <b>${escapeHtml(formatMmkAmount(row.total_amount))}</b>`,
+    );
+  } else {
+    if (row.vip_level) {
+      lines.push(
+        `👑 <b>VIP Level:</b> ${escapeHtml(truncatePlainText(row.vip_level, 40))}`,
+      );
+    }
+    lines.push(
+      `💵 <b>Final Paid:</b> <b>${escapeHtml(formatMmkAmount(row.total_amount))}</b>`,
     );
   }
 
   lines.push(
-    `💵 <b>Amount:</b> <b>${escapeHtml(formatMmkAmount(row.total_amount))}</b>`,
     `👤 <b>Customer:</b> ${escapeHtml(customerParts)}`,
     `📌 <b>Status:</b> ${statusLabel}`,
   );
@@ -989,8 +1024,32 @@ async function editOrderTelegramMessage(
   messageId: number,
   row: DbOrderRow,
 ): Promise<{ ok: boolean; error?: string }> {
-  const html = buildOrderMessageHtml(row);
-  const markup = getOrderInlineKeyboard(row);
+  const cached = recentOrderPayloads.get(row.id);
+  const effectiveRow: DbOrderRow = cached
+    ? {
+        ...row,
+        player_name: resolveOrderPlayerName(row) ?? resolveOrderPlayerName(cached),
+        input_mode: row.input_mode ?? cached.input_mode ?? null,
+        id_label: row.id_label ?? cached.id_label ?? null,
+        server_id_label: row.server_id_label ?? cached.server_id_label ?? null,
+        original_amount:
+          row.original_amount && row.original_amount > 0
+            ? row.original_amount
+            : cached.original_amount ?? null,
+        discount_percent:
+          row.discount_percent && row.discount_percent > 0
+            ? row.discount_percent
+            : cached.discount_percent ?? 0,
+        discount_amount:
+          row.discount_amount && row.discount_amount > 0
+            ? row.discount_amount
+            : cached.discount_amount ?? 0,
+        vip_level: row.vip_level ?? cached.vip_level ?? null,
+      }
+    : row;
+
+  const html = buildOrderMessageHtml(effectiveRow);
+  const markup = getOrderInlineKeyboard(effectiveRow);
   const isFinal = markup.inline_keyboard.length === 0;
 
   const textRes = await telegramApi('editMessageText', {
@@ -2903,7 +2962,7 @@ function parseIncomingOrderPayload(rawBody: unknown): {
           : null,
       discount_percent:
         Number.isFinite(discountPctRaw) && discountPctRaw > 0
-          ? Math.min(90, Math.round(discountPctRaw * 10) / 10)
+          ? Math.min(90, Math.round(discountPctRaw * 100) / 100)
           : 0,
       discount_amount:
         Number.isFinite(discountAmtRaw) && discountAmtRaw > 0
@@ -2920,6 +2979,9 @@ function parseIncomingOrderPayload(rawBody: unknown): {
       created_at:
         normalizeTextField(src.created_at ?? src.createdAt, 64) ||
         new Date().toISOString(),
+      input_mode: normalizeTextField(src.input_mode ?? src.inputMode, 32),
+      id_label: normalizeTextField(src.id_label ?? src.idLabel, 80),
+      server_id_label: normalizeTextField(src.server_id_label ?? src.serverIdLabel, 80),
     },
   };
 }
@@ -3074,6 +3136,14 @@ async function ensureOrderRowInDb(params: {
     ? resolveOrderPlayerName(params.payloadRow)
     : null;
 
+  const payloadInputMode = params.payloadRow?.input_mode ?? null;
+  const payloadIdLabel = params.payloadRow?.id_label ?? null;
+  const payloadServerIdLabel = params.payloadRow?.server_id_label ?? null;
+  const payloadOriginalAmount = params.payloadRow?.original_amount ?? null;
+  const payloadDiscountPercent = params.payloadRow?.discount_percent ?? 0;
+  const payloadDiscountAmount = params.payloadRow?.discount_amount ?? 0;
+  const payloadVipLevel = params.payloadRow?.vip_level ?? null;
+
   const byId = await getOrderByIdentifier(params.id);
   if (byId) {
     if (payloadPlayerName && !resolveOrderPlayerName(byId)) {
@@ -3083,6 +3153,22 @@ async function ensureOrderRowInDb(params: {
       row: {
         ...byId,
         player_name: resolveOrderPlayerName(byId) ?? payloadPlayerName,
+        input_mode: byId.input_mode ?? payloadInputMode,
+        id_label: byId.id_label ?? payloadIdLabel,
+        server_id_label: byId.server_id_label ?? payloadServerIdLabel,
+        original_amount:
+          byId.original_amount && byId.original_amount > 0
+            ? byId.original_amount
+            : payloadOriginalAmount,
+        discount_percent:
+          byId.discount_percent && byId.discount_percent > 0
+            ? byId.discount_percent
+            : payloadDiscountPercent,
+        discount_amount:
+          byId.discount_amount && byId.discount_amount > 0
+            ? byId.discount_amount
+            : payloadDiscountAmount,
+        vip_level: byId.vip_level ?? payloadVipLevel,
       },
     };
   }
@@ -3097,6 +3183,22 @@ async function ensureOrderRowInDb(params: {
         row: {
           ...byCode,
           player_name: resolveOrderPlayerName(byCode) ?? payloadPlayerName,
+          input_mode: byCode.input_mode ?? payloadInputMode,
+          id_label: byCode.id_label ?? payloadIdLabel,
+          server_id_label: byCode.server_id_label ?? payloadServerIdLabel,
+          original_amount:
+            byCode.original_amount && byCode.original_amount > 0
+              ? byCode.original_amount
+              : payloadOriginalAmount,
+          discount_percent:
+            byCode.discount_percent && byCode.discount_percent > 0
+              ? byCode.discount_percent
+              : payloadDiscountPercent,
+          discount_amount:
+            byCode.discount_amount && byCode.discount_amount > 0
+              ? byCode.discount_amount
+              : payloadDiscountAmount,
+          vip_level: byCode.vip_level ?? payloadVipLevel,
         },
       };
     }
@@ -5495,6 +5597,7 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
       userWarningsRes,
       customerWalletsRes,
       profilesRes,
+      shopSettingsRes,
     ] = await Promise.all([
       supabaseAdmin
         .from('orders')
@@ -5506,11 +5609,13 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
         .select('*')
         .order('created_at', { ascending: false })
         .limit(500),
-      supabaseAdmin
-        .from('vip_claims')
-        .select('*')
-        .order('claimed_at', { ascending: false })
-        .limit(500),
+      Promise.resolve(
+        supabaseAdmin
+          .from('vip_claims')
+          .select('*')
+          .order('claimed_at', { ascending: false })
+          .limit(500),
+      ).catch(() => ({ data: [], error: null })),
       Promise.resolve(
         supabaseAdmin
           .from('banned_users')
@@ -5541,6 +5646,13 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
           .order('created_at', { ascending: false })
           .limit(300),
       ).catch(() => ({ data: [], error: null })),
+      Promise.resolve(
+        supabaseAdmin
+          .from('shop_settings')
+          .select('support_contact')
+          .eq('id', 'default')
+          .maybeSingle(),
+      ).catch(() => ({ data: null, error: null })),
     ]);
 
     if (ordersRes.error || rechargesRes.error) {
@@ -5605,6 +5717,96 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
       }
     }
 
+    const walletByUserId = new Map<string, (typeof mergedWallets)[number]>();
+    const walletByPhone = new Map<string, (typeof mergedWallets)[number]>();
+    const walletByEmail = new Map<string, (typeof mergedWallets)[number]>();
+    for (const w of mergedWallets) {
+      if (w.user_id) walletByUserId.set(w.user_id, w);
+      const np = normalizePhone(w.phone_number || '');
+      if (np) walletByPhone.set(np, w);
+      const ne = (w.email || '').trim().toLowerCase();
+      if (ne) walletByEmail.set(ne, w);
+    }
+
+    type RawVipClaimDb = {
+      id: string;
+      user_id: string | null;
+      user_name: string | null;
+      user_phone: string | null;
+      user_email: string | null;
+      tier_id: string;
+      tier_name: string;
+      bonus_amount: number;
+      claimed_at: string;
+    };
+
+    const claimMap = new Map<string, RawVipClaimDb>();
+    const dbVipClaims = !vipClaimsRes.error && Array.isArray(vipClaimsRes.data)
+      ? (vipClaimsRes.data as RawVipClaimDb[])
+      : [];
+    for (const c of dbVipClaims) {
+      if (!c?.id) continue;
+      claimMap.set(c.id, { ...c });
+    }
+
+    const scObj =
+      shopSettingsRes?.data?.support_contact &&
+      typeof shopSettingsRes.data.support_contact === 'object' &&
+      !Array.isArray(shopSettingsRes.data.support_contact)
+        ? (shopSettingsRes.data.support_contact as Record<string, unknown>)
+        : null;
+    if (scObj && Array.isArray(scObj.vipClaimsFallback)) {
+      for (const rawFallback of scObj.vipClaimsFallback) {
+        if (!rawFallback || typeof rawFallback !== 'object') continue;
+        const f = rawFallback as Record<string, unknown>;
+        const userId = typeof f.userId === 'string' ? f.userId.trim() : '';
+        const tierId = typeof f.tierId === 'string' ? f.tierId.trim() : '';
+        const claimId =
+          typeof f.id === 'string' && f.id.trim()
+            ? f.id.trim()
+            : userId && tierId
+              ? `${userId}::${tierId}`
+              : '';
+        if (!claimId || claimMap.has(claimId)) continue;
+        claimMap.set(claimId, {
+          id: claimId,
+          user_id: userId || null,
+          user_name: typeof f.userName === 'string' ? f.userName : null,
+          user_phone: typeof f.userPhone === 'string' ? f.userPhone : null,
+          user_email: typeof f.userEmail === 'string' ? f.userEmail : null,
+          tier_id: tierId || 'vip',
+          tier_name: typeof f.tierName === 'string' ? f.tierName : tierId || 'VIP',
+          bonus_amount: Number(f.bonusAmountMmk) || 0,
+          claimed_at:
+            typeof f.claimedAt === 'string' && f.claimedAt.trim()
+              ? f.claimedAt.trim()
+              : new Date().toISOString(),
+        });
+      }
+    }
+
+    const enrichedVipClaims = Array.from(claimMap.values())
+      .map((claim) => {
+        const cleanPhone = normalizePhone(claim.user_phone || '');
+        const cleanEmail = (claim.user_email || '').trim().toLowerCase();
+        const matchedWallet =
+          (claim.user_id ? walletByUserId.get(claim.user_id) : undefined) ||
+          (cleanPhone ? walletByPhone.get(cleanPhone) : undefined) ||
+          (cleanEmail ? walletByEmail.get(cleanEmail) : undefined);
+
+        return {
+          ...claim,
+          user_name: claim.user_name || matchedWallet?.account_name || null,
+          user_phone: claim.user_phone || matchedWallet?.phone_number || null,
+          user_email: claim.user_email || matchedWallet?.email || null,
+        };
+      })
+      .sort((a, b) => {
+        const ta = Date.parse(a.claimed_at || '') || 0;
+        const tb = Date.parse(b.claimed_at || '') || 0;
+        return tb - ta;
+      });
+
     return {
       statusCode: 200,
       payload: {
@@ -5612,7 +5814,7 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
         orders: ordersRes.data || [],
         recharges: rechargesRes.data || [],
-        vipClaims: !vipClaimsRes.error ? vipClaimsRes.data || [] : [],
+        vipClaims: enrichedVipClaims,
         bannedUsers: !bannedUsersRes.error ? bannedUsersRes.data || [] : [],
         userWarnings: !userWarningsRes.error ? userWarningsRes.data || [] : [],
         customerWallets: mergedWallets,
@@ -5769,7 +5971,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .from('vip_claims')
         .delete()
         .eq('id', targetId);
-      if (delErr) {
+      const delMsg = (delErr?.message || '').toLowerCase();
+      if (delErr && !delMsg.includes('does not exist') && !delMsg.includes('schema cache')) {
         return {
           statusCode: 500,
           payload: { ok: false, error: delErr.message || 'Failed to reset VIP claim' },
@@ -5811,7 +6014,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .from('vip_claims')
         .delete()
         .neq('id', '');
-      if (delErr) {
+      const delMsg = (delErr?.message || '').toLowerCase();
+      if (delErr && !delMsg.includes('does not exist') && !delMsg.includes('schema cache')) {
         return {
           statusCode: 500,
           payload: { ok: false, error: delErr.message || 'Failed to reset VIP claims' },

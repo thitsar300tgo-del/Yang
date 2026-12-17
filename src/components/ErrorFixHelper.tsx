@@ -52,20 +52,20 @@ export function GlobalErrorBanner({ onNotify }: GlobalErrorBannerProps) {
     <div
       role="alert"
       aria-live="assertive"
-      className="fixed bottom-20 sm:bottom-5 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-24px)] max-w-[420px] rounded-2xl bg-[var(--bg-surface)] border border-red-200 shadow-xl p-3.5 text-[var(--ink-main)]"
+      className="fixed bottom-20 sm:bottom-5 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-24px)] max-w-[420px] max-h-[45vh] overflow-y-auto rounded-2xl bg-[var(--bg-surface)] border border-red-200 shadow-xl p-3.5 text-[var(--ink-main)]"
     >
       <div className="flex items-start justify-between gap-2.5">
-        <div className="flex items-start gap-2.5 min-w-0">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
           <div className="w-8 h-8 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0 mt-0.5">
             <AlertCircle className="w-4 h-4" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-xs font-extrabold text-red-700 truncate">
+              <span className="text-xs font-extrabold text-red-700 truncate max-w-full leading-normal">
                 {latest.action}
               </span>
               {visibleErrors.length > 1 && (
-                <span className="text-[10px] font-bold text-red-600">
+                <span className="text-[10px] font-bold text-red-600 shrink-0">
                   +{visibleErrors.length - 1} more
                 </span>
               )}
@@ -281,7 +281,7 @@ export function AdminErrorInspector({
                 className="rounded-xl bg-white border border-red-200/80 p-2.5 space-y-1.5"
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="text-[11px] font-extrabold text-red-800 break-words">
                       {err.action}
                       {err.endpoint ? (

@@ -265,13 +265,13 @@ export function HomeView({
                   >
                     <div className="min-w-0 flex-1 space-y-1.5">
                       {card.badgeText && (
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
+                        <div className="inline-flex max-w-full items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#ddd6fe]/85 text-[#5b21b6] text-[10px] md:text-[11px] font-extrabold tracking-wide uppercase">
                           <Sparkles className="w-3 h-3 shrink-0" />
                           <span className="truncate">{card.badgeText}</span>
                         </div>
                       )}
 
-                      <HeadingTag className="text-base md:text-xl font-extrabold leading-snug text-[#2e1065] text-balance">
+                      <HeadingTag className="text-base md:text-xl font-extrabold leading-relaxed text-[#2e1065] text-balance">
                         {card.title}
                       </HeadingTag>
 
@@ -361,7 +361,7 @@ export function HomeView({
                   {activeSlide.kicker}
                 </p>
               )}
-              <h2 className="text-base md:text-xl font-bold leading-snug text-[var(--theme-banner-ink)] max-w-lg text-balance">
+              <h2 className="text-base md:text-xl font-bold leading-relaxed text-[var(--theme-banner-ink)] max-w-lg text-balance">
                 {activeSlide.title}
               </h2>
               {activeSlide.subtitle && (
