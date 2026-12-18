@@ -70,6 +70,21 @@ export function AdminAvatarManagerPanel({
     [draftAvatars],
   );
 
+  const duplicateNameCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of draftAvatars) {
+      const key = item.name.trim().toLowerCase();
+      if (!key) continue;
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    return counts;
+  }, [draftAvatars]);
+
+  const newNameDuplicate = useMemo(() => {
+    const key = newName.trim().toLowerCase();
+    return Boolean(key && (duplicateNameCounts[key] || 0) > 0);
+  }, [newName, duplicateNameCounts]);
+
   const uploadAvatarAsset = async (
     file: File,
     onSuccessUrl: (url: string) => void,
@@ -198,7 +213,20 @@ export function AdminAvatarManagerPanel({
     if (isSavingCollection) return;
     setIsSavingCollection(true);
     try {
-      const cleaned = sanitizeAvatarPresets(draftAvatars);
+      let sourceAvatars = draftAvatars;
+      if (editingId) {
+        const cleanEditName = editName.trim();
+        const cleanEditUrl = sanitizeMediaUrl(editImageUrl);
+        if (cleanEditName && cleanEditUrl) {
+          sourceAvatars = draftAvatars.map((item) =>
+            item.id === editingId
+              ? { ...item, name: cleanEditName, imageUrl: cleanEditUrl }
+              : item,
+          );
+          setEditingId(null);
+        }
+      }
+      const cleaned = sanitizeAvatarPresets(sourceAvatars);
       await onSaveCollection(cleaned);
       setDraftAvatars(cleaned);
       setHasUnsavedChanges(false);
@@ -338,6 +366,11 @@ export function AdminAvatarManagerPanel({
                     maxLength={40}
                     className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] text-xs text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
                   />
+                  {newNameDuplicate && (
+                    <p className="mt-1 text-[10px] font-bold text-amber-500">
+                      သတိ: &ldquo;{newName.trim()}&rdquo; နာမည်ဖြင့် Avatar တစ်ခု ရှိပြီးသားဖြစ်ပါသည်။ မတူညီသော နာမည်ပေးရန် အကြံပြုပါသည်။
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -427,6 +460,8 @@ export function AdminAvatarManagerPanel({
             const isEditing = editingId === avatar.id;
             const isConfirmingRemove = confirmRemoveId === avatar.id;
             const previewBroken = Boolean(failedPreviewUrls[avatar.imageUrl]);
+            const isDuplicateLabel =
+              (duplicateNameCounts[avatar.name.trim().toLowerCase()] || 0) > 1;
 
             return (
               <div
@@ -465,9 +500,14 @@ export function AdminAvatarManagerPanel({
                       </div>
 
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="text-xs font-extrabold text-[var(--ink-main)] truncate">
+                        <div className="text-xs font-extrabold text-[var(--ink-main)] leading-snug break-words whitespace-normal">
                           {avatar.name}
                         </div>
+                        {isDuplicateLabel && (
+                          <div className="inline-block px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-bold text-amber-500">
+                            Duplicate label — Edit to rename
+                          </div>
+                        )}
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
