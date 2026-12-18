@@ -1,8 +1,10 @@
 import type {
   SeasonalControlMode,
+  SeasonalDensity,
   SeasonalEffectType,
   SeasonalManagerSettings,
   SeasonalPreset,
+  SeasonalSpeed,
 } from '../types/store.js';
 import { sanitizeMediaUrl } from './crypto.js';
 
@@ -141,8 +143,11 @@ export const DEFAULT_SEASONAL_MANAGER_SETTINGS: SeasonalManagerSettings = {
   enabled: true,
   mode: 'auto_date',
   activePresetId: 'christmas',
+  showTopGarland: true,
   showAmbientOverlay: true,
-  showHeroShowcase: true,
+  showHeroShowcase: false,
+  density: 'medium',
+  speed: 'normal',
   presets: DEFAULT_SEASONAL_PRESETS.map((p) => ({ ...p })),
 };
 
@@ -238,6 +243,20 @@ export function normalizeSeasonalControlMode(raw: unknown): SeasonalControlMode 
     return raw;
   }
   return 'auto_date';
+}
+
+export function normalizeSeasonalDensity(raw: unknown): SeasonalDensity {
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return 'medium';
+}
+
+export function normalizeSeasonalSpeed(raw: unknown): SeasonalSpeed {
+  if (raw === 'slow' || raw === 'normal' || raw === 'fast') {
+    return raw;
+  }
+  return 'normal';
 }
 
 function extractFilenameHint(src?: string | null): string {
@@ -405,10 +424,8 @@ export function sanitizeSeasonalPresets(raw?: unknown): SeasonalPreset[] {
               ? obj.name.trim()
               : builtInBase.name,
           subtitle,
-          effectType:
-            obj.effectType !== undefined
-              ? normalizeSeasonalEffectType(obj.effectType)
-              : builtInBase.effectType,
+          // Keep built-in occasion presets locked to their own dedicated effect
+          effectType: builtInBase.effectType,
           imageUrl,
           enabled,
           isBuiltIn: true,
@@ -456,10 +473,14 @@ export function resolveSeasonalManagerSettings(
   const presets = sanitizeSeasonalPresets(obj.presets);
   const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : true;
   const mode = normalizeSeasonalControlMode(obj.mode);
+  const showTopGarland =
+    typeof obj.showTopGarland === 'boolean' ? obj.showTopGarland : true;
   const showAmbientOverlay =
     typeof obj.showAmbientOverlay === 'boolean' ? obj.showAmbientOverlay : true;
   const showHeroShowcase =
-    typeof obj.showHeroShowcase === 'boolean' ? obj.showHeroShowcase : true;
+    typeof obj.showHeroShowcase === 'boolean' ? obj.showHeroShowcase : false;
+  const density = normalizeSeasonalDensity(obj.density);
+  const speed = normalizeSeasonalSpeed(obj.speed);
 
   const requestedActiveId =
     typeof obj.activePresetId === 'string' ? obj.activePresetId.trim() : '';
@@ -471,8 +492,11 @@ export function resolveSeasonalManagerSettings(
     enabled,
     mode,
     activePresetId,
+    showTopGarland,
     showAmbientOverlay,
     showHeroShowcase,
+    density,
+    speed,
     presets,
   };
 }
@@ -483,6 +507,11 @@ export interface ActiveSeasonalResolution {
   effectType: SeasonalEffectType;
   activePreset: SeasonalPreset | null;
   autoDateInfo: DateSeasonInfo;
+  showTopGarland: boolean;
+  showAmbientOverlay: boolean;
+  showHeroShowcase: boolean;
+  density: SeasonalDensity;
+  speed: SeasonalSpeed;
 }
 
 export function resolveActiveSeasonalPresentation(
@@ -492,13 +521,22 @@ export function resolveActiveSeasonalPresentation(
   const settings = resolveSeasonalManagerSettings(rawSettings);
   const autoDateInfo = detectSeasonByDate(dateInput);
 
+  const baseMeta = {
+    mode: settings.mode,
+    autoDateInfo,
+    showTopGarland: settings.showTopGarland,
+    showAmbientOverlay: settings.showAmbientOverlay,
+    showHeroShowcase: settings.showHeroShowcase,
+    density: settings.density,
+    speed: settings.speed,
+  };
+
   if (!settings.enabled || settings.mode === 'off') {
     return {
+      ...baseMeta,
       isActive: false,
-      mode: settings.mode,
       effectType: 'none',
       activePreset: null,
-      autoDateInfo,
     };
   }
 
@@ -512,31 +550,31 @@ export function resolveActiveSeasonalPresentation(
 
     if (!manualPreset) {
       return {
+        ...baseMeta,
         isActive: false,
-        mode: settings.mode,
         effectType: 'none',
         activePreset: null,
-        autoDateInfo,
       };
     }
 
     return {
-      isActive: Boolean(manualPreset.imageUrl || manualPreset.effectType !== 'none'),
-      mode: settings.mode,
+      ...baseMeta,
+      isActive: Boolean(
+        manualPreset.effectType !== 'none' ||
+          (settings.showHeroShowcase && manualPreset.imageUrl),
+      ),
       effectType: manualPreset.effectType,
       activePreset: manualPreset,
-      autoDateInfo,
     };
   }
 
   // auto_date mode
   if (autoDateInfo.season === 'none') {
     return {
+      ...baseMeta,
       isActive: false,
-      mode: settings.mode,
       effectType: 'none',
       activePreset: null,
-      autoDateInfo,
     };
   }
 
@@ -549,19 +587,20 @@ export function resolveActiveSeasonalPresentation(
 
   if (!matchedPreset) {
     return {
+      ...baseMeta,
       isActive: false,
-      mode: settings.mode,
       effectType: 'none',
       activePreset: null,
-      autoDateInfo,
     };
   }
 
   return {
-    isActive: Boolean(matchedPreset.imageUrl || matchedPreset.effectType !== 'none'),
-    mode: settings.mode,
+    ...baseMeta,
+    isActive: Boolean(
+      matchedPreset.effectType !== 'none' ||
+        (settings.showHeroShowcase && matchedPreset.imageUrl),
+    ),
     effectType: matchedPreset.effectType,
     activePreset: matchedPreset,
-    autoDateInfo,
   };
 }

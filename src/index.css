@@ -396,6 +396,22 @@ body {
   box-shadow: var(--theme-card-shadow);
 }
 
+/* Top-Edge Hanging Garland & String Lights (Pointer-Events-None, GPU-Composited) */
+.yy-garland-sway {
+  transform-origin: top center;
+  will-change: transform;
+  animation: yyGarlandSway var(--yy-sway-duration, 4.4s) ease-in-out infinite;
+}
+
+@keyframes yyGarlandSway {
+  0%, 100% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(3deg);
+  }
+}
+
 @keyframes yySeasonalCardEnter {
   0% {
     opacity: 0;

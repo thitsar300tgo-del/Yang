@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { SeasonalDensity, SeasonalSpeed } from '../types/store';
 import {
   detectBannerSeason,
   type BannerSeason,
@@ -13,6 +14,8 @@ interface SeasonalBannerOverlayProps {
   textHints?: Array<string | null | undefined>;
   compact?: boolean;
   scope?: 'banner' | 'viewport';
+  density?: SeasonalDensity;
+  speed?: SeasonalSpeed;
   className?: string;
 }
 
@@ -110,29 +113,37 @@ interface SparkleSpec {
 }
 
 const THINGYAN_PETALS: PetalSpec[] = [
-  { left: '8%', size: 9, delay: '0s', duration: '7.4s', drift: '18px', rot: '110deg', opacity: 0.72 },
-  { left: '22%', size: 7, delay: '-2.1s', duration: '8.6s', drift: '-14px', rot: '-85deg', opacity: 0.6 },
-  { left: '38%', size: 8, delay: '-4.2s', duration: '7.9s', drift: '16px', rot: '140deg', opacity: 0.68 },
-  { left: '54%', size: 10, delay: '-1.3s', duration: '9.1s', drift: '-18px', rot: '95deg', opacity: 0.64 },
-  { left: '71%', size: 7, delay: '-5.4s', duration: '8.2s', drift: '14px', rot: '-120deg', opacity: 0.6 },
-  { left: '86%', size: 9, delay: '-3.0s', duration: '7.6s', drift: '-15px', rot: '130deg', opacity: 0.68 },
-  { left: '94%', size: 7, delay: '-6.1s', duration: '8.9s', drift: '-10px', rot: '75deg', opacity: 0.54 },
+  { left: '6%', size: 9, delay: '0s', duration: '7.4s', drift: '18px', rot: '110deg', opacity: 0.74 },
+  { left: '19%', size: 7, delay: '-2.1s', duration: '8.6s', drift: '-14px', rot: '-85deg', opacity: 0.62 },
+  { left: '34%', size: 8, delay: '-4.2s', duration: '7.9s', drift: '16px', rot: '140deg', opacity: 0.7 },
+  { left: '51%', size: 10, delay: '-1.3s', duration: '9.1s', drift: '-18px', rot: '95deg', opacity: 0.66 },
+  { left: '68%', size: 7, delay: '-5.4s', duration: '8.2s', drift: '14px', rot: '-120deg', opacity: 0.62 },
+  { left: '84%', size: 9, delay: '-3.0s', duration: '7.6s', drift: '-15px', rot: '130deg', opacity: 0.7 },
+  { left: '94%', size: 7, delay: '-6.1s', duration: '8.9s', drift: '-10px', rot: '75deg', opacity: 0.56 },
+  { left: '13%', size: 8, delay: '-3.7s', duration: '8.1s', drift: '12px', rot: '105deg', opacity: 0.65 },
+  { left: '43%', size: 9, delay: '-2.7s', duration: '7.7s', drift: '-12px', rot: '-115deg', opacity: 0.68 },
+  { left: '76%', size: 8, delay: '-4.9s', duration: '8.4s', drift: '15px', rot: '135deg', opacity: 0.64 },
 ];
 
 const THINGYAN_DROPLETS: DropletSpec[] = [
-  { left: '14%', height: 10, delay: '-0.8s', duration: '3.6s', opacity: 0.5 },
-  { left: '31%', height: 8, delay: '-2.3s', duration: '4.1s', opacity: 0.42 },
-  { left: '47%', height: 11, delay: '-1.5s', duration: '3.9s', opacity: 0.48 },
-  { left: '63%', height: 9, delay: '-3.1s', duration: '4.3s', opacity: 0.4 },
-  { left: '79%', height: 10, delay: '-0.4s', duration: '3.7s', opacity: 0.5 },
-  { left: '91%', height: 8, delay: '-2.7s', duration: '4.2s', opacity: 0.38 },
+  { left: '11%', height: 10, delay: '-0.8s', duration: '3.6s', opacity: 0.52 },
+  { left: '28%', height: 8, delay: '-2.3s', duration: '4.1s', opacity: 0.44 },
+  { left: '45%', height: 11, delay: '-1.5s', duration: '3.9s', opacity: 0.5 },
+  { left: '62%', height: 9, delay: '-3.1s', duration: '4.3s', opacity: 0.42 },
+  { left: '78%', height: 10, delay: '-0.4s', duration: '3.7s', opacity: 0.52 },
+  { left: '91%', height: 8, delay: '-2.7s', duration: '4.2s', opacity: 0.4 },
+  { left: '21%', height: 9, delay: '-1.9s', duration: '3.8s', opacity: 0.46 },
+  { left: '54%', height: 11, delay: '-2.9s', duration: '4.0s', opacity: 0.48 },
+  { left: '85%', height: 9, delay: '-1.2s', duration: '3.5s', opacity: 0.45 },
 ];
 
 const THINGYAN_SPLASHES: SplashSpec[] = [
-  { left: '16%', top: '76%', size: 18, delay: '-0.5s', duration: '3.4s', opacity: 0.54 },
-  { left: '44%', top: '82%', size: 22, delay: '-1.9s', duration: '4.0s', opacity: 0.46 },
-  { left: '76%', top: '74%', size: 16, delay: '-1.1s', duration: '3.7s', opacity: 0.52 },
-  { left: '88%', top: '60%', size: 14, delay: '-2.6s', duration: '4.2s', opacity: 0.42 },
+  { left: '15%', top: '76%', size: 18, delay: '-0.5s', duration: '3.4s', opacity: 0.56 },
+  { left: '43%', top: '82%', size: 22, delay: '-1.9s', duration: '4.0s', opacity: 0.48 },
+  { left: '75%', top: '74%', size: 16, delay: '-1.1s', duration: '3.7s', opacity: 0.54 },
+  { left: '88%', top: '60%', size: 14, delay: '-2.6s', duration: '4.2s', opacity: 0.44 },
+  { left: '29%', top: '66%', size: 17, delay: '-2.2s', duration: '3.8s', opacity: 0.5 },
+  { left: '61%', top: '70%', size: 19, delay: '-0.9s', duration: '3.6s', opacity: 0.5 },
 ];
 
 const CHRISTMAS_SNOW: SnowSpec[] = [
@@ -145,6 +156,10 @@ const CHRISTMAS_SNOW: SnowSpec[] = [
   { left: '72%', size: 5, delay: '-0.9s', duration: '8.0s', drift: '11px', opacity: 0.72 },
   { left: '83%', size: 3.5, delay: '-4.4s', duration: '9.4s', drift: '-9px', opacity: 0.6 },
   { left: '93%', size: 4, delay: '-2.9s', duration: '8.8s', drift: '-12px', opacity: 0.64 },
+  { left: '21%', size: 4, delay: '-4.0s', duration: '8.7s', drift: '9px', opacity: 0.62 },
+  { left: '43%', size: 3.5, delay: '-1.1s', duration: '9.0s', drift: '-11px', opacity: 0.58 },
+  { left: '66%', size: 4.5, delay: '-3.6s', duration: '8.3s', drift: '13px', opacity: 0.66 },
+  { left: '88%', size: 3.5, delay: '-5.5s', duration: '9.3s', drift: '-10px', opacity: 0.56 },
 ];
 
 const CHRISTMAS_FAIRY_LIGHTS: FairyBulbSpec[] = [
@@ -162,37 +177,49 @@ const CHRISTMAS_STARS: SparkleSpec[] = [
   { left: '41%', top: '34%', size: 8, delay: '-2.1s', duration: '4.4s', color: '#E0F2FE', kind: 'star' },
   { left: '68%', top: '24%', size: 10, delay: '-1.2s', duration: '4.0s', color: '#FEF3C7', kind: 'star' },
   { left: '86%', top: '42%', size: 8, delay: '-2.8s', duration: '4.6s', color: '#E0F2FE', kind: 'star' },
+  { left: '27%', top: '58%', size: 8, delay: '-1.7s', duration: '4.1s', color: '#FEF3C7', kind: 'star' },
+  { left: '55%', top: '66%', size: 9, delay: '-0.8s', duration: '3.9s', color: '#E0F2FE', kind: 'star' },
 ];
 
 const THADINGYUT_LANTERNS: LanternSpec[] = [
-  { left: '10%', width: 12, height: 15, delay: '0s', duration: '8.6s', drift: '14px', opacity: 0.8 },
-  { left: '25%', width: 9, height: 12, delay: '-3.1s', duration: '9.8s', drift: '-10px', opacity: 0.68 },
-  { left: '43%', width: 13, height: 16, delay: '-1.7s', duration: '8.9s', drift: '12px', opacity: 0.82 },
-  { left: '62%', width: 10, height: 13, delay: '-5.2s', duration: '10.2s', drift: '-14px', opacity: 0.72 },
-  { left: '78%', width: 12, height: 15, delay: '-2.4s', duration: '9.1s', drift: '10px', opacity: 0.78 },
-  { left: '91%', width: 9, height: 11, delay: '-4.4s', duration: '9.6s', drift: '-9px', opacity: 0.64 },
+  { left: '9%', width: 12, height: 15, delay: '0s', duration: '8.6s', drift: '14px', opacity: 0.82 },
+  { left: '24%', width: 9, height: 12, delay: '-3.1s', duration: '9.8s', drift: '-10px', opacity: 0.7 },
+  { left: '42%', width: 13, height: 16, delay: '-1.7s', duration: '8.9s', drift: '12px', opacity: 0.84 },
+  { left: '61%', width: 10, height: 13, delay: '-5.2s', duration: '10.2s', drift: '-14px', opacity: 0.74 },
+  { left: '77%', width: 12, height: 15, delay: '-2.4s', duration: '9.1s', drift: '10px', opacity: 0.8 },
+  { left: '91%', width: 9, height: 11, delay: '-4.4s', duration: '9.6s', drift: '-9px', opacity: 0.66 },
+  { left: '16%', width: 10, height: 13, delay: '-6.0s', duration: '9.4s', drift: '11px', opacity: 0.72 },
+  { left: '52%', width: 11, height: 14, delay: '-3.9s', duration: '8.8s', drift: '-12px', opacity: 0.76 },
+  { left: '84%', width: 10, height: 13, delay: '-1.1s', duration: '9.3s', drift: '9px', opacity: 0.74 },
 ];
 
 const THADINGYUT_CANDLES: CandleGlowSpec[] = [
-  { left: '18%', top: '78%', size: 32, delay: '0s', duration: '3.8s' },
-  { left: '49%', top: '84%', size: 38, delay: '-1.5s', duration: '4.3s' },
-  { left: '82%', top: '76%', size: 30, delay: '-2.4s', duration: '3.9s' },
+  { left: '16%', top: '78%', size: 32, delay: '0s', duration: '3.8s' },
+  { left: '48%', top: '84%', size: 38, delay: '-1.5s', duration: '4.3s' },
+  { left: '81%', top: '76%', size: 30, delay: '-2.4s', duration: '3.9s' },
+  { left: '32%', top: '62%', size: 28, delay: '-0.9s', duration: '4.1s' },
+  { left: '67%', top: '68%', size: 34, delay: '-2.0s', duration: '4.0s' },
 ];
 
 const NEWYEAR_CONFETTI: ConfettiSpec[] = [
-  { left: '9%', width: 5, height: 8, color: '#FDE68A', delay: '0s', duration: '7.2s', drift: '16px', rot: '160deg', opacity: 0.78 },
-  { left: '21%', width: 4, height: 7, color: '#C7D2FE', delay: '-2.2s', duration: '8.1s', drift: '-14px', rot: '-140deg', opacity: 0.72 },
-  { left: '36%', width: 5, height: 8, color: '#FBCFE8', delay: '-4.1s', duration: '7.6s', drift: '14px', rot: '190deg', opacity: 0.74 },
-  { left: '52%', width: 4, height: 8, color: '#FDE68A', delay: '-1.1s', duration: '8.4s', drift: '-16px', rot: '145deg', opacity: 0.76 },
-  { left: '67%', width: 5, height: 7, color: '#BAE6FD', delay: '-3.4s', duration: '7.8s', drift: '12px', rot: '-170deg', opacity: 0.72 },
-  { left: '82%', width: 4, height: 8, color: '#FDE68A', delay: '-5.0s', duration: '7.4s', drift: '-12px', rot: '155deg', opacity: 0.78 },
-  { left: '93%', width: 5, height: 7, color: '#DDD6FE', delay: '-2.6s', duration: '8.6s', drift: '-10px', rot: '-130deg', opacity: 0.68 },
+  { left: '8%', width: 5, height: 8, color: '#FDE68A', delay: '0s', duration: '7.2s', drift: '16px', rot: '160deg', opacity: 0.8 },
+  { left: '20%', width: 4, height: 7, color: '#C7D2FE', delay: '-2.2s', duration: '8.1s', drift: '-14px', rot: '-140deg', opacity: 0.74 },
+  { left: '35%', width: 5, height: 8, color: '#FBCFE8', delay: '-4.1s', duration: '7.6s', drift: '14px', rot: '190deg', opacity: 0.76 },
+  { left: '51%', width: 4, height: 8, color: '#FDE68A', delay: '-1.1s', duration: '8.4s', drift: '-16px', rot: '145deg', opacity: 0.78 },
+  { left: '66%', width: 5, height: 7, color: '#BAE6FD', delay: '-3.4s', duration: '7.8s', drift: '12px', rot: '-170deg', opacity: 0.74 },
+  { left: '81%', width: 4, height: 8, color: '#FDE68A', delay: '-5.0s', duration: '7.4s', drift: '-12px', rot: '155deg', opacity: 0.8 },
+  { left: '93%', width: 5, height: 7, color: '#DDD6FE', delay: '-2.6s', duration: '8.6s', drift: '-10px', rot: '-130deg', opacity: 0.7 },
+  { left: '14%', width: 4, height: 7, color: '#FDE68A', delay: '-3.8s', duration: '7.9s', drift: '13px', rot: '175deg', opacity: 0.74 },
+  { left: '43%', width: 5, height: 8, color: '#BAE6FD', delay: '-1.6s', duration: '7.5s', drift: '-15px', rot: '-165deg', opacity: 0.74 },
+  { left: '73%', width: 4, height: 8, color: '#FBCFE8', delay: '-4.5s', duration: '8.0s', drift: '11px', rot: '150deg', opacity: 0.76 },
 ];
 
 const NEWYEAR_BURSTS: BurstSpec[] = [
-  { left: '19%', top: '26%', size: 28, delay: '-0.4s', duration: '3.6s', opacity: 0.52 },
-  { left: '64%', top: '22%', size: 32, delay: '-2.0s', duration: '4.1s', opacity: 0.55 },
-  { left: '84%', top: '58%', size: 26, delay: '-1.2s', duration: '3.8s', opacity: 0.48 },
+  { left: '19%', top: '26%', size: 28, delay: '-0.4s', duration: '3.6s', opacity: 0.56 },
+  { left: '64%', top: '22%', size: 32, delay: '-2.0s', duration: '4.1s', opacity: 0.58 },
+  { left: '84%', top: '58%', size: 26, delay: '-1.2s', duration: '3.8s', opacity: 0.5 },
+  { left: '37%', top: '62%', size: 30, delay: '-2.7s', duration: '3.9s', opacity: 0.52 },
+  { left: '78%', top: '28%', size: 28, delay: '-0.9s', duration: '4.0s', opacity: 0.52 },
 ];
 
 const NEWYEAR_SPARKLES: SparkleSpec[] = [
@@ -204,12 +231,25 @@ const NEWYEAR_SPARKLES: SparkleSpec[] = [
   { left: '74%', top: '58%', size: 7, delay: '-1.9s', duration: '4.6s', color: '#E0E7FF', kind: 'mote' },
   { left: '84%', top: '20%', size: 10, delay: '-0.5s', duration: '3.9s', color: '#FEF3C7', kind: 'star' },
   { left: '92%', top: '66%', size: 8, delay: '-2.2s', duration: '4.7s', color: '#FDE68A', kind: 'star' },
+  { left: '17%', top: '44%', size: 9, delay: '-2.9s', duration: '4.3s', color: '#FDE68A', kind: 'star' },
+  { left: '69%', top: '40%', size: 10, delay: '-1.1s', duration: '4.1s', color: '#FEF3C7', kind: 'star' },
 ];
 
+function pickByDensity<T>(
+  list: T[],
+  density: SeasonalDensity,
+  compact: boolean,
+): T[] {
+  const ratio =
+    density === 'low' ? (compact ? 0.4 : 0.45) : density === 'high' ? 1 : compact ? 0.55 : 0.72;
+  const count = Math.max(1, Math.round(list.length * ratio));
+  return list.slice(0, count);
+}
+
 /**
- * Lightweight, non-intrusive seasonal overlay layer for banners, custom showcase cards,
- * and optional storefront ambient presentation. Renders one isolated occasion at a time
- * and enforces pointer-events: none across all decorative elements.
+ * Lightweight, non-intrusive seasonal overlay layer for banners, optional custom showcase cards,
+ * and storefront background particles. Supports Density (Low/Med/High) and Speed (Slow/Normal/Fast),
+ * renders one isolated occasion at a time, and enforces pointer-events: none everywhere.
  */
 export function SeasonalBannerOverlay({
   explicitSeason,
@@ -219,6 +259,8 @@ export function SeasonalBannerOverlay({
   textHints,
   compact = false,
   scope = 'banner',
+  density = 'medium',
+  speed = 'normal',
   className = '',
 }: SeasonalBannerOverlayProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -229,7 +271,7 @@ export function SeasonalBannerOverlay({
   }>({});
 
   useEffect(() => {
-    if (scope === 'viewport') return;
+    if (scope === 'viewport' || (explicitSeason && explicitSeason !== 'auto')) return;
     const parent = hostRef.current?.parentElement;
     if (!parent) return;
     const parentAttr =
@@ -249,33 +291,37 @@ export function SeasonalBannerOverlay({
     );
   }, [explicitSeason, dataSeason, src, alt, scope]);
 
-  const season: BannerSeason = useMemo(
-    () =>
-      detectBannerSeason({
-        explicitSeason,
-        dataSeason: dataSeason ?? domDetected.attrSeason,
-        src: src ?? domDetected.imgSrc,
-        alt: alt ?? domDetected.imgAlt,
-        textHints,
-      }),
-    [explicitSeason, dataSeason, domDetected, src, alt, textHints],
-  );
+  const season: BannerSeason = useMemo(() => {
+    if (explicitSeason && explicitSeason !== 'auto') {
+      return detectBannerSeason({ explicitSeason });
+    }
+    return detectBannerSeason({
+      explicitSeason,
+      dataSeason: dataSeason ?? domDetected.attrSeason,
+      src: src ?? domDetected.imgSrc,
+      alt: alt ?? domDetected.imgAlt,
+      textHints,
+    });
+  }, [explicitSeason, dataSeason, domDetected, src, alt, textHints]);
 
-  const petals = compact ? THINGYAN_PETALS.slice(0, 4) : THINGYAN_PETALS;
-  const droplets = compact ? THINGYAN_DROPLETS.slice(0, 3) : THINGYAN_DROPLETS;
-  const splashes = compact ? THINGYAN_SPLASHES.slice(0, 2) : THINGYAN_SPLASHES;
-  const snowflakes = compact ? CHRISTMAS_SNOW.slice(0, 5) : CHRISTMAS_SNOW;
+  const petals = pickByDensity(THINGYAN_PETALS, density, compact);
+  const droplets = pickByDensity(THINGYAN_DROPLETS, density, compact);
+  const splashes = pickByDensity(THINGYAN_SPLASHES, density, compact);
+  const snowflakes = pickByDensity(CHRISTMAS_SNOW, density, compact);
   const fairyLights = compact
     ? CHRISTMAS_FAIRY_LIGHTS.filter((_, i) => i % 2 === 0)
     : CHRISTMAS_FAIRY_LIGHTS;
-  const christmasStars = compact ? CHRISTMAS_STARS.slice(0, 2) : CHRISTMAS_STARS;
-  const lanterns = compact ? THADINGYUT_LANTERNS.slice(0, 4) : THADINGYUT_LANTERNS;
-  const candles = compact ? THADINGYUT_CANDLES.slice(0, 2) : THADINGYUT_CANDLES;
-  const confetti = compact ? NEWYEAR_CONFETTI.slice(0, 4) : NEWYEAR_CONFETTI;
-  const bursts = compact ? NEWYEAR_BURSTS.slice(0, 2) : NEWYEAR_BURSTS;
-  const sparkles = compact ? NEWYEAR_SPARKLES.slice(0, 5) : NEWYEAR_SPARKLES;
+  const christmasStars = pickByDensity(CHRISTMAS_STARS, density, compact);
+  const lanterns = pickByDensity(THADINGYUT_LANTERNS, density, compact);
+  const candles = pickByDensity(THADINGYUT_CANDLES, density, compact);
+  const confetti = pickByDensity(NEWYEAR_CONFETTI, density, compact);
+  const bursts = pickByDensity(NEWYEAR_BURSTS, density, compact);
+  const sparkles = pickByDensity(NEWYEAR_SPARKLES, density, compact);
 
-  const durationScale = scope === 'viewport' ? 1.55 : 1;
+  const scopeScale = scope === 'viewport' ? 1.55 : 1;
+  const speedScale = speed === 'slow' ? 1.45 : speed === 'fast' ? 0.65 : 1;
+  const scaleDuration = (raw: string, applyScope = true) =>
+    `${(parseFloat(raw) * (applyScope ? scopeScale : 1) * speedScale).toFixed(1)}s`;
 
   if (season === 'none') {
     return null;
@@ -303,7 +349,7 @@ export function SeasonalBannerOverlay({
                   width: `${petal.size}px`,
                   height: `${Math.round(petal.size * 0.72)}px`,
                   animationDelay: petal.delay,
-                  animationDuration: `${(parseFloat(petal.duration) * durationScale).toFixed(1)}s`,
+                  animationDuration: scaleDuration(petal.duration),
                   '--yy-drift': petal.drift,
                   '--yy-rot': petal.rot,
                   '--yy-op': petal.opacity,
@@ -320,7 +366,7 @@ export function SeasonalBannerOverlay({
                   left: drop.left,
                   height: `${drop.height}px`,
                   animationDelay: drop.delay,
-                  animationDuration: `${(parseFloat(drop.duration) * durationScale).toFixed(1)}s`,
+                  animationDuration: scaleDuration(drop.duration),
                   '--yy-op': drop.opacity,
                 } as React.CSSProperties
               }
@@ -337,7 +383,7 @@ export function SeasonalBannerOverlay({
                   width: `${sp.size}px`,
                   height: `${Math.round(sp.size * 0.55)}px`,
                   animationDelay: sp.delay,
-                  animationDuration: sp.duration,
+                  animationDuration: scaleDuration(sp.duration, false),
                   '--yy-op': sp.opacity,
                 } as React.CSSProperties
               }
@@ -374,7 +420,7 @@ export function SeasonalBannerOverlay({
                       backgroundColor: bulb.color,
                       boxShadow: `0 0 8px 1px ${bulb.color}80`,
                       animationDelay: bulb.delay,
-                      animationDuration: bulb.duration,
+                      animationDuration: scaleDuration(bulb.duration, false),
                     } as React.CSSProperties
                   }
                 />
@@ -394,7 +440,7 @@ export function SeasonalBannerOverlay({
                   height: `${st.size}px`,
                   color: st.color,
                   animationDelay: st.delay,
-                  animationDuration: st.duration,
+                  animationDuration: scaleDuration(st.duration, false),
                 } as React.CSSProperties
               }
             >
@@ -414,7 +460,7 @@ export function SeasonalBannerOverlay({
                   width: `${flake.size}px`,
                   height: `${flake.size}px`,
                   animationDelay: flake.delay,
-                  animationDuration: `${(parseFloat(flake.duration) * durationScale).toFixed(1)}s`,
+                  animationDuration: scaleDuration(flake.duration),
                   '--yy-drift': flake.drift,
                   '--yy-op': flake.opacity,
                 } as React.CSSProperties
@@ -438,7 +484,7 @@ export function SeasonalBannerOverlay({
                   width: `${candle.size}px`,
                   height: `${candle.size}px`,
                   animationDelay: candle.delay,
-                  animationDuration: candle.duration,
+                  animationDuration: scaleDuration(candle.duration, false),
                 } as React.CSSProperties
               }
             />
@@ -453,7 +499,7 @@ export function SeasonalBannerOverlay({
                   width: `${lantern.width}px`,
                   height: `${lantern.height}px`,
                   animationDelay: lantern.delay,
-                  animationDuration: `${(parseFloat(lantern.duration) * durationScale).toFixed(1)}s`,
+                  animationDuration: scaleDuration(lantern.duration),
                   '--yy-drift': lantern.drift,
                   '--yy-op': lantern.opacity,
                 } as React.CSSProperties
@@ -479,7 +525,7 @@ export function SeasonalBannerOverlay({
                   width: `${burst.size}px`,
                   height: `${burst.size}px`,
                   animationDelay: burst.delay,
-                  animationDuration: burst.duration,
+                  animationDuration: scaleDuration(burst.duration, false),
                   '--yy-op': burst.opacity,
                 } as React.CSSProperties
               }
@@ -496,7 +542,7 @@ export function SeasonalBannerOverlay({
                   height: `${piece.height}px`,
                   backgroundColor: piece.color,
                   animationDelay: piece.delay,
-                  animationDuration: `${(parseFloat(piece.duration) * durationScale).toFixed(1)}s`,
+                  animationDuration: scaleDuration(piece.duration),
                   '--yy-drift': piece.drift,
                   '--yy-rot': piece.rot,
                   '--yy-op': piece.opacity,
@@ -518,7 +564,7 @@ export function SeasonalBannerOverlay({
                     height: `${sp.size}px`,
                     color: sp.color,
                     animationDelay: sp.delay,
-                    animationDuration: sp.duration,
+                    animationDuration: scaleDuration(sp.duration, false),
                   } as React.CSSProperties
                 }
               >
@@ -539,7 +585,7 @@ export function SeasonalBannerOverlay({
                     height: `${sp.size}px`,
                     backgroundColor: sp.color,
                     animationDelay: sp.delay,
-                    animationDuration: sp.duration,
+                    animationDuration: scaleDuration(sp.duration, false),
                   } as React.CSSProperties
                 }
               />

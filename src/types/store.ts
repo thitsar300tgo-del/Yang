@@ -128,6 +128,10 @@ export type SeasonalEffectType =
 
 export type SeasonalControlMode = 'auto_date' | 'manual' | 'off';
 
+export type SeasonalDensity = 'low' | 'medium' | 'high';
+
+export type SeasonalSpeed = 'slow' | 'normal' | 'fast';
+
 export interface SeasonalPreset {
   id: string;
   name: string;
@@ -143,8 +147,11 @@ export interface SeasonalManagerSettings {
   enabled: boolean;
   mode: SeasonalControlMode;
   activePresetId: string;
+  showTopGarland: boolean;
   showAmbientOverlay: boolean;
   showHeroShowcase: boolean;
+  density: SeasonalDensity;
+  speed: SeasonalSpeed;
   presets: SeasonalPreset[];
 }
 
