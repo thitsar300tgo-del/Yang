@@ -402,6 +402,7 @@ export default function App() {
             vipSummary={store.vipSummary}
             onClaimVipBonus={store.claimVipBonus}
             onChangePassword={store.changePassword}
+            onUpdateAvatar={store.updateCustomerAvatar}
             onOpenAuth={() => setAuthModalOpen(true)}
             onLogout={store.logoutUser}
             onNavigateTab={handleNavigateTab}
@@ -493,6 +494,7 @@ export default function App() {
         onProcessOrder={store.processOrder}
         onRejectOrder={store.rejectOrder}
         onUpdateShopSettings={store.updateShopSettings}
+        onSaveAvatarPresets={store.saveAvatarPresets}
         onUpdateAdminPin={store.updateAdminPin}
         onUpdateGame={store.updateGame}
         onAddGameSlot={store.addGameSlot}

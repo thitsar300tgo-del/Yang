@@ -20,6 +20,7 @@ import {
   performAdminCloudAction,
   playCloudSpinWheel,
   removeLocalDirectoryEntry,
+  saveCustomerAvatarToCloud,
   syncShopSettingsToCloud,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
@@ -30,6 +31,7 @@ import {
   upsertRechargeInboxMessage,
 } from '../utils/inboxMessages';
 import type {
+  AvatarPreset,
   BannedUserRecord,
   CustomerWalletRecord,
   GameInputMode,
@@ -94,6 +96,7 @@ import {
   DEFAULT_SEASONAL_MANAGER_SETTINGS,
   resolveSeasonalManagerSettings,
 } from '../utils/seasonalOverlay';
+import { sanitizeAvatarPresets } from '../utils/avatars';
 import {
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
@@ -143,6 +146,7 @@ const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   mainBanner: DEFAULT_MAIN_BANNER,
   newsEvents: resolveNewsEvents(),
   seasonalManager: DEFAULT_SEASONAL_MANAGER_SETTINGS,
+  avatarPresets: [],
 };
 
 function readArrayStorage<T>(key: string, fallback: T[]): T[] {
@@ -374,6 +378,12 @@ export function useStoreState() {
       email: String(stored.email),
       verifiedAt: stored.verifiedAt || new Date().toISOString(),
       lastLoginAt: stored.lastLoginAt,
+      ...(typeof stored.avatarId === 'string' && stored.avatarId.trim()
+        ? { avatarId: stored.avatarId.trim() }
+        : {}),
+      ...(sanitizeMediaUrl(stored.avatarUrl)
+        ? { avatarUrl: sanitizeMediaUrl(stored.avatarUrl) }
+        : {}),
     };
   });
   const [walletBalance, setWalletBalance] = useState<number>(() =>
@@ -422,6 +432,7 @@ export function useStoreState() {
       vipLevels: resolveVipTiers(stored.vipLevels),
       spinWheel: resolveSpinWheelSettings(stored.spinWheel),
       seasonalManager: resolveSeasonalManagerSettings(stored.seasonalManager),
+      avatarPresets: sanitizeAvatarPresets(stored.avatarPresets),
     };
   });
   const [games, setGames] = useState<GameItem[]>(() =>
@@ -539,6 +550,7 @@ export function useStoreState() {
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
   const inFlightAdminRefreshRef = useRef<Promise<boolean> | null>(null);
+  const lastAvatarLocalWriteRef = useRef<number>(0);
 
   // Migrate any legacy plain-text Admin PIN into PBKDF2 hash and remove legacy key
   useEffect(() => {
@@ -692,6 +704,10 @@ export function useStoreState() {
                 snapshot.shopSettings?.seasonalManager !== undefined
                   ? resolveSeasonalManagerSettings(snapshot.shopSettings.seasonalManager)
                   : resolveSeasonalManagerSettings(prev.seasonalManager),
+              avatarPresets:
+                snapshot.shopSettings?.avatarPresets !== undefined
+                  ? sanitizeAvatarPresets(snapshot.shopSettings.avatarPresets)
+                  : sanitizeAvatarPresets(prev.avatarPresets),
             }));
           }
           if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));
@@ -705,6 +721,37 @@ export function useStoreState() {
           const activeUserId = latestRef.current.user?.userId || null;
           if (expectedUserId !== activeUserId) {
             return true;
+          }
+
+          if (
+            targetUser &&
+            snapshot.hasAuthenticatedSession &&
+            snapshot.userAvatar &&
+            Date.now() - lastAvatarLocalWriteRef.current > 4000
+          ) {
+            const cloudAvatarId = snapshot.userAvatar.avatarId;
+            const cloudAvatarUrl = snapshot.userAvatar.avatarUrl;
+            setUser((prev) => {
+              if (!prev || prev.userId !== targetUser.userId) return prev;
+              if (
+                prev.avatarId === cloudAvatarId &&
+                prev.avatarUrl === cloudAvatarUrl
+              ) {
+                return prev;
+              }
+              const nextUser: UserAccount = { ...prev };
+              if (cloudAvatarId) {
+                nextUser.avatarId = cloudAvatarId;
+              } else {
+                delete nextUser.avatarId;
+              }
+              if (cloudAvatarUrl) {
+                nextUser.avatarUrl = cloudAvatarUrl;
+              } else {
+                delete nextUser.avatarUrl;
+              }
+              return nextUser;
+            });
           }
 
           const nextWarnings = Array.isArray(snapshot.warnings)
@@ -1929,6 +1976,29 @@ export function useStoreState() {
     },
     [pushSettingsSnapshotToCloud],
   );
+
+  const saveAvatarPresets = useCallback(async (presets: AvatarPreset[]): Promise<void> => {
+    const cleanPresets = sanitizeAvatarPresets(presets);
+    const nextShopSettings: ShopSettings = {
+      ...latestRef.current.shopSettings,
+      avatarPresets: cleanPresets,
+    };
+    latestRef.current.shopSettings = nextShopSettings;
+    setShopSettings((prev) => ({
+      ...prev,
+      avatarPresets: cleanPresets,
+    }));
+    writeStorage(STORAGE_KEYS.shopSettings, nextShopSettings);
+
+    if (isSupabaseConfigured) {
+      await syncShopSettingsToCloud({
+        shopSettings: nextShopSettings,
+        games: latestRef.current.games,
+        paymentAccounts: latestRef.current.paymentAccounts,
+        promoSlides: latestRef.current.promoSlides,
+      });
+    }
+  }, []);
 
   const verifyAdminPin = useCallback(
     async (candidatePin: string): Promise<boolean> => {
@@ -3641,6 +3711,40 @@ export function useStoreState() {
     [],
   );
 
+  const updateCustomerAvatar = useCallback(
+    async (params: {
+      avatarId?: string | null;
+      avatarUrl?: string | null;
+    }): Promise<void> => {
+      const activeUser = latestRef.current.user;
+      if (!activeUser) {
+        throw new Error('Avatar ပြောင်းလဲရန် အကောင့်ဝင်ထားရန် လိုအပ်ပါသည်။');
+      }
+      const saved = await saveCustomerAvatarToCloud({
+        avatarId: params.avatarId,
+        avatarUrl: params.avatarUrl,
+      });
+      lastAvatarLocalWriteRef.current = Date.now();
+      setUser((prev) => {
+        if (!prev || prev.userId !== activeUser.userId) return prev;
+        const next: UserAccount = { ...prev };
+        if (saved.avatarId) {
+          next.avatarId = saved.avatarId;
+        } else {
+          delete next.avatarId;
+        }
+        if (saved.avatarUrl) {
+          next.avatarUrl = saved.avatarUrl;
+        } else {
+          delete next.avatarUrl;
+        }
+        latestRef.current.user = next;
+        return next;
+      });
+    },
+    [],
+  );
+
   return {
     user,
     banStatus: effectiveBanStatus,
@@ -3677,6 +3781,7 @@ export function useStoreState() {
     loginUser,
     logoutUser,
     changePassword,
+    updateCustomerAvatar,
     saveGameId,
     removeSavedGameId,
     placeOrder,
@@ -3687,6 +3792,7 @@ export function useStoreState() {
     approveRecharge,
     rejectRecharge,
     updateShopSettings,
+    saveAvatarPresets,
     updateSpinWheelSettings,
     resetSpinDailyLimits,
     playSpinWheel,

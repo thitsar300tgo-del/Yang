@@ -181,6 +181,14 @@ export interface MainBannerSettings {
   cards?: MainBannerCard[];
 }
 
+export interface AvatarPreset {
+  id: string;
+  name: string;
+  imageUrl: string;
+  isActive: boolean;
+  createdAt?: string;
+}
+
 export interface ShopSettings {
   shopName: string;
   shopTagline: string;
@@ -194,6 +202,7 @@ export interface ShopSettings {
   mainBanner?: MainBannerSettings;
   newsEvents?: NewsEventItem[];
   seasonalManager?: SeasonalManagerSettings;
+  avatarPresets?: AvatarPreset[];
 }
 
 export type GameInputMode =
@@ -387,6 +396,8 @@ export interface UserAccount {
   email: string;
   verifiedAt: string;
   lastLoginAt?: string;
+  avatarId?: string;
+  avatarUrl?: string;
 }
 
 export interface BannedUserRecord {

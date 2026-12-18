@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   Ban,
   Bookmark,
+  Camera,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -52,6 +53,8 @@ import {
   sanitizeExternalUrl,
 } from '../utils/supportContact';
 import { getVipColorPreset, type CustomerVipSummary } from '../utils/vip';
+import { resolveCustomerAvatar } from '../utils/avatars';
+import { AvatarPickerModal } from './AvatarPickerModal';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountViewProps {
@@ -72,6 +75,10 @@ interface AccountViewProps {
   onChangePassword?: (params: {
     currentPassword: string;
     newPassword: string;
+  }) => Promise<void>;
+  onUpdateAvatar?: (params: {
+    avatarId?: string | null;
+    avatarUrl?: string | null;
   }) => Promise<void>;
   onOpenAuth: () => void;
   onLogout: () => void;
@@ -95,6 +102,7 @@ export function AccountView({
   shopSettings,
   onClaimVipBonus,
   onChangePassword,
+  onUpdateAvatar,
   onOpenAuth,
   onLogout,
   onNavigateTab,
@@ -114,6 +122,14 @@ export function AccountView({
   const [isChangingPwd, setIsChangingPwd] = useState(false);
   const [pwdError, setPwdError] = useState('');
   const [pwdSuccess, setPwdSuccess] = useState('');
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
+  const [avatarImgFailed, setAvatarImgFailed] = useState(false);
+
+  const resolvedAvatar = resolveCustomerAvatar(user, shopSettings?.avatarPresets);
+
+  useEffect(() => {
+    setAvatarImgFailed(false);
+  }, [resolvedAvatar.imageUrl]);
 
   const savedEntries = Object.values(savedIds || {});
   const safeGames = Array.isArray(games) ? games : [];
@@ -245,12 +261,32 @@ export function AccountView({
       {/* User Profile / Auth Card */}
       {user ? (
         <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-4 shadow-[var(--theme-card-shadow)] space-y-3.5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-12 h-12 rounded-2xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] font-extrabold text-base flex items-center justify-center shrink-0">
-                {(user.name || 'U').slice(0, 2).toUpperCase()}
-              </div>
-              <div className="min-w-0">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setAvatarPickerOpen(true)}
+                aria-label="Choose your avatar"
+                className="relative w-14 h-14 rounded-full bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] font-extrabold text-base flex items-center justify-center shrink-0 border-2 border-[var(--theme-accent-text)]/70 shadow-sm hover:scale-[1.04] active:scale-[0.96] transition-transform cursor-pointer group"
+              >
+                <span className="w-full h-full rounded-full overflow-hidden flex items-center justify-center">
+                  {resolvedAvatar.imageUrl && !avatarImgFailed ? (
+                    <img
+                      src={resolvedAvatar.imageUrl}
+                      alt={resolvedAvatar.preset?.name || user.name}
+                      referrerPolicy="no-referrer"
+                      onError={() => setAvatarImgFailed(true)}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <span>{resolvedAvatar.initials}</span>
+                  )}
+                </span>
+                <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[var(--bg-page)] text-[var(--theme-accent-text)] border border-[var(--border-strong)] flex items-center justify-center shadow-xs group-hover:scale-110 transition-transform">
+                  <Camera className="w-3 h-3" />
+                </span>
+              </button>
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <h1 className="text-sm font-bold text-[var(--ink-main)] truncate">
                     {user.name}
@@ -264,6 +300,14 @@ export function AccountView({
                 <div className="font-mono-num text-[11px] text-[var(--ink-soft)] mt-0.5">
                   {user.phone} · Verified Account
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setAvatarPickerOpen(true)}
+                  className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] hover:border-[var(--theme-accent-text)] text-[11px] font-bold text-[var(--theme-accent-text)] transition-all hover:brightness-105 active:scale-[0.97] cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>Edit Avatar / အရုပ်လေး ရွေးရန်</span>
+                </button>
               </div>
             </div>
           </div>
@@ -1057,6 +1101,17 @@ export function AccountView({
           <LogOut className="w-4 h-4" />
           <span>Logout (အကောင့်မှထွက်မည်)</span>
         </button>
+      )}
+
+      {user && onUpdateAvatar && (
+        <AvatarPickerModal
+          isOpen={avatarPickerOpen}
+          user={user}
+          avatarPresets={shopSettings?.avatarPresets}
+          onClose={() => setAvatarPickerOpen(false)}
+          onSaveAvatar={onUpdateAvatar}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

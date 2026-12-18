@@ -44,6 +44,7 @@ import {
   Store,
   Target,
   Trash2,
+  UserCircle2,
   UserX,
   Wallet,
   WalletCards,
@@ -68,6 +69,7 @@ import {
   useCapturedErrors,
 } from '../utils/errorCapture';
 import type {
+  AvatarPreset,
   BannedUserRecord,
   CustomerWalletRecord,
   CustomSupportChannel,
@@ -149,6 +151,7 @@ import {
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
 } from '../utils/gameInput';
+import { AdminAvatarManagerPanel } from './AdminAvatarManagerPanel';
 import { SeasonalManagerPanel } from './SeasonalManagerPanel';
 import { SpinWheelSvg } from './SpinWheelWidget';
 
@@ -174,6 +177,7 @@ interface AdminPanelModalProps {
   onProcessOrder?: (orderId: string) => Promise<void> | void;
   onRejectOrder: (orderId: string, reason?: string) => Promise<void> | void;
   onUpdateShopSettings: (patch: Partial<ShopSettings>) => void;
+  onSaveAvatarPresets?: (presets: AvatarPreset[]) => Promise<void>;
   onUpdateAdminPin: (newPin: string) => Promise<void> | void;
   onUpdateGame: (
     gameId: string,
@@ -351,6 +355,7 @@ type AdminTab =
   | 'promos'
   | 'newsbanner'
   | 'seasonal'
+  | 'avatars'
   | 'wallets'
   | 'warnings'
   | 'banned'
@@ -461,6 +466,7 @@ export function AdminPanelModal({
   onProcessOrder,
   onRejectOrder,
   onUpdateShopSettings,
+  onSaveAvatarPresets,
   onUpdateAdminPin,
   onUpdateGame,
   onAddGameSlot,
@@ -3440,6 +3446,21 @@ export function AdminPanelModal({
               >
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Seasonal FX</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('avatars')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'avatars'
+                    ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] shadow-xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                }`}
+              >
+                <UserCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Avatars ({(shopSettings?.avatarPresets || []).filter((a) => a.isActive).length})
+                </span>
               </button>
 
               <button
@@ -9271,6 +9292,21 @@ export function AdminPanelModal({
                 onSave={(nextSeasonalManager) =>
                   onUpdateShopSettings({ seasonalManager: nextSeasonalManager })
                 }
+                onNotify={onNotify}
+              />
+            )}
+
+            {/* TAB: CUSTOMER PRESET AVATARS MANAGER */}
+            {activeTab === 'avatars' && (
+              <AdminAvatarManagerPanel
+                avatarPresets={shopSettings?.avatarPresets}
+                onSaveCollection={async (nextPresets) => {
+                  if (onSaveAvatarPresets) {
+                    await onSaveAvatarPresets(nextPresets);
+                  } else {
+                    onUpdateShopSettings({ avatarPresets: nextPresets });
+                  }
+                }}
                 onNotify={onNotify}
               />
             )}

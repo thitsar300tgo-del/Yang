@@ -1,4 +1,5 @@
 import type {
+  AvatarPreset,
   BannedUserRecord,
   CustomerWalletRecord,
   GameInputMode,
@@ -37,6 +38,7 @@ import {
   sanitizeNewsEvents,
 } from '../utils/newsAndBanner';
 import { resolveSeasonalManagerSettings } from '../utils/seasonalOverlay';
+import { sanitizeAvatarPresets } from '../utils/avatars';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -350,6 +352,7 @@ export interface CloudSnapshot {
   warnings?: UserWarningRecord[];
   userWalletBalance?: number;
   userSpinsUsedToday?: number;
+  userAvatar?: { avatarId?: string; avatarUrl?: string };
 }
 
 function collectUserIds(
@@ -1015,6 +1018,16 @@ export async function fetchCloudSnapshot(
       seasonalManager = resolveSeasonalManagerSettings(rawSeasonalManager);
     }
 
+    let avatarPresets: AvatarPreset[] | undefined;
+    const rawAvatarPresets = Array.isArray(rawGiveawaysObj?.avatarPresets)
+      ? rawGiveawaysObj.avatarPresets
+      : Array.isArray(rawSupportObj?.avatarPresetsFallback)
+        ? rawSupportObj.avatarPresetsFallback
+        : undefined;
+    if (rawAvatarPresets !== undefined) {
+      avatarPresets = sanitizeAvatarPresets(rawAvatarPresets);
+    }
+
     shopSettings = {
       shopName: s.shop_name || undefined,
       shopTagline: s.shop_tagline || undefined,
@@ -1028,6 +1041,7 @@ export async function fetchCloudSnapshot(
       mainBanner,
       newsEvents,
       seasonalManager,
+      avatarPresets,
     };
     if (Array.isArray(s.custom_items) && s.custom_items.length > 0) {
       games = s.custom_items
@@ -1123,6 +1137,20 @@ export async function fetchCloudSnapshot(
     }
   }
 
+  const metaAvatarId =
+    typeof authMeta.avatar_id === 'string' && authMeta.avatar_id.trim()
+      ? authMeta.avatar_id.trim()
+      : undefined;
+  const metaAvatarUrl = sanitizeMediaUrl(
+    typeof authMeta.avatar_url === 'string' ? authMeta.avatar_url : undefined,
+  );
+  const userAvatar = hasAuthenticatedSession
+    ? {
+        ...(metaAvatarId ? { avatarId: metaAvatarId } : {}),
+        ...(metaAvatarUrl ? { avatarUrl: metaAvatarUrl } : {}),
+      }
+    : undefined;
+
   return {
     hasAuthenticatedSession,
     orders,
@@ -1136,6 +1164,7 @@ export async function fetchCloudSnapshot(
     warnings,
     userWalletBalance,
     userSpinsUsedToday,
+    userAvatar,
   };
 }
 
@@ -1685,6 +1714,14 @@ export async function signInWithPhonePassword(params: {
     name: resolvedName,
   });
 
+  const avatarId =
+    typeof meta.avatar_id === 'string' && meta.avatar_id.trim()
+      ? meta.avatar_id.trim()
+      : undefined;
+  const avatarUrl = sanitizeMediaUrl(
+    typeof meta.avatar_url === 'string' ? meta.avatar_url : undefined,
+  );
+
   return {
     account: {
       userId,
@@ -1693,8 +1730,75 @@ export async function signInWithPhonePassword(params: {
       email: resolved.email,
       verifiedAt: data.user.email_confirmed_at || nowIso,
       lastLoginAt: nowIso,
+      ...(avatarId ? { avatarId } : {}),
+      ...(avatarUrl ? { avatarUrl } : {}),
     },
     walletBalance,
+  };
+}
+
+export async function saveCustomerAvatarToCloud(params: {
+  avatarId?: string | null;
+  avatarUrl?: string | null;
+}): Promise<{ avatarId?: string; avatarUrl?: string }> {
+  const cleanId =
+    typeof params.avatarId === 'string' && params.avatarId.trim()
+      ? params.avatarId.trim()
+      : undefined;
+  const cleanUrl = sanitizeMediaUrl(
+    typeof params.avatarUrl === 'string' ? params.avatarUrl : undefined,
+  );
+
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      ...(cleanId ? { avatarId: cleanId } : {}),
+      ...(cleanUrl ? { avatarUrl: cleanUrl } : {}),
+    };
+  }
+
+  let sessionRes = await supabase.auth.getSession().catch(() => ({
+    data: { session: null },
+  }));
+  let session = sessionRes?.data?.session ?? null;
+
+  if (!session) {
+    const refreshed = await supabase.auth.refreshSession().catch(() => ({
+      data: { session: null },
+    }));
+    session = refreshed?.data?.session ?? null;
+  }
+
+  if (!session?.user) {
+    throw new Error(
+      'Avatar ကို Supabase ထဲသို့ သိမ်းဆည်းရန် အကောင့် Session မရှိသေးပါ။ ကျေးဇူးပြု၍ Logout လုပ်ပြီး ပြန်လည် Login ဝင်ပါ။',
+    );
+  }
+
+  // Keep user_metadata compact for JWT headers: avoid storing oversized inline data URLs in auth metadata
+  const metadataUrl =
+    cleanUrl && (!cleanUrl.startsWith('data:') || cleanUrl.length <= 2000)
+      ? cleanUrl
+      : undefined;
+
+  const { error } = await supabase.auth.updateUser({
+    data: {
+      avatar_id: cleanId || null,
+      avatar_url: metadataUrl || null,
+    },
+  });
+
+  if (error) {
+    throw new Error(
+      formatSupabaseAuthError(
+        error,
+        'Avatar ကို Supabase ထဲသို့ သိမ်းဆည်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။',
+      ),
+    );
+  }
+
+  return {
+    ...(cleanId ? { avatarId: cleanId } : {}),
+    ...(cleanUrl ? { avatarUrl: cleanUrl } : {}),
   };
 }
 
@@ -2095,17 +2199,29 @@ export async function syncShopSettingsToCloud(params: {
       : existingGiveawaysObj.seasonalManager
         ? resolveSeasonalManagerSettings(existingGiveawaysObj.seasonalManager)
         : undefined;
+  const avatarPresetsPayload =
+    params.shopSettings.avatarPresets !== undefined
+      ? sanitizeAvatarPresets(params.shopSettings.avatarPresets)
+      : Array.isArray(existingSupportObj.avatarPresetsFallback)
+        ? sanitizeAvatarPresets(existingSupportObj.avatarPresetsFallback)
+        : Array.isArray(existingGiveawaysObj.avatarPresets)
+          ? sanitizeAvatarPresets(existingGiveawaysObj.avatarPresets)
+          : undefined;
 
   const giveawaysPayload =
     mainBannerPayload !== undefined ||
     newsEventsPayload !== undefined ||
-    seasonalManagerPayload !== undefined
+    seasonalManagerPayload !== undefined ||
+    avatarPresetsPayload !== undefined
       ? {
           ...existingGiveawaysObj,
           ...(mainBannerPayload !== undefined ? { mainBanner: mainBannerPayload } : {}),
           ...(newsEventsPayload !== undefined ? { newsEvents: newsEventsPayload } : {}),
           ...(seasonalManagerPayload !== undefined
             ? { seasonalManager: seasonalManagerPayload }
+            : {}),
+          ...(avatarPresetsPayload !== undefined
+            ? { avatarPresets: avatarPresetsPayload }
             : {}),
         }
       : undefined;
@@ -2124,6 +2240,9 @@ export async function syncShopSettingsToCloud(params: {
     ...(newsEventsPayload !== undefined ? { newsEventsFallback: newsEventsPayload } : {}),
     ...(seasonalManagerPayload !== undefined
       ? { seasonalManagerFallback: seasonalManagerPayload }
+      : {}),
+    ...(avatarPresetsPayload !== undefined
+      ? { avatarPresetsFallback: avatarPresetsPayload }
       : {}),
   };
 
