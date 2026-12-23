@@ -52,6 +52,7 @@ export function TopHeader({
     { id: 'home', label: 'Home' },
     { id: 'orders', label: 'Orders' },
     { id: 'recharge', label: 'Recharge' },
+    { id: 'invite', label: 'Invite' },
     { id: 'account', label: 'Account' },
   ];
 

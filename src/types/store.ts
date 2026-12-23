@@ -1,4 +1,4 @@
-export type NavTab = 'home' | 'orders' | 'recharge' | 'account';
+export type NavTab = 'home' | 'orders' | 'recharge' | 'invite' | 'account';
 
 export type ServerRegion = 'Global' | 'Myanmar';
 
@@ -189,6 +189,64 @@ export interface AvatarPreset {
   createdAt?: string;
 }
 
+export interface ReferralTier {
+  id: string;
+  requiredFriends: number;
+  rewardAmountMmk: number;
+}
+
+export interface ReferralSettings {
+  enabled: boolean;
+  rewardAmountMmk: number;
+  minOrderAmountMmk: number;
+  tiers: ReferralTier[];
+  bannerImageUrl?: string;
+}
+
+export type ReferralStatus = 'pending' | 'credited';
+
+export interface ReferralRecord {
+  id: string;
+  referrerId: string;
+  referrerName?: string;
+  referrerCode?: string;
+  referredUserId: string;
+  referredUserName?: string;
+  referredUserPhone?: string;
+  rewardAmount: number;
+  status: ReferralStatus;
+  qualifyingType?: 'order' | 'recharge';
+  qualifyingRef?: string;
+  qualifyingAmount?: number;
+  createdAt: string;
+  creditedAt?: string;
+}
+
+export interface WalletHistoryRecord {
+  id: string;
+  userId: string;
+  amountMmk: number;
+  entryType: string;
+  description: string;
+  referenceId?: string;
+  createdAt: string;
+}
+
+export interface TopReferrerSummary {
+  referrerId: string;
+  referrerName: string;
+  referralCode?: string;
+  totalInvited: number;
+  creditedCount: number;
+  totalEarnedMmk: number;
+}
+
+export interface CustomerReferralStats {
+  totalInvited: number;
+  successfulFriends: number;
+  totalEarnedMmk: number;
+}
+
 export interface ShopSettings {
   shopName: string;
   shopTagline: string;
@@ -203,6 +261,7 @@ export interface ShopSettings {
   newsEvents?: NewsEventItem[];
   seasonalManager?: SeasonalManagerSettings;
   avatarPresets?: AvatarPreset[];
+  referralSettings?: ReferralSettings;
 }
 
 export type GameInputMode =
@@ -398,6 +457,8 @@ export interface UserAccount {
   lastLoginAt?: string;
   avatarId?: string;
   avatarUrl?: string;
+  referralCode?: string;
+  referredBy?: string;
 }
 
 export interface BannedUserRecord {

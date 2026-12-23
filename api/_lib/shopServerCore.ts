@@ -18,6 +18,20 @@ import {
   DEFAULT_WARNING_REASON,
   normalizeWarningLevel,
 } from '../../src/utils/warning.js';
+import type {
+  ReferralRecord,
+  ReferralSettings,
+  WalletHistoryRecord,
+} from '../../src/types/store.js';
+import {
+  DEFAULT_REFERRAL_SETTINGS,
+  computeReferralStats,
+  computeTopReferrers,
+  generateReferralCode,
+  getTierRewardForFriendCount,
+  normalizeReferralCode,
+  sanitizeReferralSettings,
+} from '../../src/utils/referral.js';
 
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
@@ -33,11 +47,24 @@ function cleanEnvValue(raw: string | undefined): string {
 
 export const TELEGRAM_BOT_TOKEN = cleanEnvValue(process.env.TELEGRAM_BOT_TOKEN);
 export const TELEGRAM_CHAT_ID = cleanEnvValue(process.env.TELEGRAM_CHAT_ID);
+export const TELEGRAM_ADMIN_USER_ID = cleanEnvValue(
+  process.env.TELEGRAM_ADMIN_USER_ID,
+);
 export const TELEGRAM_WEBHOOK_SECRET = cleanEnvValue(
   process.env.TELEGRAM_WEBHOOK_SECRET,
 );
 export const TELEGRAM_USE_WEBHOOK =
   cleanEnvValue(process.env.TELEGRAM_USE_WEBHOOK).toLowerCase() === 'true';
+
+function isAuthorizedTelegramAdminUser(userId: number | string | null | undefined): boolean {
+  if (!TELEGRAM_ADMIN_USER_ID) return true;
+  const allowedIds = TELEGRAM_ADMIN_USER_ID.split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (allowedIds.length === 0) return true;
+  const actual = userId !== null && userId !== undefined ? String(userId).trim() : '';
+  return Boolean(actual && allowedIds.includes(actual));
+}
 
 const DEFAULT_SUPABASE_URL = 'https://oegxdymcqrhetlyxjptu.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_JzjmjxOfGJazmq_HwCkgEA_Mh1ghVpS';
@@ -2635,6 +2662,14 @@ async function approveRechargeInDb(
           };
         }
         recentRechargePayloads.set(row.id, row);
+        void tryCreditReferralBonusOnQualifyingActivity({
+          referredUserId: row.user_id || '',
+          referredPhone: row.user_phone || '',
+          referredEmail: row.user_email || '',
+          qualifyingType: 'recharge',
+          qualifyingRef: row.recharge_code || row.id,
+          amountMmk: Number(row.amount) || 0,
+        }).catch(() => {});
         return { row, existing };
       }
 
@@ -2710,6 +2745,14 @@ async function approveRechargeInDb(
         };
       }
       recentRechargePayloads.set(row.id, row);
+      void tryCreditReferralBonusOnQualifyingActivity({
+        referredUserId: row.user_id || '',
+        referredPhone: row.user_phone || '',
+        referredEmail: row.user_email || '',
+        qualifyingType: 'recharge',
+        qualifyingRef: row.recharge_code || row.id,
+        amountMmk: Number(row.amount) || 0,
+      }).catch(() => {});
       return { row, existing };
     }
 
@@ -3671,6 +3714,14 @@ async function approveOrderInDb(
       if (updated) {
         const row = updated as DbOrderRow;
         recentOrderPayloads.set(row.id, row);
+        void tryCreditReferralBonusOnQualifyingActivity({
+          referredUserId: row.user_id || '',
+          referredPhone: row.user_phone || '',
+          referredEmail: row.user_email || '',
+          qualifyingType: 'order',
+          qualifyingRef: row.order_code || row.id,
+          amountMmk: Number(row.total_amount) || 0,
+        }).catch(() => {});
         return { row, existing };
       }
       if (error) {
@@ -3734,6 +3785,14 @@ async function approveOrderInDb(
     if (updated) {
       const row = updated as DbOrderRow;
       recentOrderPayloads.set(row.id, row);
+      void tryCreditReferralBonusOnQualifyingActivity({
+        referredUserId: row.user_id || '',
+        referredPhone: row.user_phone || '',
+        referredEmail: row.user_email || '',
+        qualifyingType: 'order',
+        qualifyingRef: row.order_code || row.id,
+        amountMmk: Number(row.total_amount) || 0,
+      }).catch(() => {});
       return { row, existing };
     }
 
@@ -4195,14 +4254,18 @@ function parseReplyCommandIntent(rawText: string):
   | { kind: 'reject'; reason?: string }
   | { kind: 'note'; note: string } {
   const clean = rawText.trim();
-  if (/^(?:\/approve|approve|ok|confirm|done|complete|အတည်ပြု(?:မည်)?|လက်ခံ(?:မည်)?)$/i.test(clean)) {
+  if (
+    /^(?:\/approve|approve|ok|confirm|done|complete|အတည်ပြု(?:မည်|မယ်|ပါ)?|လက်ခံ(?:မည်|မယ်|ပါ)?)$/i.test(
+      clean,
+    )
+  ) {
     return { kind: 'approve' };
   }
-  if (/^(?:\/process(?:ing)?|process(?:ing)?|လုပ်ဆောင်(?:နေပါသည်)?)$/i.test(clean)) {
+  if (/^(?:\/process(?:ing)?|process(?:ing)?|လုပ်ဆောင်(?:နေပါသည်|မယ်|မည်)?)$/i.test(clean)) {
     return { kind: 'process' };
   }
   const rejectMatch = clean.match(
-    /^(?:\/reject|reject|cancel|decline|ပယ်ဖျက်(?:မည်)?|ငြင်းပယ်(?:မည်)?)(?:\s+([\s\S]+))?$/i,
+    /^(?:\/reject|reject|no|cancel|decline|လက်မခံ(?:ဘူး|ပါ|မယ်|မည်)?|ပယ်ဖျက်(?:မည်|မယ်|ပါ)?|ငြင်းပယ်(?:မည်|မယ်|ပါ)?)(?:\s+([\s\S]+))?$/i,
   );
   if (rejectMatch) {
     return {
@@ -4262,16 +4325,17 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       return;
     }
 
-    if (!msg || chatId !== configuredChatId) {
+    if (!msg || chatId !== configuredChatId || !isAuthorizedTelegramAdminUser(cb.from?.id)) {
       console.warn('[telegram/callback] Unauthorized or missing message chat:', {
         receivedChatId: chatId,
         expectedChatLast4: configuredChatId.slice(-4),
         hasMessage: Boolean(msg),
+        adminUserAuthorized: isAuthorizedTelegramAdminUser(cb.from?.id),
       });
       await cbResponder.answer(
         !msg
           ? '⚠️ ဤ message ကို inline mode မှ ပြင်ဆင်၍မရပါ။'
-          : '❌ Unauthorized Telegram chat (Chat ID မကိုက်ညီပါ)။',
+          : '❌ Unauthorized Telegram admin (ခွင့်ပြုထားသော Admin မဟုတ်ပါ)။',
         true,
       );
       return;
@@ -4310,15 +4374,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     };
 
     try {
-      // Safety net: if DB/network work exceeds 3.2s, answer callback query before Telegram's timeout so spinner never hangs
-      safetyAnswerTimer = setTimeout(() => {
-        if (!cbResponder.isAnswered) {
-          void cbResponder.answer(
-            resolveInstantCallbackToast(action) || '⏳ လုပ်ဆောင်နေပါသည်...',
-            false,
-          );
-        }
-      }, 3200);
+      // Immediately acknowledge callback_query so the Telegram button stops spinning and never times out
+      await cbResponder.answer(
+        resolveInstantCallbackToast(action) || '⏳ လုပ်ဆောင်နေပါသည်...',
+        false,
+      );
 
       const executeCallbackAction = async (): Promise<CallbackOutcome> => {
         // Telegram Delete Account Confirmation Callbacks
@@ -4852,6 +4912,17 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           outcome.replyError.codeLabel,
           outcome.replyError.message,
         );
+      } else if (
+        outcome.alertError &&
+        cbResponder.isAnswered &&
+        !/ပြီးသား/.test(outcome.alertError)
+      ) {
+        await sendTelegramActionErrorReply(
+          chatId,
+          msg.message_id,
+          rest,
+          outcome.alertError.replace(/^[❌⚠️\s]+/, ''),
+        );
       }
     } catch (err) {
       stopSafetyTimer();
@@ -4875,7 +4946,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   if (incomingMsg) {
     const msg = incomingMsg;
     const chatId = String(msg.chat.id).trim();
-    if (chatId !== configuredChatId || msg.from?.is_bot) return;
+    if (
+      chatId !== configuredChatId ||
+      msg.from?.is_bot ||
+      !isAuthorizedTelegramAdminUser(msg.from?.id)
+    ) {
+      return;
+    }
 
     const noteText = msg.text?.trim();
     if (!noteText) return;
@@ -5267,8 +5344,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         );
         if (res.row) {
           const cardMsgId = res.row.telegram_message_id || replyTo.message_id;
-          if (!ordRefMatch && cardMsgId) {
+          if (cardMsgId) {
             await editOrderTelegramMessage(chatId, cardMsgId, res.row);
+          }
+          if (replyTo.message_id && replyTo.message_id !== cardMsgId && !ordRefMatch) {
+            await editOrderTelegramMessage(chatId, replyTo.message_id, res.row).catch(() => {});
           }
           await telegramApi('sendMessage', {
             chat_id: chatId,
@@ -5308,8 +5388,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         );
         if (res.row) {
           const cardMsgId = res.row.telegram_message_id || replyTo.message_id;
-          if (!ordRefMatch && cardMsgId) {
+          if (cardMsgId) {
             await editOrderTelegramMessage(chatId, cardMsgId, res.row);
+          }
+          if (replyTo.message_id && replyTo.message_id !== cardMsgId && !ordRefMatch) {
+            await editOrderTelegramMessage(chatId, replyTo.message_id, res.row).catch(() => {});
           }
           await telegramApi('sendMessage', {
             chat_id: chatId,
@@ -5350,8 +5433,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         );
         if (res.row) {
           const cardMsgId = res.row.telegram_message_id || replyTo.message_id;
-          if (!ordRefMatch && cardMsgId) {
+          if (cardMsgId) {
             await editOrderTelegramMessage(chatId, cardMsgId, res.row);
+          }
+          if (replyTo.message_id && replyTo.message_id !== cardMsgId && !ordRefMatch) {
+            await editOrderTelegramMessage(chatId, replyTo.message_id, res.row).catch(() => {});
           }
           await telegramApi('sendMessage', {
             chat_id: chatId,
@@ -5428,8 +5514,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       if (res.row) {
         const cardMsgId = res.row.telegram_message_id || replyTo.message_id;
         const originalHadPhoto = isSafeReceiptUrl(res.row.receipt_url);
-        if (!refTagMatch && cardMsgId) {
+        if (cardMsgId) {
           await editRechargeTelegramMessage(chatId, cardMsgId, res.row, originalHadPhoto);
+        }
+        if (replyTo.message_id && replyTo.message_id !== cardMsgId && !refTagMatch) {
+          await editRechargeTelegramMessage(
+            chatId,
+            replyTo.message_id,
+            res.row,
+            originalHadPhoto,
+          ).catch(() => {});
         }
         await telegramApi('sendMessage', {
           chat_id: chatId,
@@ -5476,8 +5570,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       if (res.row) {
         const cardMsgId = res.row.telegram_message_id || replyTo.message_id;
         const originalHadPhoto = isSafeReceiptUrl(res.row.receipt_url);
-        if (!refTagMatch && cardMsgId) {
+        if (cardMsgId) {
           await editRechargeTelegramMessage(chatId, cardMsgId, res.row, originalHadPhoto);
+        }
+        if (replyTo.message_id && replyTo.message_id !== cardMsgId && !refTagMatch) {
+          await editRechargeTelegramMessage(
+            chatId,
+            replyTo.message_id,
+            res.row,
+            originalHadPhoto,
+          ).catch(() => {});
         }
         await telegramApi('sendMessage', {
           chat_id: chatId,
@@ -6465,6 +6567,12 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
         return tb - ta;
       });
 
+    const [referralSettings, referralsList] = await Promise.all([
+      loadReferralSettingsServer(),
+      loadAllReferralsServer(),
+    ]);
+    const topReferrers = computeTopReferrers(referralsList);
+
     return {
       statusCode: 200,
       payload: {
@@ -6476,6 +6584,9 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
         bannedUsers: !bannedUsersRes.error ? bannedUsersRes.data || [] : [],
         userWarnings: !userWarningsRes.error ? userWarningsRes.data || [] : [],
         customerWallets: mergedWallets,
+        referralSettings,
+        referrals: referralsList,
+        topReferrers,
       },
     };
   } catch (err) {
@@ -6520,6 +6631,21 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
   const reason = normalizeTextField(body.reason, 400) || '';
 
   try {
+    if (action === 'save_referral_settings') {
+      const nextSettings = sanitizeReferralSettings(body.settings);
+      const saveRes = await saveReferralSettingsServer(nextSettings);
+      if (!saveRes.ok) {
+        return {
+          statusCode: 500,
+          payload: { ok: false, error: saveRes.error || 'Failed to save referral settings' },
+        };
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, referralSettings: nextSettings },
+      };
+    }
+
     if (action === 'approve_recharge') {
       const res = await approveRechargeInDb(targetId, 'admin_panel', null, null);
       if (!res.row) {
@@ -7906,3 +8032,864 @@ export function stopTelegramPolling(): void {
     ctrl.abortController = null;
   }
 }
+
+// ----------------------------------------------------------------------------
+// REFERRAL CODE & LINK SYSTEM (Server-side authority + schema fallback)
+// ----------------------------------------------------------------------------
+
+function isMissingReferralSchemaError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('could not find the table') ||
+    msg.includes('could not find the')
+  );
+}
+
+function mapReferralRow(raw: Record<string, unknown>): ReferralRecord {
+  const statusVal = String(raw.status || 'pending').toLowerCase() === 'credited' ? 'credited' : 'pending';
+  return {
+    id: String(raw.id || ''),
+    referrerId: String(raw.referrer_id ?? raw.referrerId ?? ''),
+    referrerName:
+      typeof (raw.referrer_name ?? raw.referrerName) === 'string'
+        ? String(raw.referrer_name ?? raw.referrerName)
+        : undefined,
+    referrerCode:
+      typeof (raw.referrer_code ?? raw.referrerCode) === 'string'
+        ? String(raw.referrer_code ?? raw.referrerCode)
+        : undefined,
+    referredUserId: String(raw.referred_user_id ?? raw.referredUserId ?? ''),
+    referredUserName:
+      typeof (raw.referred_user_name ?? raw.referredUserName) === 'string'
+        ? String(raw.referred_user_name ?? raw.referredUserName)
+        : undefined,
+    referredUserPhone:
+      typeof (raw.referred_user_phone ?? raw.referredUserPhone) === 'string'
+        ? String(raw.referred_user_phone ?? raw.referredUserPhone)
+        : undefined,
+    rewardAmount: Math.max(0, Number(raw.reward_amount ?? raw.rewardAmount) || 0),
+    status: statusVal,
+    qualifyingType:
+      raw.qualifying_type === 'order' || raw.qualifying_type === 'recharge'
+        ? raw.qualifying_type
+        : raw.qualifyingType === 'order' || raw.qualifyingType === 'recharge'
+          ? raw.qualifyingType
+          : undefined,
+    qualifyingRef:
+      typeof (raw.qualifying_ref ?? raw.qualifyingRef) === 'string'
+        ? String(raw.qualifying_ref ?? raw.qualifyingRef)
+        : undefined,
+    qualifyingAmount:
+      Number(raw.qualifying_amount ?? raw.qualifyingAmount) > 0
+        ? Number(raw.qualifying_amount ?? raw.qualifyingAmount)
+        : undefined,
+    createdAt: String(raw.created_at ?? raw.createdAt ?? new Date().toISOString()),
+    creditedAt:
+      typeof (raw.credited_at ?? raw.creditedAt) === 'string'
+        ? String(raw.credited_at ?? raw.creditedAt)
+        : undefined,
+  };
+}
+
+async function readShopSettingsJsonServer(): Promise<{
+  supportContact: Record<string, unknown>;
+  giveaways: Record<string, unknown>;
+  row: Record<string, unknown> | null;
+}> {
+  const { data } = await supabaseAdmin
+    .from('shop_settings')
+    .select('*')
+    .eq('id', 'default')
+    .maybeSingle();
+  const row = (data && typeof data === 'object' ? data : null) as Record<string, unknown> | null;
+  const supportContact =
+    row?.support_contact && typeof row.support_contact === 'object' && !Array.isArray(row.support_contact)
+      ? ({ ...(row.support_contact as Record<string, unknown>) })
+      : {};
+  const giveaways =
+    row?.giveaways && typeof row.giveaways === 'object' && !Array.isArray(row.giveaways)
+      ? ({ ...(row.giveaways as Record<string, unknown>) })
+      : {};
+  return { supportContact, giveaways, row };
+}
+
+async function loadReferralSettingsServer(): Promise<ReferralSettings> {
+  try {
+    const { supportContact, giveaways, row } = await readShopSettingsJsonServer();
+    const fromGiveaways = giveaways.referralSettings;
+    const fromSupport = supportContact.referralSettingsFallback;
+    if (fromGiveaways && typeof fromGiveaways === 'object' && !Array.isArray(fromGiveaways)) {
+      return sanitizeReferralSettings(fromGiveaways);
+    }
+    if (fromSupport && typeof fromSupport === 'object' && !Array.isArray(fromSupport)) {
+      return sanitizeReferralSettings(fromSupport);
+    }
+    if (row && (row.referral_reward_mmk !== undefined || row.referral_min_order_mmk !== undefined)) {
+      return sanitizeReferralSettings({
+        enabled: true,
+        rewardAmountMmk: row.referral_reward_mmk,
+        minOrderAmountMmk: row.referral_min_order_mmk,
+      });
+    }
+    return { ...DEFAULT_REFERRAL_SETTINGS };
+  } catch {
+    return { ...DEFAULT_REFERRAL_SETTINGS };
+  }
+}
+
+async function saveReferralSettingsServer(
+  settings: ReferralSettings,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const clean = sanitizeReferralSettings(settings);
+    const { supportContact, giveaways } = await readShopSettingsJsonServer();
+    const nextSupport = {
+      ...supportContact,
+      referralSettingsFallback: clean,
+    };
+    const nextGiveaways = {
+      ...giveaways,
+      referralSettings: clean,
+    };
+    const payload: Record<string, unknown> = {
+      id: 'default',
+      support_contact: nextSupport,
+      giveaways: nextGiveaways,
+      referral_reward_mmk: clean.rewardAmountMmk,
+      referral_min_order_mmk: clean.minOrderAmountMmk,
+    };
+    let { error } = await supabaseAdmin
+      .from('shop_settings')
+      .upsert(payload, { onConflict: 'id' });
+    if (error && isMissingReferralSchemaError(error)) {
+      const retry = await supabaseAdmin
+        .from('shop_settings')
+        .upsert(
+          {
+            id: 'default',
+            support_contact: nextSupport,
+            giveaways: nextGiveaways,
+          },
+          { onConflict: 'id' },
+        );
+      error = retry.error;
+    }
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to save referral settings' };
+  }
+}
+
+async function loadAllReferralsServer(): Promise<ReferralRecord[]> {
+  const byId = new Map<string, ReferralRecord>();
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('referrals')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(500);
+    if (!error && Array.isArray(data)) {
+      for (const raw of data) {
+        if (!raw || typeof raw !== 'object') continue;
+        const mapped = mapReferralRow(raw as Record<string, unknown>);
+        if (mapped.id) byId.set(mapped.id, mapped);
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const { supportContact } = await readShopSettingsJsonServer();
+    const fallbackArr = Array.isArray(supportContact.referralsFallback)
+      ? supportContact.referralsFallback
+      : [];
+    for (const raw of fallbackArr) {
+      if (!raw || typeof raw !== 'object') continue;
+      const mapped = mapReferralRow(raw as Record<string, unknown>);
+      if (mapped.id && !byId.has(mapped.id)) byId.set(mapped.id, mapped);
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0),
+  );
+}
+
+async function saveFallbackReferralRecordServer(record: ReferralRecord): Promise<void> {
+  try {
+    const { supportContact } = await readShopSettingsJsonServer();
+    const existing = Array.isArray(supportContact.referralsFallback)
+      ? supportContact.referralsFallback
+      : [];
+    const nextList = [
+      record,
+      ...existing.filter((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const row = item as Record<string, unknown>;
+        return row.id !== record.id && row.referredUserId !== record.referredUserId;
+      }),
+    ].slice(0, 500);
+    await supabaseAdmin
+      .from('shop_settings')
+      .update({
+        support_contact: {
+          ...supportContact,
+          referralsFallback: nextList,
+        },
+      })
+      .eq('id', 'default');
+  } catch {
+    // non-fatal
+  }
+}
+
+async function resolveReferralCodeDirectoryServer(): Promise<
+  Array<{
+    userId: string;
+    authId?: string;
+    name: string;
+    phone: string;
+    email: string;
+    referralCode: string;
+  }>
+> {
+  const dir = new Map<
+    string,
+    {
+      userId: string;
+      authId?: string;
+      name: string;
+      phone: string;
+      email: string;
+      referralCode: string;
+    }
+  >();
+
+  try {
+    const { data: profiles } = await supabaseAdmin
+      .from('profiles')
+      .select('id, name, phone_number, email, referral_code')
+      .limit(500);
+    if (Array.isArray(profiles)) {
+      for (const p of profiles as Array<Record<string, unknown>>) {
+        const phone = normalizePhone(String(p.phone_number || ''));
+        const userId = phone ? deriveUserIdFromPhone(phone) : String(p.id || '');
+        const code =
+          normalizeReferralCode(p.referral_code) ||
+          generateReferralCode(String(p.id || userId || phone));
+        if (!code) continue;
+        dir.set(code, {
+          userId,
+          authId: String(p.id || ''),
+          name: String(p.name || 'Customer'),
+          phone,
+          email: String(p.email || '').trim().toLowerCase(),
+          referralCode: code,
+        });
+      }
+    }
+  } catch {
+    // ignore if column missing
+  }
+
+  try {
+    const { data: activities } = await supabaseAdmin
+      .from('users_activity')
+      .select('user_id, account_name, phone_number, email, referral_code')
+      .limit(500);
+    if (Array.isArray(activities)) {
+      for (const a of activities as Array<Record<string, unknown>>) {
+        const phone = normalizePhone(String(a.phone_number || ''));
+        const userId = String(a.user_id || (phone ? deriveUserIdFromPhone(phone) : ''));
+        const code =
+          normalizeReferralCode(a.referral_code) ||
+          generateReferralCode(userId || phone);
+        if (!code || dir.has(code)) continue;
+        dir.set(code, {
+          userId,
+          name: String(a.account_name || 'Customer'),
+          phone,
+          email: String(a.email || '').trim().toLowerCase(),
+          referralCode: code,
+        });
+      }
+    }
+  } catch {
+    // ignore if column missing
+  }
+
+  // Fallback without referral_code column if not migrated yet
+  if (dir.size === 0) {
+    try {
+      const { data: activities } = await supabaseAdmin
+        .from('users_activity')
+        .select('user_id, account_name, phone_number, email')
+        .limit(500);
+      if (Array.isArray(activities)) {
+        for (const a of activities as Array<Record<string, unknown>>) {
+          const phone = normalizePhone(String(a.phone_number || ''));
+          const userId = String(a.user_id || (phone ? deriveUserIdFromPhone(phone) : ''));
+          const code = generateReferralCode(userId || phone);
+          if (!code || dir.has(code)) continue;
+          dir.set(code, {
+            userId,
+            name: String(a.account_name || 'Customer'),
+            phone,
+            email: String(a.email || '').trim().toLowerCase(),
+            referralCode: code,
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return Array.from(dir.values());
+}
+
+async function ensureUserReferralCodeServer(params: {
+  authUid: string;
+  userId: string;
+  phone: string;
+  email: string;
+  name: string;
+  metaReferralCode?: string;
+}): Promise<{ referralCode: string; referredBy?: string }> {
+  const existingMetaCode = normalizeReferralCode(params.metaReferralCode);
+  let referralCode = existingMetaCode;
+  let referredBy = '';
+
+  if (params.authUid) {
+    try {
+      const { data, error } = await supabaseAdmin
+        .from('profiles')
+        .select('referral_code, referred_by')
+        .eq('id', params.authUid)
+        .maybeSingle();
+      if (!error && data) {
+        const d = data as Record<string, unknown>;
+        const dbCode = normalizeReferralCode(d.referral_code);
+        if (dbCode) referralCode = dbCode;
+        if (typeof d.referred_by === 'string' && d.referred_by.trim()) {
+          referredBy = d.referred_by.trim();
+        }
+      }
+    } catch {
+      // schema column may not exist yet
+    }
+  }
+
+  if (!referralCode && (params.userId || params.phone)) {
+    try {
+      const q = params.userId
+        ? supabaseAdmin
+            .from('users_activity')
+            .select('referral_code, referred_by')
+            .eq('user_id', params.userId)
+            .maybeSingle()
+        : supabaseAdmin
+            .from('users_activity')
+            .select('referral_code, referred_by')
+            .eq('phone_number', params.phone)
+            .maybeSingle();
+      const { data, error } = await q;
+      if (!error && data) {
+        const d = data as Record<string, unknown>;
+        const dbCode = normalizeReferralCode(d.referral_code);
+        if (dbCode) referralCode = dbCode;
+        if (!referredBy && typeof d.referred_by === 'string' && d.referred_by.trim()) {
+          referredBy = d.referred_by.trim();
+        }
+      }
+    } catch {
+      // schema column may not exist yet
+    }
+  }
+
+  if (!referralCode) {
+    referralCode = generateReferralCode(params.userId || params.authUid || params.phone);
+  }
+
+  // Persist code best-effort to profiles, users_activity, and auth user metadata
+  if (params.authUid) {
+    void Promise.resolve(
+      supabaseAdmin
+        .from('profiles')
+        .update({ referral_code: referralCode })
+        .eq('id', params.authUid),
+    ).catch(() => {});
+  }
+  if (params.userId) {
+    void Promise.resolve(
+      supabaseAdmin
+        .from('users_activity')
+        .update({ referral_code: referralCode })
+        .eq('user_id', params.userId),
+    ).catch(() => {});
+  }
+  if (HAS_SERVICE_ROLE_KEY && params.authUid && existingMetaCode !== referralCode) {
+    void supabaseAdmin.auth.admin
+      .getUserById(params.authUid)
+      .then(({ data }) => {
+        const prevMeta = (data?.user?.user_metadata || {}) as Record<string, unknown>;
+        return supabaseAdmin.auth.admin.updateUserById(params.authUid, {
+          user_metadata: {
+            ...prevMeta,
+            referral_code: referralCode,
+          },
+        });
+      })
+      .catch(() => {});
+  }
+
+  return { referralCode, referredBy: referredBy || undefined };
+}
+
+async function applyReferralCodeServer(params: {
+  rawCode: string;
+  authUid: string;
+  userId: string;
+  name: string;
+  phone: string;
+  email: string;
+  ownReferralCode: string;
+}): Promise<{ ok: boolean; error?: string; referral?: ReferralRecord }> {
+  const code = normalizeReferralCode(params.rawCode);
+  if (!code) {
+    return { ok: false, error: 'မိတ်ဆက်ကုတ် (Referral Code) ပုံစံ မမှန်ကန်ပါ။ (ဥပမာ: YY-AB12)' };
+  }
+  if (code === params.ownReferralCode) {
+    return { ok: false, error: 'ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။' };
+  }
+
+  const allReferrals = await loadAllReferralsServer();
+  const alreadyClaimed = allReferrals.find(
+    (r) =>
+      r.referredUserId === params.userId ||
+      r.referredUserId === params.authUid ||
+      (params.phone && r.referredUserPhone === params.phone),
+  );
+  if (alreadyClaimed) {
+    return { ok: false, error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။' };
+  }
+
+  const directory = await resolveReferralCodeDirectoryServer();
+  let referrer = directory.find((entry) => entry.referralCode === code);
+
+  // Also check Supabase Auth users metadata if directory didn't match (covers unmigrated schemas)
+  if (!referrer && HAS_SERVICE_ROLE_KEY) {
+    try {
+      const { data: usersList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 200 });
+      for (const u of usersList?.users || []) {
+        const meta = (u.user_metadata || {}) as Record<string, unknown>;
+        const candidateCode =
+          normalizeReferralCode(meta.referral_code) ||
+          generateReferralCode(
+            normalizePhone(meta.normalized_phone ?? meta.phone_number ?? '')
+              ? deriveUserIdFromPhone(normalizePhone(meta.normalized_phone ?? meta.phone_number ?? ''))
+              : u.id,
+          );
+        if (candidateCode === code) {
+          const phone = normalizePhone(meta.normalized_phone ?? meta.phone_number ?? u.phone ?? '');
+          referrer = {
+            userId: phone ? deriveUserIdFromPhone(phone) : u.id,
+            authId: u.id,
+            name: String(meta.name ?? meta.full_name ?? 'Customer'),
+            phone,
+            email: String(u.email ?? meta.email ?? '').trim().toLowerCase(),
+            referralCode: code,
+          };
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!referrer) {
+    return { ok: false, error: 'ဤမိတ်ဆက်ကုတ် (Referral Code) ကို ရှာမတွေ့ပါ။' };
+  }
+
+  const sameUser =
+    (referrer.userId && referrer.userId === params.userId) ||
+    (referrer.authId && referrer.authId === params.authUid) ||
+    (referrer.phone && params.phone && referrer.phone === params.phone) ||
+    (referrer.email && params.email && referrer.email === params.email);
+  if (sameUser) {
+    return { ok: false, error: 'ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။' };
+  }
+
+  const settings = await loadReferralSettingsServer();
+  const referrerCreditedCount = allReferrals.filter(
+    (r) =>
+      r.status === 'credited' &&
+      (r.referrerId === (referrer.userId || referrer.authId || '') ||
+        (r.referrerCode && r.referrerCode === referrer.referralCode)),
+  ).length;
+  const projectedReward = getTierRewardForFriendCount(
+    settings,
+    referrerCreditedCount + 1,
+  ).rewardAmountMmk;
+  const nowIso = new Date().toISOString();
+  const record: ReferralRecord = {
+    id: `ref-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    referrerId: referrer.userId || referrer.authId || '',
+    referrerName: referrer.name || 'Customer',
+    referrerCode: referrer.referralCode,
+    referredUserId: params.userId || params.authUid,
+    referredUserName: params.name || 'Customer',
+    referredUserPhone: params.phone || undefined,
+    rewardAmount: Math.max(0, projectedReward),
+    status: 'pending',
+    createdAt: nowIso,
+  };
+
+  let insertedInTable = false;
+  try {
+    const { error } = await supabaseAdmin.from('referrals').insert({
+      id: record.id,
+      referrer_id: record.referrerId,
+      referrer_name: record.referrerName,
+      referrer_code: record.referrerCode,
+      referred_user_id: record.referredUserId,
+      referred_user_name: record.referredUserName,
+      referred_user_phone: record.referredUserPhone || null,
+      reward_amount: record.rewardAmount,
+      status: 'pending',
+      created_at: nowIso,
+    });
+    if (!error) {
+      insertedInTable = true;
+    } else if (error.code === '23505') {
+      return { ok: false, error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။' };
+    }
+  } catch {
+    // fallback below
+  }
+
+  if (!insertedInTable) {
+    await saveFallbackReferralRecordServer(record);
+  }
+
+  if (params.authUid) {
+    void Promise.resolve(
+      supabaseAdmin
+        .from('profiles')
+        .update({ referred_by: referrer.referralCode })
+        .eq('id', params.authUid),
+    ).catch(() => {});
+  }
+  if (params.userId) {
+    void Promise.resolve(
+      supabaseAdmin
+        .from('users_activity')
+        .update({ referred_by: referrer.referralCode })
+        .eq('user_id', params.userId),
+    ).catch(() => {});
+  }
+
+  return { ok: true, referral: record };
+}
+
+async function tryCreditReferralBonusOnQualifyingActivity(params: {
+  referredUserId: string;
+  referredPhone: string;
+  referredEmail: string;
+  qualifyingType: 'order' | 'recharge';
+  qualifyingRef: string;
+  amountMmk: number;
+}): Promise<void> {
+  if (!HAS_SERVICE_ROLE_KEY) return;
+  const settings = await loadReferralSettingsServer();
+  if (!settings.enabled) return;
+  if (params.amountMmk < settings.minOrderAmountMmk) return;
+
+  const cleanPhone = normalizePhone(params.referredPhone);
+  const candidateIds = Array.from(
+    new Set(
+      [
+        params.referredUserId.trim(),
+        cleanPhone ? deriveUserIdFromPhone(cleanPhone) : '',
+        cleanPhone ? `usr-${cleanPhone}` : '',
+      ].filter(Boolean),
+    ),
+  );
+  if (candidateIds.length === 0 && !cleanPhone) return;
+
+  const allReferrals = await loadAllReferralsServer();
+  const pending = allReferrals.find(
+    (r) =>
+      r.status === 'pending' &&
+      (candidateIds.includes(r.referredUserId) ||
+        (cleanPhone && r.referredUserPhone === cleanPhone)),
+  );
+  if (!pending) return;
+
+  const existingCreditedCount = allReferrals.filter(
+    (r) =>
+      r.status === 'credited' &&
+      (r.referrerId === pending.referrerId ||
+        (pending.referrerCode && r.referrerCode === pending.referrerCode)),
+  ).length;
+  const { rewardAmountMmk: tierReward } = getTierRewardForFriendCount(
+    settings,
+    existingCreditedCount + 1,
+  );
+  if (tierReward <= 0) return;
+
+  const nowIso = new Date().toISOString();
+  const rewardAmount = Math.max(0, tierReward);
+
+  // Atomically flip status 'pending' -> 'credited' first to prevent double-crediting
+  let flippedInTable = false;
+  let tableUnavailable = false;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('referrals')
+      .update({
+        status: 'credited',
+        reward_amount: rewardAmount,
+        qualifying_type: params.qualifyingType,
+        qualifying_ref: params.qualifyingRef,
+        qualifying_amount: Math.round(params.amountMmk),
+        credited_at: nowIso,
+      })
+      .eq('id', pending.id)
+      .eq('status', 'pending')
+      .select()
+      .maybeSingle();
+    if (error && isMissingReferralSchemaError(error)) {
+      tableUnavailable = true;
+    } else if (!error && data) {
+      flippedInTable = true;
+    } else if (!error && !data) {
+      // Another concurrent process already credited it
+      return;
+    }
+  } catch {
+    tableUnavailable = true;
+  }
+
+  if (!flippedInTable && !tableUnavailable) {
+    return;
+  }
+
+  if (tableUnavailable) {
+    await saveFallbackReferralRecordServer({
+      ...pending,
+      status: 'credited',
+      rewardAmount,
+      qualifyingType: params.qualifyingType,
+      qualifyingRef: params.qualifyingRef,
+      qualifyingAmount: Math.round(params.amountMmk),
+      creditedAt: nowIso,
+    });
+  }
+
+  // Credit referrer's wallet atomically
+  const creditRes = await adjustUserWalletOnServer({
+    userId: pending.referrerId,
+    deltaMmk: rewardAmount,
+  });
+
+  if (!creditRes.ok) {
+    console.error('[referral] Failed to credit referrer wallet:', pending.id, creditRes.error);
+    if (flippedInTable) {
+      await supabaseAdmin
+        .from('referrals')
+        .update({ status: 'pending', credited_at: null })
+        .eq('id', pending.id);
+    }
+    return;
+  }
+
+  // Record wallet history entry (best-effort if table exists)
+  try {
+    await supabaseAdmin.from('wallet_history').insert({
+      id: `wh-ref-${pending.id}`,
+      user_id: pending.referrerId,
+      amount_mmk: rewardAmount,
+      entry_type: 'referral_bonus',
+      description: `Referral Bonus (${pending.referredUserName || 'Friend'})`,
+      reference_id: pending.id,
+      created_at: nowIso,
+    });
+  } catch {
+    // non-fatal if wallet_history table not migrated yet
+  }
+}
+
+export async function handleCustomerReferral(
+  authHeader: string,
+  method: string,
+  rawBody?: unknown,
+): Promise<HandlerResult> {
+  try {
+    if (!HAS_SERVICE_ROLE_KEY) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          error: 'Service role is not configured on the server.',
+        },
+      };
+    }
+
+    const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+    if (!bearerMatch || !bearerMatch[1]?.trim()) {
+      return {
+        statusCode: 401,
+        payload: { ok: false, error: 'Authentication required.' },
+      };
+    }
+
+    const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(
+      bearerMatch[1].trim(),
+    );
+    if (authErr || !authData?.user) {
+      return {
+        statusCode: 401,
+        payload: { ok: false, error: 'Session expired or invalid.' },
+      };
+    }
+
+    const authUser = authData.user;
+    const authUid = normalizeTextField(authUser.id, 120) || '';
+    const meta = (authUser.user_metadata || {}) as Record<string, unknown>;
+    const email =
+      normalizeTextField(authUser.email, 160)?.toLowerCase() ||
+      normalizeTextField(meta.email, 160)?.toLowerCase() ||
+      '';
+    const phone = normalizePhone(
+      meta.normalized_phone ?? meta.phone_number ?? authUser.phone ?? '',
+    );
+    const name =
+      normalizeTextField(meta.name ?? meta.full_name, 100) ||
+      (email ? email.split('@')[0] : 'Customer');
+    const userId = phone ? deriveUserIdFromPhone(phone) : authUid;
+
+    const ensured = await ensureUserReferralCodeServer({
+      authUid,
+      userId,
+      phone,
+      email,
+      name,
+      metaReferralCode:
+        typeof meta.referral_code === 'string' ? meta.referral_code : undefined,
+    });
+
+    if (method === 'POST') {
+      const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<
+        string,
+        unknown
+      >;
+      const action = normalizeTextField(body.action, 40) || '';
+      if (action === 'apply') {
+        const rawCode = typeof body.referralCode === 'string' ? body.referralCode : '';
+        const applyRes = await applyReferralCodeServer({
+          rawCode,
+          authUid,
+          userId,
+          name,
+          phone,
+          email,
+          ownReferralCode: ensured.referralCode,
+        });
+        if (!applyRes.ok) {
+          return {
+            statusCode: 400,
+            payload: { ok: false, error: applyRes.error || 'Referral code invalid.' },
+          };
+        }
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            referral: applyRes.referral,
+            referralCode: ensured.referralCode,
+            referredBy: applyRes.referral?.referrerCode,
+          },
+        };
+      }
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Unsupported referral action.' },
+      };
+    }
+
+    const [settings, allReferrals] = await Promise.all([
+      loadReferralSettingsServer(),
+      loadAllReferralsServer(),
+    ]);
+
+    const myReferrals = allReferrals.filter(
+      (r) =>
+        r.referrerId === userId ||
+        r.referrerId === authUid ||
+        (r.referrerCode && r.referrerCode === ensured.referralCode),
+    );
+    const asReferred = allReferrals.find(
+      (r) =>
+        r.referredUserId === userId ||
+        r.referredUserId === authUid ||
+        (phone && r.referredUserPhone === phone),
+    );
+
+    let walletHistory: WalletHistoryRecord[] = [];
+    try {
+      const { data: whRows, error: whErr } = await supabaseAdmin
+        .from('wallet_history')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (!whErr && Array.isArray(whRows)) {
+        walletHistory = whRows.map((w: Record<string, unknown>) => ({
+          id: String(w.id || ''),
+          userId: String(w.user_id || userId),
+          amountMmk: Number(w.amount_mmk) || 0,
+          entryType: String(w.entry_type || 'referral_bonus'),
+          description: String(w.description || ''),
+          referenceId: typeof w.reference_id === 'string' ? w.reference_id : undefined,
+          createdAt: String(w.created_at || new Date().toISOString()),
+        }));
+      }
+    } catch {
+      // ignore if wallet_history table not migrated yet
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        referralCode: ensured.referralCode,
+        referredBy: ensured.referredBy || asReferred?.referrerCode || null,
+        settings,
+        referrals: myReferrals,
+        stats: computeReferralStats(myReferrals),
+        walletHistory,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Referral request failed',
+      },
+    };
+  }
+}
+

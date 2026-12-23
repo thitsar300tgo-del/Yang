@@ -1,4 +1,4 @@
-import { ClipboardList, Home, User, WalletCards } from 'lucide-react';
+import { ClipboardList, Gift, Home, User, WalletCards } from 'lucide-react';
 import type { NavTab } from '../types/store';
 
 interface BottomNavProps {
@@ -12,6 +12,7 @@ export function BottomNav({ activeTab, unreadCount, onSelectTab }: BottomNavProp
     { id: 'home', label: 'Home', icon: Home },
     { id: 'orders', label: 'Orders', icon: ClipboardList },
     { id: 'recharge', label: 'Recharge', icon: WalletCards },
+    { id: 'invite', label: 'Invite', icon: Gift },
     { id: 'account', label: 'Account', icon: User },
   ];
 
@@ -20,7 +21,7 @@ export function BottomNav({ activeTab, unreadCount, onSelectTab }: BottomNavProp
       aria-label="Mobile bottom navigation"
       className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-nav-glass)] backdrop-blur-md border-t border-[var(--border-soft)] shadow-[0_-4px_20px_rgba(0,0,0,0.22)] pb-safe"
     >
-      <div className="max-w-[430px] mx-auto grid grid-cols-4 items-center h-[56px]">
+      <div className="max-w-[430px] mx-auto grid grid-cols-5 items-center h-[56px]">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;

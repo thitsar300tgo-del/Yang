@@ -1857,3 +1857,208 @@ begin
 exception when duplicate_object or undefined_object then
   null;
 end $$;
+
+-- ----------------------------------------------------------------------------
+-- 11. REFERRAL CODE & LINK SYSTEM (သူငယ်ချင်း မိတ်ဆက်ကုတ်)
+-- ----------------------------------------------------------------------------
+alter table public.profiles
+  add column if not exists referral_code text,
+  add column if not exists referred_by text;
+
+alter table public.users_activity
+  add column if not exists referral_code text,
+  add column if not exists referred_by text;
+
+alter table public.shop_settings
+  add column if not exists referral_reward_mmk integer not null default 1000,
+  add column if not exists referral_min_order_mmk integer not null default 5000;
+
+create or replace function public.generate_unique_referral_code()
+returns text
+language plpgsql
+as $$
+declare
+  v_chars text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code text;
+  v_i integer;
+  v_tries integer := 0;
+begin
+  loop
+    v_tries := v_tries + 1;
+    v_code := 'YY-';
+    for v_i in 1..4 loop
+      v_code := v_code || substr(v_chars, 1 + floor(random() * length(v_chars))::int, 1);
+    end loop;
+    if not exists (
+      select 1 from public.profiles where referral_code = v_code
+    ) and not exists (
+      select 1 from public.users_activity where referral_code = v_code
+    ) then
+      return v_code;
+    end if;
+    if v_tries >= 40 then
+      return 'YY-' || upper(substr(md5(random()::text || clock_timestamp()::text), 1, 6));
+    end if;
+  end loop;
+end $$;
+
+-- Backfill existing rows with unique YY-XXXX codes
+do $$
+declare
+  r record;
+  v_code text;
+begin
+  for r in select id from public.profiles where referral_code is null or trim(referral_code) = '' loop
+    v_code := public.generate_unique_referral_code();
+    update public.profiles set referral_code = v_code where id = r.id;
+  end loop;
+
+  for r in select user_id, email, phone_number from public.users_activity where referral_code is null or trim(referral_code) = '' loop
+    select p.referral_code into v_code
+    from public.profiles p
+    where (r.email is not null and lower(p.email) = lower(r.email))
+       or (r.phone_number is not null and p.phone_number = r.phone_number)
+    limit 1;
+    if v_code is null or trim(v_code) = '' then
+      v_code := public.generate_unique_referral_code();
+    end if;
+    update public.users_activity set referral_code = v_code where user_id = r.user_id;
+  end loop;
+end $$;
+
+create unique index if not exists idx_profiles_referral_code_unique
+  on public.profiles (referral_code)
+  where referral_code is not null;
+
+create unique index if not exists idx_users_activity_referral_code_unique
+  on public.users_activity (referral_code)
+  where referral_code is not null;
+
+create table if not exists public.referrals (
+  id text primary key,
+  referrer_id text not null,
+  referrer_name text,
+  referrer_code text,
+  referred_user_id text not null unique,
+  referred_user_name text,
+  referred_user_phone text,
+  reward_amount integer not null default 0 check (reward_amount >= 0),
+  status text not null default 'pending' check (status in ('pending', 'credited')),
+  qualifying_type text,
+  qualifying_ref text,
+  qualifying_amount integer,
+  created_at timestamptz not null default now(),
+  credited_at timestamptz
+);
+
+create index if not exists idx_referrals_referrer_id
+  on public.referrals (referrer_id, created_at desc);
+
+create index if not exists idx_referrals_status
+  on public.referrals (status, created_at desc);
+
+create table if not exists public.wallet_history (
+  id text primary key,
+  user_id text not null,
+  amount_mmk integer not null,
+  entry_type text not null,
+  description text not null,
+  reference_id text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_wallet_history_user_id
+  on public.wallet_history (user_id, created_at desc);
+
+alter table public.referrals enable row level security;
+alter table public.wallet_history enable row level security;
+
+grant select on public.referrals to authenticated;
+grant select on public.wallet_history to authenticated;
+
+drop policy if exists "Users read own referrals" on public.referrals;
+create policy "Users read own referrals"
+  on public.referrals for select to authenticated
+  using (referrer_id = auth.uid()::text or referred_user_id = auth.uid()::text);
+
+drop policy if exists "Users read own wallet history" on public.wallet_history;
+create policy "Users read own wallet history"
+  on public.wallet_history for select to authenticated
+  using (user_id = auth.uid()::text);
+
+-- Atomic helper RPC: Credit referral bonus when a referred user completes first qualifying order/recharge
+create or replace function public.credit_referral_bonus(
+  p_referred_user_id text,
+  p_qualifying_type text,
+  p_qualifying_ref text,
+  p_amount_mmk integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_ref public.referrals%rowtype;
+  v_reward integer;
+  v_min_order integer;
+begin
+  select
+    coalesce(referral_reward_mmk, 1000),
+    coalesce(referral_min_order_mmk, 5000)
+  into v_reward, v_min_order
+  from public.shop_settings
+  where id = 'default';
+
+  if p_amount_mmk < v_min_order then
+    return jsonb_build_object('ok', false, 'reason', 'below_min_order');
+  end if;
+
+  update public.referrals
+  set
+    status = 'credited',
+    reward_amount = greatest(0, v_reward),
+    qualifying_type = p_qualifying_type,
+    qualifying_ref = p_qualifying_ref,
+    qualifying_amount = p_amount_mmk,
+    credited_at = now()
+  where referred_user_id = p_referred_user_id
+    and status = 'pending'
+  returning * into v_ref;
+
+  if not found then
+    return jsonb_build_object('ok', false, 'reason', 'no_pending_referral');
+  end if;
+
+  if v_ref.reward_amount > 0 then
+    update public.users_activity
+    set wallet_balance = wallet_balance + v_ref.reward_amount
+    where user_id = v_ref.referrer_id;
+
+    insert into public.wallet_history (id, user_id, amount_mmk, entry_type, description, reference_id)
+    values (
+      'wh-ref-' || v_ref.id,
+      v_ref.referrer_id,
+      v_ref.reward_amount,
+      'referral_bonus',
+      'Referral Bonus (' || coalesce(v_ref.referred_user_name, 'Friend') || ')',
+      v_ref.id
+    )
+    on conflict (id) do nothing;
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'referral_id', v_ref.id,
+    'referrer_id', v_ref.referrer_id,
+    'reward_amount', v_ref.reward_amount
+  );
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.referrals;
+exception when duplicate_object or undefined_object then
+  null;
+end $$;
+

@@ -17,10 +17,12 @@ import {
   PaymentGuideModal,
   SupportModal,
 } from './components/InfoModals';
+import { InviteView } from './components/InviteView';
 import { OrdersView } from './components/OrdersView';
 import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
 import { PurchaseModal } from './components/PurchaseModal';
 import { RechargeView } from './components/RechargeView';
+import { DEFAULT_REFERRAL_SETTINGS } from './utils/referral';
 import {
   SpinWheelFloatingWidget,
   SpinWheelModal,
@@ -387,6 +389,23 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'invite' && (
+          <InviteView
+            user={store.user}
+            referralCode={store.referralCode}
+            referredBy={store.referredBy}
+            settings={store.shopSettings.referralSettings || DEFAULT_REFERRAL_SETTINGS}
+            referrals={store.customerReferrals}
+            stats={store.referralStats}
+            isLoading={store.isLoadingReferrals}
+            referralError={store.referralError}
+            onRefresh={store.refreshCustomerReferrals}
+            onApplyReferralCode={store.applyReferralCodeForCurrentUser}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onNotify={notify}
+          />
+        )}
+
         {activeTab === 'account' && (
           <AccountView
             user={store.user}
@@ -495,6 +514,9 @@ export default function App() {
         onRejectOrder={store.rejectOrder}
         onUpdateShopSettings={store.updateShopSettings}
         onSaveAvatarPresets={store.saveAvatarPresets}
+        adminReferrals={store.adminReferrals}
+        adminTopReferrers={store.adminTopReferrers}
+        onSaveReferralSettings={store.saveReferralSettings}
         onUpdateAdminPin={store.updateAdminPin}
         onUpdateGame={store.updateGame}
         onAddGameSlot={store.addGameSlot}

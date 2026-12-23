@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Gift,
   KeyRound,
   Loader2,
   Lock,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
+import { getStoredRefCode, normalizeReferralCode } from '../utils/referral';
 import {
   completePasswordResetWithOtp,
   completeSignUpAccount,
@@ -58,6 +60,7 @@ export function AuthModal({ isOpen, onClose, onSuccess, onNotify }: AuthModalPro
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showSignUpPassword, setShowSignUpPassword] = useState(false);
+  const [referralCodeInput, setReferralCodeInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
@@ -99,6 +102,11 @@ export function AuthModal({ isOpen, onClose, onSuccess, onNotify }: AuthModalPro
       setInlineError('');
       setInlineStatus('');
       setShowSwitchToSignInHint(false);
+    } else {
+      const storedRef = getStoredRefCode();
+      if (storedRef) {
+        setReferralCodeInput((prev) => prev || storedRef);
+      }
     }
   }, [isOpen]);
 
@@ -327,11 +335,15 @@ export function AuthModal({ isOpen, onClose, onSuccess, onNotify }: AuthModalPro
         phone: normalizedPhone,
         email: cleanEmail,
         password,
+        referralCode: normalizeReferralCode(referralCodeInput) || undefined,
       });
 
       setInlineStatus('Gmail OTP အတည်ပြုပြီး အကောင့်သစ် ဖွင့်လှစ်ခြင်း အောင်မြင်ပါသည်။');
       onSuccess(result.account, result.walletBalance);
       onNotify('အကောင့်သစ် ဖွင့်လှစ်ခြင်း အောင်မြင်ပါသည်။', 'success');
+      if (result.referralApplyError) {
+        onNotify(result.referralApplyError, 'warn');
+      }
       onClose();
     } catch (err) {
       const msg =
@@ -1141,6 +1153,30 @@ export function AuthModal({ isOpen, onClose, onSuccess, onNotify }: AuthModalPro
                       <Eye className="w-3.5 h-3.5" />
                     )}
                   </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="signup-referral-code"
+                  className="text-[11px] font-semibold text-[var(--theme-page-ink)] flex items-center justify-between"
+                >
+                  <span>Referral Code (မိတ်ဆက်ကုတ် — Optional)</span>
+                  {referralCodeInput.trim() && (
+                    <span className="text-[10px] font-bold text-amber-300">Auto-filled</span>
+                  )}
+                </label>
+                <div className="relative flex items-center">
+                  <Gift className="w-3.5 h-3.5 absolute left-3 text-amber-400 pointer-events-none" />
+                  <input
+                    id="signup-referral-code"
+                    type="text"
+                    value={referralCodeInput}
+                    onChange={(e) => setReferralCodeInput(e.target.value.toUpperCase())}
+                    placeholder="YY-XXXX"
+                    maxLength={12}
+                    className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono-num text-xs uppercase tracking-wider text-[var(--ink-main)] outline-none focus:border-[var(--theme-accent-text)]"
+                  />
                 </div>
               </div>
 

@@ -171,6 +171,12 @@ export function AccountView({
       onClick: () => onNavigateTab('recharge'),
     },
     {
+      label: 'Invite Friends (သူငယ်ချင်း မိတ်ဆက်ကုတ်)',
+      meta: user?.referralCode ? user.referralCode : 'Earn Bonus',
+      icon: Gift,
+      onClick: () => onNavigateTab('invite'),
+    },
+    {
       label: 'Messages & Announcements',
       meta: unreadCount > 0 ? `${unreadCount} unread` : 'Inbox',
       icon: MessageSquareText,

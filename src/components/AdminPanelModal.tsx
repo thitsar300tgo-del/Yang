@@ -84,12 +84,15 @@ import type {
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
+  ReferralRecord,
+  ReferralSettings,
   ServerRegion,
   ShopSettings,
   SpinDepositRule,
   SpinWheelSegment,
   SpinWheelSettings,
   TelegramWebhookStatus,
+  TopReferrerSummary,
   UserWarningLevel,
   UserWarningRecord,
   VipBadgeColor,
@@ -152,6 +155,7 @@ import {
   resolveGameInputConfig,
 } from '../utils/gameInput';
 import { AdminAvatarManagerPanel } from './AdminAvatarManagerPanel';
+import { AdminReferralManagerPanel } from './AdminReferralManagerPanel';
 import { SeasonalManagerPanel } from './SeasonalManagerPanel';
 import { SpinWheelSvg } from './SpinWheelWidget';
 
@@ -343,6 +347,9 @@ interface AdminPanelModalProps {
     error?: string;
   }>;
   onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
+  adminReferrals?: ReferralRecord[];
+  adminTopReferrers?: TopReferrerSummary[];
+  onSaveReferralSettings?: (next: ReferralSettings) => Promise<{ ok: boolean; error?: string }>;
 }
 
 type AdminTab =
@@ -356,6 +363,7 @@ type AdminTab =
   | 'newsbanner'
   | 'seasonal'
   | 'avatars'
+  | 'referrals'
   | 'wallets'
   | 'warnings'
   | 'banned'
@@ -467,6 +475,9 @@ export function AdminPanelModal({
   onRejectOrder,
   onUpdateShopSettings,
   onSaveAvatarPresets,
+  adminReferrals = [],
+  adminTopReferrers = [],
+  onSaveReferralSettings,
   onUpdateAdminPin,
   onUpdateGame,
   onAddGameSlot,
@@ -3461,6 +3472,19 @@ export function AdminPanelModal({
                 <span className="truncate">
                   Avatars ({(shopSettings?.avatarPresets || []).filter((a) => a.isActive).length})
                 </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('referrals')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'referrals'
+                    ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] shadow-xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                }`}
+              >
+                <Gift className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Referrals ({adminReferrals.length})</span>
               </button>
 
               <button
@@ -9307,6 +9331,24 @@ export function AdminPanelModal({
                     onUpdateShopSettings({ avatarPresets: nextPresets });
                   }
                 }}
+                onNotify={onNotify}
+              />
+            )}
+
+            {/* TAB: REFERRAL CODE & LINK SYSTEM MANAGER */}
+            {activeTab === 'referrals' && (
+              <AdminReferralManagerPanel
+                settings={shopSettings?.referralSettings}
+                referrals={adminReferrals}
+                topReferrers={adminTopReferrers}
+                onSaveSettings={async (next) => {
+                  if (onSaveReferralSettings) {
+                    return onSaveReferralSettings(next);
+                  }
+                  onUpdateShopSettings({ referralSettings: next });
+                  return { ok: true };
+                }}
+                onRefresh={() => onRefreshCloud?.()}
                 onNotify={onNotify}
               />
             )}

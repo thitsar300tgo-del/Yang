@@ -9,6 +9,7 @@ import {
   handleAdminSnapshot,
   handleCustomerHistory,
   handleCustomerPasswordAction,
+  handleCustomerReferral,
   handleHealth,
   handleNotifyOrder,
   handleNotifyRecharge,
@@ -154,6 +155,34 @@ async function bootstrapServer() {
       res.status(result.statusCode).json(result.payload);
     } catch (err) {
       console.error('[server:/api/customer/password-action] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.get('/api/customer/referral', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCustomerReferral(authHeader, 'GET');
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:GET /api/customer/referral] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.post('/api/customer/referral', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCustomerReferral(authHeader, 'POST', req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/customer/referral] Unexpected error:', err);
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Internal server error',

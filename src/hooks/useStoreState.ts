@@ -13,14 +13,17 @@ import {
   createCloudOrder,
   createCloudRecharge,
   deriveUserIdFromPhone,
+  applyCustomerReferralCode,
   fetchAdminCloudSnapshot,
   fetchCloudSnapshot,
+  fetchCustomerReferralData,
   notifyTelegramOrder,
   notifyTelegramRecharge,
   performAdminCloudAction,
   playCloudSpinWheel,
   removeLocalDirectoryEntry,
   saveCustomerAvatarToCloud,
+  saveCustomerReferralCodeToCloud,
   syncShopSettingsToCloud,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
@@ -42,18 +45,29 @@ import type {
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
+  ReferralRecord,
+  ReferralSettings,
   SavedGameId,
   ServerRegion,
   ShopSettings,
   SpinWheelSegment,
   SpinWheelSettings,
   TelegramWebhookStatus,
+  TopReferrerSummary,
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
   VipClaimRecord,
   VipTier,
+  WalletHistoryRecord,
 } from '../types/store';
+import {
+  DEFAULT_REFERRAL_SETTINGS,
+  captureRefCodeFromUrl,
+  generateReferralCode,
+  normalizeReferralCode,
+  sanitizeReferralSettings,
+} from '../utils/referral';
 import {
   DEFAULT_BAN_REASON,
   findActiveBanInList,
@@ -147,6 +161,7 @@ const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   newsEvents: resolveNewsEvents(),
   seasonalManager: DEFAULT_SEASONAL_MANAGER_SETTINGS,
   avatarPresets: [],
+  referralSettings: DEFAULT_REFERRAL_SETTINGS,
 };
 
 function readArrayStorage<T>(key: string, fallback: T[]): T[] {
@@ -433,6 +448,7 @@ export function useStoreState() {
       spinWheel: resolveSpinWheelSettings(stored.spinWheel),
       seasonalManager: resolveSeasonalManagerSettings(stored.seasonalManager),
       avatarPresets: sanitizeAvatarPresets(stored.avatarPresets),
+      referralSettings: sanitizeReferralSettings(stored.referralSettings),
     };
   });
   const [games, setGames] = useState<GameItem[]>(() =>
@@ -455,6 +471,19 @@ export function useStoreState() {
   const [adminOrders, setAdminOrders] = useState<OrderRecord[]>([]);
   const [adminRecharges, setAdminRecharges] = useState<RechargeRecord[]>([]);
   const [adminVipClaims, setAdminVipClaims] = useState<VipClaimRecord[]>([]);
+  const [adminReferrals, setAdminReferrals] = useState<ReferralRecord[]>([]);
+  const [adminTopReferrers, setAdminTopReferrers] = useState<TopReferrerSummary[]>([]);
+  const [referralCode, setReferralCode] = useState<string>('');
+  const [referredBy, setReferredBy] = useState<string | null>(null);
+  const [customerReferrals, setCustomerReferrals] = useState<ReferralRecord[]>([]);
+  const [referralStats, setReferralStats] = useState({
+    totalInvited: 0,
+    successfulFriends: 0,
+    totalEarnedMmk: 0,
+  });
+  const [referralWalletHistory, setReferralWalletHistory] = useState<WalletHistoryRecord[]>([]);
+  const [isLoadingReferrals, setIsLoadingReferrals] = useState(false);
+  const [referralError, setReferralError] = useState<string | null>(null);
   const [adminSyncError, setAdminSyncError] = useState<string | null>(null);
   const [adminServiceRoleConfigured, setAdminServiceRoleConfigured] = useState(true);
   const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
@@ -708,6 +737,10 @@ export function useStoreState() {
                 snapshot.shopSettings?.avatarPresets !== undefined
                   ? sanitizeAvatarPresets(snapshot.shopSettings.avatarPresets)
                   : sanitizeAvatarPresets(prev.avatarPresets),
+              referralSettings:
+                snapshot.shopSettings?.referralSettings !== undefined
+                  ? sanitizeReferralSettings(snapshot.shopSettings.referralSettings)
+                  : sanitizeReferralSettings(prev.referralSettings),
             }));
           }
           if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));
@@ -1120,6 +1153,14 @@ export function useStoreState() {
             setAdminBannedUsers(res.bannedUsers || []);
             setAdminUserWarnings(res.userWarnings || []);
             setAdminCustomerWallets(res.customerWallets || []);
+            if (Array.isArray(res.referrals)) setAdminReferrals(res.referrals);
+            if (Array.isArray(res.topReferrers)) setAdminTopReferrers(res.topReferrers);
+            if (res.referralSettings) {
+              setShopSettings((prev) => ({
+                ...prev,
+                referralSettings: sanitizeReferralSettings(res.referralSettings),
+              }));
+            }
             setAdminSyncError(null);
             setAdminServiceRoleConfigured(res.serviceRoleConfigured !== false);
             return true;
@@ -1999,6 +2040,162 @@ export function useStoreState() {
       });
     }
   }, []);
+
+  const refreshCustomerReferrals = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+    referralCode: string;
+  }> => {
+    const activeUser = latestRef.current.user;
+    if (!activeUser) {
+      setReferralCode('');
+      setReferredBy(null);
+      setCustomerReferrals([]);
+      setReferralStats({ totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 });
+      setReferralWalletHistory([]);
+      setReferralError(null);
+      return { ok: false, error: 'Please sign in first.', referralCode: '' };
+    }
+
+    const fallbackCode =
+      normalizeReferralCode(activeUser.referralCode) ||
+      generateReferralCode(activeUser.userId || activeUser.phone || activeUser.email);
+
+    // Immediately show deterministic code so UI never stalls on YY-.... or Generating link...
+    setReferralCode((prev) => normalizeReferralCode(prev) || fallbackCode);
+    setIsLoadingReferrals(true);
+    setReferralError(null);
+
+    try {
+      const res = await fetchCustomerReferralData();
+      if (res.ok) {
+        const resolvedCode = normalizeReferralCode(res.referralCode) || fallbackCode;
+        setReferralCode(resolvedCode);
+        setReferredBy(res.referredBy ?? null);
+        setCustomerReferrals(res.referrals);
+        setReferralStats(res.stats);
+        setReferralWalletHistory(res.walletHistory);
+        if (res.settings) {
+          setShopSettings((prev) => ({
+            ...prev,
+            referralSettings: sanitizeReferralSettings(res.settings),
+          }));
+        }
+        if (activeUser.referralCode !== resolvedCode) {
+          const updatedUser = { ...activeUser, referralCode: resolvedCode };
+          latestRef.current.user = updatedUser;
+          setUser(updatedUser);
+          writeStorage(STORAGE_KEYS.user, updatedUser);
+        }
+        if (!res.referralCode) {
+          void saveCustomerReferralCodeToCloud({
+            userId: activeUser.userId,
+            referralCode: resolvedCode,
+          });
+        }
+        setReferralError(null);
+        return { ok: true, referralCode: resolvedCode };
+      }
+
+      // Server unavailable or missing code: persist deterministic fallback directly to profile DB
+      setReferralCode(fallbackCode);
+      if (activeUser.referralCode !== fallbackCode) {
+        const updatedUser = { ...activeUser, referralCode: fallbackCode };
+        latestRef.current.user = updatedUser;
+        setUser(updatedUser);
+        writeStorage(STORAGE_KEYS.user, updatedUser);
+      }
+      void saveCustomerReferralCodeToCloud({
+        userId: activeUser.userId,
+        referralCode: fallbackCode,
+      });
+      const errMsg = res.error || 'Could not sync referral history from server.';
+      setReferralError(errMsg);
+      return { ok: false, error: errMsg, referralCode: fallbackCode };
+    } catch (err) {
+      setReferralCode(fallbackCode);
+      void saveCustomerReferralCodeToCloud({
+        userId: activeUser.userId,
+        referralCode: fallbackCode,
+      });
+      const errMsg = err instanceof Error ? err.message : 'Referral refresh failed';
+      setReferralError(errMsg);
+      return { ok: false, error: errMsg, referralCode: fallbackCode };
+    } finally {
+      setIsLoadingReferrals(false);
+    }
+  }, []);
+
+  const applyReferralCodeForCurrentUser = useCallback(
+    async (rawCode: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await applyCustomerReferralCode(rawCode);
+      if (res.ok) {
+        if (res.referralCode) setReferralCode(res.referralCode);
+        if (res.referredBy) setReferredBy(res.referredBy);
+        void refreshCustomerReferrals();
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    [refreshCustomerReferrals],
+  );
+
+  const saveReferralSettings = useCallback(
+    async (next: ReferralSettings): Promise<{ ok: boolean; error?: string }> => {
+      const clean = sanitizeReferralSettings(next);
+      const nextShopSettings: ShopSettings = {
+        ...latestRef.current.shopSettings,
+        referralSettings: clean,
+      };
+      latestRef.current.shopSettings = nextShopSettings;
+      setShopSettings((prev) => ({
+        ...prev,
+        referralSettings: clean,
+      }));
+      writeStorage(STORAGE_KEYS.shopSettings, nextShopSettings);
+
+      const adminPin = adminPinRef.current;
+      if (adminPin) {
+        const serverRes = await performAdminCloudAction({
+          adminPin,
+          action: 'save_referral_settings',
+          settings: clean,
+        });
+        if (!serverRes.ok) {
+          return { ok: false, error: serverRes.error || 'Failed to save referral settings' };
+        }
+      } else if (isSupabaseConfigured) {
+        await syncShopSettingsToCloud({
+          shopSettings: nextShopSettings,
+          games: latestRef.current.games,
+          paymentAccounts: latestRef.current.paymentAccounts,
+          promoSlides: latestRef.current.promoSlides,
+        });
+      }
+      return { ok: true };
+    },
+    [],
+  );
+
+  useEffect(() => {
+    captureRefCodeFromUrl();
+  }, []);
+
+  useEffect(() => {
+    if (user?.userId) {
+      const immediateCode =
+        normalizeReferralCode(user.referralCode) ||
+        generateReferralCode(user.userId || user.phone || user.email);
+      setReferralCode((prev) => normalizeReferralCode(prev) || immediateCode);
+      void refreshCustomerReferrals();
+    } else {
+      setReferralCode('');
+      setReferredBy(null);
+      setCustomerReferrals([]);
+      setReferralStats({ totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 });
+      setReferralWalletHistory([]);
+      setReferralError(null);
+    }
+  }, [user?.userId, refreshCustomerReferrals]);
 
   const verifyAdminPin = useCallback(
     async (candidatePin: string): Promise<boolean> => {
@@ -3764,6 +3961,18 @@ export function useStoreState() {
     adminBannedUsers,
     adminUserWarnings,
     adminCustomerWallets,
+    adminReferrals,
+    adminTopReferrers,
+    referralCode,
+    referredBy,
+    customerReferrals,
+    referralStats,
+    referralWalletHistory,
+    isLoadingReferrals,
+    referralError,
+    refreshCustomerReferrals,
+    applyReferralCodeForCurrentUser,
+    saveReferralSettings,
     adminSyncError,
     adminServiceRoleConfigured,
     vipSummary,

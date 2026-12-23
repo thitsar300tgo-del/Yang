@@ -11,6 +11,8 @@ import type {
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
+  ReferralRecord,
+  ReferralSettings,
   SeasonalManagerSettings,
   ServerRegion,
   ShopSettings,
@@ -18,11 +20,13 @@ import type {
   SpinWheelSettings,
   SupportContactSettings,
   TelegramWebhookStatus,
+  TopReferrerSummary,
   UserAccount,
   UserWarningLevel,
   UserWarningRecord,
   VipClaimRecord,
   VipTier,
+  WalletHistoryRecord,
 } from '../types/store';
 import {
   DEFAULT_BAN_REASON,
@@ -39,6 +43,11 @@ import {
 } from '../utils/newsAndBanner';
 import { resolveSeasonalManagerSettings } from '../utils/seasonalOverlay';
 import { sanitizeAvatarPresets } from '../utils/avatars';
+import {
+  clearStoredRefCode,
+  normalizeReferralCode,
+  sanitizeReferralSettings,
+} from '../utils/referral';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -1028,6 +1037,21 @@ export async function fetchCloudSnapshot(
       avatarPresets = sanitizeAvatarPresets(rawAvatarPresets);
     }
 
+    let referralSettings: ReferralSettings | undefined;
+    const rawReferralSettings =
+      rawGiveawaysObj?.referralSettings &&
+      typeof rawGiveawaysObj.referralSettings === 'object' &&
+      !Array.isArray(rawGiveawaysObj.referralSettings)
+        ? rawGiveawaysObj.referralSettings
+        : rawSupportObj?.referralSettingsFallback &&
+            typeof rawSupportObj.referralSettingsFallback === 'object' &&
+            !Array.isArray(rawSupportObj.referralSettingsFallback)
+          ? rawSupportObj.referralSettingsFallback
+          : undefined;
+    if (rawReferralSettings) {
+      referralSettings = sanitizeReferralSettings(rawReferralSettings);
+    }
+
     shopSettings = {
       shopName: s.shop_name || undefined,
       shopTagline: s.shop_tagline || undefined,
@@ -1042,6 +1066,7 @@ export async function fetchCloudSnapshot(
       newsEvents,
       seasonalManager,
       avatarPresets,
+      referralSettings,
     };
     if (Array.isArray(s.custom_items) && s.custom_items.length > 0) {
       games = s.custom_items
@@ -1449,9 +1474,11 @@ export async function completeSignUpAccount(params: {
   phone: string;
   email: string;
   password: string;
+  referralCode?: string;
 }): Promise<{
   account: UserAccount;
   walletBalance?: number;
+  referralApplyError?: string;
 }> {
   if (!isSupabaseConfigured || !supabase) {
     throw new Error(
@@ -1552,6 +1579,20 @@ export async function completeSignUpAccount(params: {
     name: cleanName,
   });
 
+  let ownReferralCode: string | undefined;
+  let referredBy: string | undefined;
+  let referralApplyError: string | undefined;
+  const candidateRefCode = normalizeReferralCode(params.referralCode);
+  if (candidateRefCode) {
+    const applyRes = await applyCustomerReferralCode(candidateRefCode);
+    if (applyRes.ok) {
+      ownReferralCode = applyRes.referralCode;
+      referredBy = applyRes.referredBy;
+    } else {
+      referralApplyError = applyRes.error;
+    }
+  }
+
   return {
     account: {
       userId,
@@ -1560,8 +1601,11 @@ export async function completeSignUpAccount(params: {
       email: cleanEmail,
       verifiedAt: nowIso,
       lastLoginAt: nowIso,
+      referralCode: ownReferralCode,
+      referredBy,
     },
     walletBalance,
+    referralApplyError,
   };
 }
 
@@ -2207,12 +2251,20 @@ export async function syncShopSettingsToCloud(params: {
         : Array.isArray(existingGiveawaysObj.avatarPresets)
           ? sanitizeAvatarPresets(existingGiveawaysObj.avatarPresets)
           : undefined;
+  const referralSettingsPayload = params.shopSettings.referralSettings
+    ? sanitizeReferralSettings(params.shopSettings.referralSettings)
+    : existingSupportObj.referralSettingsFallback
+      ? sanitizeReferralSettings(existingSupportObj.referralSettingsFallback)
+      : existingGiveawaysObj.referralSettings
+        ? sanitizeReferralSettings(existingGiveawaysObj.referralSettings)
+        : undefined;
 
   const giveawaysPayload =
     mainBannerPayload !== undefined ||
     newsEventsPayload !== undefined ||
     seasonalManagerPayload !== undefined ||
-    avatarPresetsPayload !== undefined
+    avatarPresetsPayload !== undefined ||
+    referralSettingsPayload !== undefined
       ? {
           ...existingGiveawaysObj,
           ...(mainBannerPayload !== undefined ? { mainBanner: mainBannerPayload } : {}),
@@ -2222,6 +2274,9 @@ export async function syncShopSettingsToCloud(params: {
             : {}),
           ...(avatarPresetsPayload !== undefined
             ? { avatarPresets: avatarPresetsPayload }
+            : {}),
+          ...(referralSettingsPayload !== undefined
+            ? { referralSettings: referralSettingsPayload }
             : {}),
         }
       : undefined;
@@ -2233,6 +2288,9 @@ export async function syncShopSettingsToCloud(params: {
     ...(existingSupportObj.spinUsageByDay !== undefined
       ? { spinUsageByDay: existingSupportObj.spinUsageByDay }
       : {}),
+    ...(existingSupportObj.referralsFallback !== undefined
+      ? { referralsFallback: existingSupportObj.referralsFallback }
+      : {}),
     ...(params.shopSettings.supportContact || {}),
     ...(vipPayload ? { vipLevelsFallback: vipPayload } : {}),
     ...(spinWheelPayload ? { spinWheelFallback: spinWheelPayload } : {}),
@@ -2243,6 +2301,9 @@ export async function syncShopSettingsToCloud(params: {
       : {}),
     ...(avatarPresetsPayload !== undefined
       ? { avatarPresetsFallback: avatarPresetsPayload }
+      : {}),
+    ...(referralSettingsPayload !== undefined
+      ? { referralSettingsFallback: referralSettingsPayload }
       : {}),
   };
 
@@ -3648,6 +3709,9 @@ export interface AdminCloudSnapshotResponse {
   bannedUsers: BannedUserRecord[];
   userWarnings: UserWarningRecord[];
   customerWallets: CustomerWalletRecord[];
+  referralSettings?: ReferralSettings;
+  referrals?: ReferralRecord[];
+  topReferrers?: TopReferrerSummary[];
   error?: string;
 }
 
@@ -3673,6 +3737,9 @@ export async function fetchAdminCloudSnapshot(
       bannedUsers?: DbBannedUserRow[];
       userWarnings?: DbUserWarningRow[];
       customerWallets?: DbCustomerWalletRow[];
+      referralSettings?: ReferralSettings;
+      referrals?: ReferralRecord[];
+      topReferrers?: TopReferrerSummary[];
       error?: string;
     };
 
@@ -3709,6 +3776,11 @@ export async function fetchAdminCloudSnapshot(
       customerWallets: Array.isArray(data.customerWallets)
         ? data.customerWallets.map(mapCustomerWalletRowToRecord)
         : [],
+      referralSettings: data.referralSettings
+        ? sanitizeReferralSettings(data.referralSettings)
+        : undefined,
+      referrals: Array.isArray(data.referrals) ? data.referrals : [],
+      topReferrers: Array.isArray(data.topReferrers) ? data.topReferrers : [],
     };
   } catch (err) {
     return {
@@ -3742,6 +3814,7 @@ export type AdminActionKind =
   | 'deduct_wallet'
   | 'add_wallet'
   | 'delete_user_account'
+  | 'save_referral_settings'
   | 'get_telegram_status'
   | 'sync_telegram_webhook';
 
@@ -3769,6 +3842,7 @@ export async function performAdminCloudAction(params: {
   customMessage?: string;
   amount?: number;
   origin?: string;
+  settings?: ReferralSettings;
 }): Promise<{
   ok: boolean;
   serviceRoleConfigured?: boolean;
@@ -3783,6 +3857,7 @@ export async function performAdminCloudAction(params: {
   actualAdded?: number;
   deletedAccount?: DeletedAccountSummary | null;
   telegramStatus?: TelegramWebhookStatus;
+  referralSettings?: ReferralSettings;
   error?: string;
 }> {
   try {
@@ -3804,6 +3879,7 @@ export async function performAdminCloudAction(params: {
           customMessage: params.customMessage,
           amount: params.amount,
           origin: params.origin,
+          settings: params.settings,
         }),
       },
       { maxRetries: 2, retryDelayMs: 1500 },
@@ -3890,3 +3966,189 @@ export async function performAdminCloudAction(params: {
     };
   }
 }
+
+export interface CustomerReferralResponse {
+  ok: boolean;
+  referralCode?: string;
+  referredBy?: string | null;
+  settings?: ReferralSettings;
+  referrals: ReferralRecord[];
+  stats: {
+    totalInvited: number;
+    successfulFriends: number;
+    totalEarnedMmk: number;
+  };
+  walletHistory: WalletHistoryRecord[];
+  error?: string;
+}
+
+export async function fetchCustomerReferralData(): Promise<CustomerReferralResponse> {
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      ok: false,
+      referrals: [],
+      stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      walletHistory: [],
+      error: 'Supabase is not configured.',
+    };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return {
+        ok: false,
+        referrals: [],
+        stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+        walletHistory: [],
+        error: 'Authentication required.',
+      };
+    }
+    const res = await fetch('/api/customer/referral', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as Partial<CustomerReferralResponse>;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        referrals: [],
+        stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+        walletHistory: [],
+        error: data.error || `Referral load failed (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      referralCode: data.referralCode,
+      referredBy: data.referredBy ?? null,
+      settings: data.settings ? sanitizeReferralSettings(data.settings) : undefined,
+      referrals: Array.isArray(data.referrals) ? data.referrals : [],
+      stats: data.stats || { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      walletHistory: Array.isArray(data.walletHistory) ? data.walletHistory : [],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      referrals: [],
+      stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      walletHistory: [],
+      error: err instanceof Error ? err.message : 'Referral request failed',
+    };
+  }
+}
+
+export async function applyCustomerReferralCode(
+  rawCode: string,
+): Promise<{
+  ok: boolean;
+  referral?: ReferralRecord;
+  referralCode?: string;
+  referredBy?: string;
+  error?: string;
+}> {
+  const cleanCode = normalizeReferralCode(rawCode);
+  if (!cleanCode) {
+    return {
+      ok: false,
+      error: 'မိတ်ဆက်ကုတ် (Referral Code) ပုံစံ မမှန်ကန်ပါ။ (ဥပမာ: YY-AB12)',
+    };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Authentication required.' };
+    }
+    const res = await fetch('/api/customer/referral', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ action: 'apply', referralCode: cleanCode }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      referral?: ReferralRecord;
+      referralCode?: string;
+      referredBy?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || `Referral apply failed (HTTP ${res.status})`,
+      };
+    }
+    clearStoredRefCode();
+    return {
+      ok: true,
+      referral: data.referral,
+      referralCode: data.referralCode,
+      referredBy: data.referredBy,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Referral apply failed',
+    };
+  }
+}
+
+export async function saveCustomerReferralCodeToCloud(params: {
+  userId?: string;
+  referralCode: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanCode = normalizeReferralCode(params.referralCode);
+  if (!cleanCode) {
+    return { ok: false, error: 'Invalid referral code' };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Supabase is not configured' };
+  }
+  try {
+    const { data: userRes } = await supabase.auth.getUser();
+    const authUser = userRes?.user;
+    if (authUser) {
+      const existingMeta = (authUser.user_metadata || {}) as Record<string, unknown>;
+      if (existingMeta.referral_code !== cleanCode) {
+        await supabase.auth
+          .updateUser({
+            data: {
+              ...existingMeta,
+              referral_code: cleanCode,
+            },
+          })
+          .catch(() => {});
+      }
+      await Promise.resolve(
+        supabase
+          .from('profiles')
+          .update({ referral_code: cleanCode })
+          .eq('id', authUser.id),
+      ).catch(() => {});
+    }
+    if (params.userId) {
+      await Promise.resolve(
+        supabase
+          .from('users_activity')
+          .update({ referral_code: cleanCode })
+          .eq('user_id', params.userId),
+      ).catch(() => {});
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not save referral code',
+    };
+  }
+}
+
+
