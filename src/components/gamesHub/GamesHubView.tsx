@@ -32,6 +32,14 @@ interface GamesHubViewProps {
   user: UserAccount | null;
   walletBalance: number;
   onAdjustLiveWallet: (deltaMmk: number, summary: string) => void;
+  onSettleGameRound?: (params: {
+    action: 'reserve' | 'settle' | 'refund';
+    roundId: string;
+    gameId: string;
+    stakeMmk: number;
+    payoutMmk?: number;
+    summary?: string;
+  }) => Promise<{ ok: boolean; walletBalance?: number; duplicate?: boolean; error?: string }>;
   onUpdateSettings: (next: GamesHubSettings) => void;
   onRequireLogin: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'warn' | 'error') => void;
@@ -53,6 +61,7 @@ export function GamesHubView({
   user,
   walletBalance,
   onAdjustLiveWallet,
+  onSettleGameRound,
   onUpdateSettings,
   onRequireLogin,
   onNotify,
@@ -72,6 +81,10 @@ export function GamesHubView({
 
   const lastSavedPlaysRef = useRef<string>('');
   const didMountPlaysRef = useRef(false);
+  const activeRoundByGameRef = useRef<
+    Record<string, { roundId: string; stakeMmk: number; reservePromise?: Promise<{ ok: boolean }> }>
+  >({});
+  const settledRoundIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!didMountPlaysRef.current) {
@@ -124,7 +137,29 @@ export function GamesHubView({
         return { ok: false, error: 'MMK Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။' };
       }
 
-      onAdjustLiveWallet(-cleanStake, `${cfg.name} bet`);
+      const roundId = `rnd-${gameId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      if (onSettleGameRound) {
+        const reservePromise = onSettleGameRound({
+          action: 'reserve',
+          roundId,
+          gameId,
+          stakeMmk: cleanStake,
+          summary: `${cfg.name} bet`,
+        }).then((res) => {
+          if (!res.ok) {
+            if (activeRoundByGameRef.current[gameId]?.roundId === roundId) {
+              delete activeRoundByGameRef.current[gameId];
+            }
+            onNotify(res.error || 'Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။', 'error');
+          }
+          return res;
+        });
+        activeRoundByGameRef.current[gameId] = { roundId, stakeMmk: cleanStake, reservePromise };
+      } else {
+        activeRoundByGameRef.current[gameId] = { roundId, stakeMmk: cleanStake };
+        onAdjustLiveWallet(-cleanStake, `${cfg.name} bet`);
+      }
 
       const contrib = Math.round((cleanStake * cfg.jackpotContributionPercent) / 100);
       if (contrib > 0) {
@@ -140,12 +175,36 @@ export function GamesHubView({
 
       return { ok: true };
     },
-    [hub, onAdjustLiveWallet, onRequireLogin, onUpdateSettings, user, walletBalance],
+    [hub, onAdjustLiveWallet, onNotify, onRequireLogin, onSettleGameRound, onUpdateSettings, user, walletBalance],
   );
 
   const handleSettleRound = useCallback(
     (payload: MiniGameRoundPayload): MiniGameSettlement => {
       const cfg = hub.games[payload.gameId];
+      const activeRound = activeRoundByGameRef.current[payload.gameId];
+      const resolvedRoundId =
+        payload.roundId ||
+        activeRound?.roundId ||
+        `rnd-${payload.gameId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      // Prevent duplicate settlement of the same roundId
+      if (settledRoundIdsRef.current.has(resolvedRoundId)) {
+        return {
+          ok: true,
+          appliedMultiplier: 0,
+          payoutMmk: 0,
+          bonusMmk: 0,
+          jackpotWonMmk: 0,
+          capped: false,
+        };
+      }
+      settledRoundIdsRef.current.add(resolvedRoundId);
+      if (settledRoundIdsRef.current.size > 200) {
+        const oldest = settledRoundIdsRef.current.values().next().value;
+        if (oldest) settledRoundIdsRef.current.delete(oldest);
+      }
+      delete activeRoundByGameRef.current[payload.gameId];
+
       const capped = payload.rawMultiplier > cfg.multiplierCap;
       const mult = Number(Math.min(Math.max(0, payload.rawMultiplier), cfg.multiplierCap).toFixed(2));
       const basePayout = Math.round(payload.stakeMmk * mult);
@@ -171,14 +230,33 @@ export function GamesHubView({
       }
 
       const total = basePayout + bonusMmk + jackpotWonMmk;
-      if (total > 0) {
+      if (onSettleGameRound) {
+        const pendingReserve = activeRound?.reservePromise;
+        void (async () => {
+          if (pendingReserve) {
+            const reserveRes = await pendingReserve;
+            if (!reserveRes.ok) return;
+          }
+          const res = await onSettleGameRound({
+            action: 'settle',
+            roundId: resolvedRoundId,
+            gameId: payload.gameId,
+            stakeMmk: Math.round(payload.stakeMmk),
+            payoutMmk: total,
+            summary: `${cfg.name} payout (${mult}x)`,
+          });
+          if (!res.ok && total > 0) {
+            onNotify(res.error || 'Round settlement sync error.', 'warn');
+          }
+        })();
+      } else if (total > 0) {
         onAdjustLiveWallet(total, `${cfg.name} payout (${mult}x)`);
       }
 
       setRecentPlays((prev) =>
         [
           {
-            id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            id: resolvedRoundId,
             gameName: cfg.name,
             stakeMmk: payload.stakeMmk,
             mult,
@@ -191,7 +269,7 @@ export function GamesHubView({
 
       return { ok: true, appliedMultiplier: mult, payoutMmk: total, bonusMmk, jackpotWonMmk, capped };
     },
-    [hub, onAdjustLiveWallet, onUpdateSettings],
+    [hub, onAdjustLiveWallet, onNotify, onSettleGameRound, onUpdateSettings],
   );
 
   const selectedConfig = selectedId ? hub.games[selectedId] : null;

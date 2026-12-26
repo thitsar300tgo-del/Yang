@@ -319,8 +319,11 @@ interface AdminPanelModalProps {
     userName?: string;
     amount: number;
     note?: string;
+    adjustmentId?: string;
   }) => Promise<{
     ok: boolean;
+    duplicate?: boolean;
+    adjustmentId?: string;
     previousBalance?: number;
     newBalance?: number;
     actualAdded?: number;
@@ -654,6 +657,7 @@ export function AdminPanelModal({
   const [addWalletNoteInput, setAddWalletNoteInput] = useState('');
   const [isSubmittingDeduct, setIsSubmittingDeduct] = useState(false);
   const [isSubmittingAddWallet, setIsSubmittingAddWallet] = useState(false);
+  const addWalletLockRef = useRef(false);
   const [walletSearchInput, setWalletSearchInput] = useState('');
   const [deductModalTarget, setDeductModalTarget] = useState<{
     userId?: string;
@@ -1649,7 +1653,7 @@ export function AdminPanelModal({
 
   const handleSubmitAddWalletForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onAddWallet || isSubmittingAddWallet) return;
+    if (!onAddWallet || isSubmittingAddWallet || addWalletLockRef.current) return;
     const email = deductEmailInput.trim();
     const phone = deductPhoneInput.trim();
     const userId = deductUserIdInput.trim();
@@ -1669,6 +1673,8 @@ export function AdminPanelModal({
       return;
     }
 
+    const adjustmentId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    addWalletLockRef.current = true;
     setIsSubmittingAddWallet(true);
     try {
       const res = await onAddWallet({
@@ -1678,13 +1684,18 @@ export function AdminPanelModal({
         userName: userName || undefined,
         amount: parsedAmount,
         note: note || undefined,
+        adjustmentId,
       });
       if (!res.ok) {
         onNotify(res.error || 'Wallet balance addition failed.', 'error');
         return;
       }
+      if (res.duplicate) {
+        onNotify('ဤ adjustment ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည် (Duplicate blocked)။', 'info');
+        return;
+      }
       const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
-      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal + parsedAmount;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal;
       const added = typeof res.actualAdded === 'number' ? res.actualAdded : parsedAmount;
       setAddWalletNoteInput('');
       onNotify(
@@ -1692,19 +1703,22 @@ export function AdminPanelModal({
         'success',
       );
     } finally {
+      addWalletLockRef.current = false;
       setIsSubmittingAddWallet(false);
     }
   };
 
   const handleConfirmQuickAddModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!addModalTarget || !onAddWallet || isSubmittingAddWallet) return;
+    if (!addModalTarget || !onAddWallet || isSubmittingAddWallet || addWalletLockRef.current) return;
     const parsedAmount = Math.round(Number(addModalAmountInput.replace(/,/g, '').trim()));
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       onNotify('ပေါင်းထည့်မည့် MMK ပမာဏကို 0 ထက်ကြီးသော ဂဏန်းဖြင့် ထည့်သွင်းပါ။', 'warn');
       return;
     }
 
+    const adjustmentId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    addWalletLockRef.current = true;
     setIsSubmittingAddWallet(true);
     try {
       const res = await onAddWallet({
@@ -1714,13 +1728,19 @@ export function AdminPanelModal({
         userName: addModalTarget.userName,
         amount: parsedAmount,
         note: addModalNoteInput.trim() || undefined,
+        adjustmentId,
       });
       if (!res.ok) {
         onNotify(res.error || 'Wallet balance addition failed.', 'error');
         return;
       }
+      if (res.duplicate) {
+        setAddModalTarget(null);
+        onNotify('ဤ adjustment ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည် (Duplicate blocked)။', 'info');
+        return;
+      }
       const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
-      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal + parsedAmount;
+      const newBal = typeof res.newBalance === 'number' ? res.newBalance : prevBal;
       const added = typeof res.actualAdded === 'number' ? res.actualAdded : parsedAmount;
       const label = addModalTarget.sourceLabel;
       setAddModalTarget(null);
@@ -1731,6 +1751,7 @@ export function AdminPanelModal({
         'success',
       );
     } finally {
+      addWalletLockRef.current = false;
       setIsSubmittingAddWallet(false);
     }
   };

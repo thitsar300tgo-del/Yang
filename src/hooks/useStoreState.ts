@@ -24,6 +24,7 @@ import {
   removeLocalDirectoryEntry,
   saveCustomerAvatarToCloud,
   saveCustomerReferralCodeToCloud,
+  settleMiniGameRoundOnServer,
   syncShopSettingsToCloud,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
@@ -460,7 +461,7 @@ export function useStoreState() {
     };
   });
   const [walletBalance, setWalletBalance] = useState<number>(() =>
-    user ? readNumberStorage(STORAGE_KEYS.wallet, 0) : 0,
+    !isSupabaseConfigured && user ? readNumberStorage(STORAGE_KEYS.wallet, 0) : 0,
   );
   const [savedIds, setSavedIds] = useState<Record<string, SavedGameId>>(() =>
     readRecordStorage<SavedGameId>(STORAGE_KEYS.savedIds, {}),
@@ -634,6 +635,9 @@ export function useStoreState() {
 
   const recentlyLocalOrderIdsRef = useRef<Set<string>>(new Set());
   const recentlyLocalRechargeIdsRef = useRef<Set<string>>(new Set());
+  const rechargeSubmitInFlightRef = useRef<boolean>(false);
+  const addWalletInFlightRef = useRef<boolean>(false);
+  const completedLocalAdjustmentIdsRef = useRef<Set<string>>(new Set());
   const spinAnimatingUntilRef = useRef<number>(0);
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
@@ -665,7 +669,10 @@ export function useStoreState() {
   }, [user]);
 
   useEffect(() => {
-    if (isSupabaseConfigured && !user) return;
+    if (isSupabaseConfigured) {
+      // Never persist stale wallet cache in cloud mode; DB is the sole source of truth.
+      return;
+    }
     writeStorage(STORAGE_KEYS.wallet, walletBalance);
   }, [user, walletBalance]);
 
@@ -928,10 +935,6 @@ export function useStoreState() {
 
           if (Array.isArray(snapshot.vipClaims)) setVipClaims(snapshot.vipClaims);
           const isSpinAnimating = Date.now() < spinAnimatingUntilRef.current;
-          const seenOrderIdSet = new Set(rawNextOrders.map((o) => o.id));
-          const hasUnsettledLocalOrder = Array.from(recentlyLocalOrderIdsRef.current).some(
-            (oid) => !seenOrderIdSet.has(oid),
-          );
           if (
             targetUser &&
             !isSpinAnimating &&
@@ -939,9 +942,8 @@ export function useStoreState() {
             Number.isFinite(snapshot.userWalletBalance)
           ) {
             const dbBalance = Math.max(0, Math.round(snapshot.userWalletBalance));
-            setWalletBalance((prev) =>
-              !hasUnsettledLocalOrder || dbBalance > prev ? dbBalance : prev,
-            );
+            // Always overwrite with verified DB balance — never add to or retain stale cache.
+            setWalletBalance(dbBalance);
           }
           const uid = targetUser?.userId;
           if (uid && !isSpinAnimating && typeof snapshot.userSpinsUsedToday === 'number') {
@@ -1638,8 +1640,8 @@ export function useStoreState() {
           });
         } catch (err) {
           recentlyLocalOrderIdsRef.current.delete(id);
-          setWalletBalance((prev) => prev + totalPriceMmk);
           setOrders((prev) => prev.filter((o) => o.id !== id));
+          void refreshCloudData(currentUser, { silent: true, force: true });
           throw err;
         }
 
@@ -1855,10 +1857,11 @@ export function useStoreState() {
       : !updatedRecord.userId;
 
     if (isCurrentCustomer) {
-      setWalletBalance((bal) => bal + updatedRecord.totalPriceMmk);
       setMessages((msgs) => upsertOrderInboxMessage(msgs, updatedRecord));
       if (isSupabaseConfigured && currentUser) {
-        void refreshCloudData(currentUser, { silent: true });
+        void refreshCloudData(currentUser, { silent: true, force: true });
+      } else {
+        setWalletBalance((bal) => bal + updatedRecord.totalPriceMmk);
       }
     }
   }, [refreshCloudData]);
@@ -1872,95 +1875,120 @@ export function useStoreState() {
       precompressedBlob?: Blob;
       screenshotPreview?: string;
       screenshotName?: string;
+      clientRequestId?: string;
       onTelegramResult?: (result: TelegramNotifyResult) => void;
     }): Promise<RechargeRecord> => {
       if (latestRef.current.banStatus?.isActive) {
         throw new Error(formatAccountBannedMessage(latestRef.current.banStatus.reason));
       }
 
-      const id = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const currentUser = latestRef.current.user;
-
-      if (isSupabaseConfigured) {
-        recentlyLocalRechargeIdsRef.current.add(id);
-        window.setTimeout(() => recentlyLocalRechargeIdsRef.current.delete(id), 15000);
-
-        let created: RechargeRecord;
-        try {
-          created = await createCloudRecharge({
-            id,
-            user: currentUser,
-            amountMmk: params.amountMmk,
-            provider: params.provider,
-            accountNumber: params.accountNumber,
-            receiptFile: params.receiptFile,
-            precompressedBlob: params.precompressedBlob,
-            receiptName: params.screenshotName,
-          });
-        } catch (err) {
-          recentlyLocalRechargeIdsRef.current.delete(id);
-          throw err;
-        }
-
-        setRecharges((prev) => [created, ...prev]);
-        setMessages((prev) => upsertRechargeInboxMessage(prev, created));
-
-        // Send Telegram notification in background without blocking UI completion
-        void notifyTelegramRecharge({
-          id: created.id,
-          recharge_code: created.rechargeNo,
-          user_id: created.userId ?? currentUser?.userId ?? null,
-          user_name: created.userName ?? currentUser?.name ?? null,
-          user_phone: created.userPhone ?? currentUser?.phone ?? null,
-          user_email: created.userEmail ?? currentUser?.email ?? null,
-          payment_method: created.provider,
-          account_number: created.accountNumber,
-          amount: created.amountMmk,
-          receipt_url: created.screenshotPreview ?? null,
-          receipt_name: created.screenshotName ?? params.screenshotName ?? null,
-          status: created.status,
-          created_at: new Date().toISOString(),
-        })
-          .then((res) => {
-            params.onTelegramResult?.(res);
-          })
-          .catch((err) => {
-            params.onTelegramResult?.({
-              ok: false,
-              error: err instanceof Error ? err.message : 'Telegram notification failed',
-            });
-          });
-
-        return created;
+      if (rechargeSubmitInFlightRef.current) {
+        throw new Error('ငွေဖြည့်သွင်းမှု တင်သွင်းနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။');
       }
 
-      const nextCounter = rechargeCounter + 1;
-      const rechargeNo = `RC-${String(nextCounter).padStart(4, '0')}`;
-      const createdAt = formatNow();
+      const rawId =
+        params.clientRequestId && /^[a-zA-Z0-9_-]{6,80}$/.test(params.clientRequestId)
+          ? params.clientRequestId
+          : `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const id = rawId;
+      const currentUser = latestRef.current.user;
 
-      const createdAtIso = new Date().toISOString();
-      const newRecharge: RechargeRecord = {
-        id,
-        rechargeNo,
-        userId: currentUser?.userId,
-        userName: currentUser?.name,
-        userPhone: currentUser?.phone,
-        userEmail: currentUser?.email,
-        amountMmk: params.amountMmk,
-        provider: params.provider,
-        accountNumber: params.accountNumber,
-        screenshotPreview: params.screenshotPreview,
-        screenshotName: params.screenshotName,
-        status: 'စစ်ဆေးဆဲ',
-        createdAt,
-        createdAtIso,
-      };
+      rechargeSubmitInFlightRef.current = true;
+      try {
+        if (isSupabaseConfigured) {
+          recentlyLocalRechargeIdsRef.current.add(id);
+          window.setTimeout(() => recentlyLocalRechargeIdsRef.current.delete(id), 15000);
 
-      setRechargeCounter(nextCounter);
-      setRecharges((prev) => [newRecharge, ...prev]);
-      setMessages((prev) => upsertRechargeInboxMessage(prev, newRecharge));
+          let created: RechargeRecord;
+          try {
+            created = await createCloudRecharge({
+              id,
+              user: currentUser,
+              amountMmk: params.amountMmk,
+              provider: params.provider,
+              accountNumber: params.accountNumber,
+              receiptFile: params.receiptFile,
+              precompressedBlob: params.precompressedBlob,
+              receiptName: params.screenshotName,
+            });
+          } catch (err) {
+            recentlyLocalRechargeIdsRef.current.delete(id);
+            throw err;
+          }
 
-      return newRecharge;
+          setRecharges((prev) =>
+            prev.some((r) => r.id === created.id)
+              ? prev.map((r) => (r.id === created.id ? created : r))
+              : [created, ...prev],
+          );
+          setMessages((prev) => upsertRechargeInboxMessage(prev, created));
+
+          // Send Telegram notification in background without blocking UI completion
+          void notifyTelegramRecharge({
+            id: created.id,
+            recharge_code: created.rechargeNo,
+            user_id: created.userId ?? currentUser?.userId ?? null,
+            user_name: created.userName ?? currentUser?.name ?? null,
+            user_phone: created.userPhone ?? currentUser?.phone ?? null,
+            user_email: created.userEmail ?? currentUser?.email ?? null,
+            payment_method: created.provider,
+            account_number: created.accountNumber,
+            amount: created.amountMmk,
+            receipt_url: created.screenshotPreview ?? null,
+            receipt_name: created.screenshotName ?? params.screenshotName ?? null,
+            status: created.status,
+            created_at: new Date().toISOString(),
+          })
+            .then((res) => {
+              params.onTelegramResult?.(res);
+            })
+            .catch((err) => {
+              params.onTelegramResult?.({
+                ok: false,
+                error: err instanceof Error ? err.message : 'Telegram notification failed',
+              });
+            });
+
+          return created;
+        }
+
+        const existingMatch = latestRef.current.recharges.find((r) => r.id === id);
+        if (existingMatch) return existingMatch;
+
+        const maxExistingNo = latestRef.current.recharges.reduce((max, r) => {
+          const m = (r.rechargeNo || '').match(/^RC-(\d+)$/i);
+          return m ? Math.max(max, Number(m[1]) || 0) : max;
+        }, rechargeCounter);
+        const nextCounter = maxExistingNo + 1;
+        const rechargeNo = `RC-${String(nextCounter).padStart(4, '0')}`;
+        const createdAt = formatNow();
+
+        const createdAtIso = new Date().toISOString();
+        const newRecharge: RechargeRecord = {
+          id,
+          rechargeNo,
+          userId: currentUser?.userId,
+          userName: currentUser?.name,
+          userPhone: currentUser?.phone,
+          userEmail: currentUser?.email,
+          amountMmk: params.amountMmk,
+          provider: params.provider,
+          accountNumber: params.accountNumber,
+          screenshotPreview: params.screenshotPreview,
+          screenshotName: params.screenshotName,
+          status: 'စစ်ဆေးဆဲ',
+          createdAt,
+          createdAtIso,
+        };
+
+        setRechargeCounter(nextCounter);
+        setRecharges((prev) => [newRecharge, ...prev]);
+        setMessages((prev) => upsertRechargeInboxMessage(prev, newRecharge));
+
+        return newRecharge;
+      } finally {
+        rechargeSubmitInFlightRef.current = false;
+      }
     },
     [rechargeCounter],
   );
@@ -2020,10 +2048,11 @@ export function useStoreState() {
       : !updatedRecord.userId;
 
     if (isCurrentCustomer) {
-      setWalletBalance((bal) => bal + updatedRecord.amountMmk);
       setMessages((msgs) => upsertRechargeInboxMessage(msgs, updatedRecord));
       if (isSupabaseConfigured && currentUser) {
-        void refreshCloudData(currentUser, { silent: true });
+        void refreshCloudData(currentUser, { silent: true, force: true });
+      } else {
+        setWalletBalance((bal) => bal + updatedRecord.amountMmk);
       }
     }
   }, [refreshCloudData]);
@@ -2760,10 +2789,10 @@ export function useStoreState() {
             if (prev.some((c) => c.id === result.claim.id)) return prev;
             return [result.claim, ...prev];
           });
-          if (typeof result.walletBalance === 'number') {
-            setWalletBalance(result.walletBalance);
+          if (typeof result.walletBalance === 'number' && Number.isFinite(result.walletBalance)) {
+            setWalletBalance(Math.max(0, Math.round(result.walletBalance)));
           } else {
-            setWalletBalance((bal) => bal + result.bonusAmountMmk);
+            void refreshCloudData(currentUser, { silent: true, force: true });
           }
           setMessages((msgs) => [
             {
@@ -3070,8 +3099,13 @@ export function useStoreState() {
     }) => {
       spinAnimatingUntilRef.current = 0;
       const bonus = Math.max(0, Math.round(Number(params.bonusAmountMmk) || 0));
-      if (typeof params.nextWalletBalance === 'number') {
-        setWalletBalance(params.nextWalletBalance);
+      if (typeof params.nextWalletBalance === 'number' && Number.isFinite(params.nextWalletBalance)) {
+        setWalletBalance(Math.max(0, Math.round(params.nextWalletBalance)));
+      } else if (isSupabaseConfigured) {
+        const activeUser = latestRef.current.user;
+        if (activeUser) {
+          void refreshCloudData(activeUser, { silent: true, force: true });
+        }
       } else if (bonus > 0) {
         setWalletBalance((bal) => bal + bonus);
       }
@@ -3092,10 +3126,36 @@ export function useStoreState() {
         ]);
       }
     },
-    [],
+    [refreshCloudData],
+  );
+
+  const settleMiniGameRound = useCallback(
+    async (params: {
+      action: 'reserve' | 'settle' | 'refund';
+      roundId: string;
+      gameId: string;
+      stakeMmk: number;
+      payoutMmk?: number;
+      summary?: string;
+    }): Promise<{ ok: boolean; walletBalance?: number; duplicate?: boolean; error?: string }> => {
+      if (!isSupabaseConfigured) {
+        return { ok: true };
+      }
+      const res = await settleMiniGameRoundOnServer(params);
+      if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
+        setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+      } else if (res.ok && latestRef.current.user) {
+        void refreshCloudData(latestRef.current.user, { silent: true, force: true });
+      }
+      return res;
+    },
+    [refreshCloudData],
   );
 
   const adjustWalletForMiniGame = useCallback((deltaMmk: number, _summary: string) => {
+    // In cloud mode, client-side += balance mutations are strictly disallowed.
+    // All balance changes must go through /api/games/settle with roundId idempotency.
+    if (isSupabaseConfigured) return;
     const cleanDelta = Math.round(Number(deltaMmk) || 0);
     if (!cleanDelta) return;
     setWalletBalance((bal) => Math.max(0, Math.round(bal + cleanDelta)));
@@ -3551,8 +3611,11 @@ export function useStoreState() {
       userName?: string;
       amount: number;
       note?: string;
+      adjustmentId?: string;
     }): Promise<{
       ok: boolean;
+      duplicate?: boolean;
+      adjustmentId?: string;
       previousBalance?: number;
       newBalance?: number;
       actualAdded?: number;
@@ -3560,6 +3623,13 @@ export function useStoreState() {
       recharge?: RechargeRecord;
       error?: string;
     }> => {
+      if (addWalletInFlightRef.current) {
+        return {
+          ok: false,
+          error: 'Wallet ငွေပေါင်းထည့်နေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+        };
+      }
+
       const cleanUserId = params.userId?.trim() || undefined;
       const cleanEmail = params.email?.trim().toLowerCase() || undefined;
       const cleanPhone = params.phone?.trim()
@@ -3568,6 +3638,10 @@ export function useStoreState() {
       const cleanUserName = params.userName?.trim() || undefined;
       const cleanNote = params.note?.trim() || undefined;
       const amount = Math.round(Number(params.amount));
+      const adjustmentId =
+        params.adjustmentId && /^[a-zA-Z0-9_-]{6,80}$/.test(params.adjustmentId)
+          ? params.adjustmentId
+          : `adj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       if (!Number.isFinite(amount) || amount <= 0) {
         return {
@@ -3583,146 +3657,178 @@ export function useStoreState() {
         };
       }
 
-      if (isSupabaseConfigured) {
-        if (!adminPinRef.current) {
-          return { ok: false, error: 'Admin PIN session expired.' };
-        }
-        const res = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'add_wallet',
-          userId: cleanUserId,
-          email: cleanEmail,
-          phone: cleanPhone,
-          userName: cleanUserName,
-          amount,
-          reason: cleanNote,
-        });
-        if (!res.ok) {
-          if (res.serviceRoleConfigured === false) {
-            setAdminServiceRoleConfigured(false);
-            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+      addWalletInFlightRef.current = true;
+      try {
+        if (isSupabaseConfigured) {
+          if (!adminPinRef.current) {
+            return { ok: false, error: 'Admin PIN session expired.' };
           }
-          const errMsg = res.error || 'Wallet balance addition failed';
-          captureAppError({
-            source: 'admin',
-            action: 'Add Customer Wallet Balance',
-            message: errMsg,
-            endpoint: '/api/admin/action',
+          const res = await performAdminCloudAction({
+            adminPin: adminPinRef.current,
+            action: 'add_wallet',
+            userId: cleanUserId,
+            email: cleanEmail,
+            phone: cleanPhone,
+            userName: cleanUserName,
+            amount,
+            reason: cleanNote,
+            adjustmentId,
           });
-          return { ok: false, error: errMsg };
+          if (!res.ok) {
+            if (res.serviceRoleConfigured === false) {
+              setAdminServiceRoleConfigured(false);
+              setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+            }
+            const errMsg = res.error || 'Wallet balance addition failed';
+            captureAppError({
+              source: 'admin',
+              action: 'Add Customer Wallet Balance',
+              message: errMsg,
+              endpoint: '/api/admin/action',
+            });
+            return { ok: false, adjustmentId, error: errMsg };
+          }
+
+          const updatedWallet = res.customerWallet;
+          if (updatedWallet) {
+            setAdminCustomerWallets((prev) => {
+              const exists = prev.some((w) => w.userId === updatedWallet.userId);
+              if (!exists) return [updatedWallet, ...prev];
+              return prev.map((w) => (w.userId === updatedWallet.userId ? updatedWallet : w));
+            });
+          }
+
+          const addedRecharge = res.recharge;
+          if (addedRecharge) {
+            setAdminRecharges((prev) => [
+              addedRecharge,
+              ...prev.filter(
+                (r) =>
+                  r.id !== addedRecharge.id &&
+                  (!addedRecharge.rechargeNo || r.rechargeNo !== addedRecharge.rechargeNo),
+              ),
+            ]);
+          }
+
+          const currentUser = latestRef.current.user;
+          if (currentUser) {
+            const activePhone = normalizePhone(currentUser.phone || '');
+            const activeEmail = (currentUser.email || '').trim().toLowerCase();
+            const matchedActive =
+              (updatedWallet &&
+                (updatedWallet.userId === currentUser.userId ||
+                  (updatedWallet.userPhone &&
+                    normalizePhone(updatedWallet.userPhone) === activePhone) ||
+                  (updatedWallet.userEmail &&
+                    updatedWallet.userEmail.trim().toLowerCase() === activeEmail))) ||
+              (cleanUserId && cleanUserId === currentUser.userId) ||
+              (cleanPhone && cleanPhone === activePhone) ||
+              (cleanEmail && cleanEmail === activeEmail);
+
+            if (matchedActive) {
+              if (typeof res.newBalance === 'number' && Number.isFinite(res.newBalance)) {
+                // Strictly replace with DB balance — never add delta locally
+                setWalletBalance(Math.max(0, Math.round(res.newBalance)));
+              }
+              if (addedRecharge) {
+                setRecharges((prev) => [
+                  addedRecharge,
+                  ...prev.filter(
+                    (r) =>
+                      r.id !== addedRecharge.id &&
+                      (!addedRecharge.rechargeNo || r.rechargeNo !== addedRecharge.rechargeNo),
+                  ),
+                ]);
+              }
+            }
+          }
+
+          return {
+            ok: true,
+            duplicate: Boolean(res.duplicate),
+            adjustmentId: res.adjustmentId || adjustmentId,
+            previousBalance: res.previousBalance,
+            newBalance: res.newBalance,
+            actualAdded: res.actualAdded,
+            customerWallet: updatedWallet,
+            recharge: addedRecharge,
+          };
         }
 
-        const updatedWallet = res.customerWallet;
-        if (updatedWallet) {
-          setAdminCustomerWallets((prev) => {
-            const exists = prev.some((w) => w.userId === updatedWallet.userId);
-            if (!exists) return [updatedWallet, ...prev];
-            return prev.map((w) => (w.userId === updatedWallet.userId ? updatedWallet : w));
-          });
-        }
-
-        const addedRecharge = res.recharge;
-        if (addedRecharge) {
-          setAdminRecharges((prev) => [
-            addedRecharge,
-            ...prev.filter((r) => r.id !== addedRecharge.id),
-          ]);
-        }
-
+        // Offline fallback with strict adjustmentId idempotency
         const currentUser = latestRef.current.user;
-        if (currentUser) {
-          const activePhone = normalizePhone(currentUser.phone || '');
-          const activeEmail = (currentUser.email || '').trim().toLowerCase();
-          const matchedActive =
-            (updatedWallet &&
-              (updatedWallet.userId === currentUser.userId ||
-                (updatedWallet.userPhone &&
-                  normalizePhone(updatedWallet.userPhone) === activePhone) ||
-                (updatedWallet.userEmail &&
-                  updatedWallet.userEmail.trim().toLowerCase() === activeEmail))) ||
-            (cleanUserId && cleanUserId === currentUser.userId) ||
+        const activePhone = normalizePhone(currentUser?.phone || '');
+        const activeEmail = (currentUser?.email || '').trim().toLowerCase();
+        const matchesLocalUser =
+          currentUser &&
+          ((cleanUserId && cleanUserId === currentUser.userId) ||
             (cleanPhone && cleanPhone === activePhone) ||
-            (cleanEmail && cleanEmail === activeEmail);
+            (cleanEmail && cleanEmail === activeEmail));
 
-          if (matchedActive) {
-            if (typeof res.newBalance === 'number') {
-              setWalletBalance(Math.max(0, Math.round(res.newBalance)));
-            }
-            if (addedRecharge) {
-              setRecharges((prev) => [
-                addedRecharge,
-                ...prev.filter((r) => r.id !== addedRecharge.id),
-              ]);
-            }
-          }
+        if (!matchesLocalUser) {
+          return { ok: false, error: 'Matching local customer wallet not found.' };
         }
 
+        const prevBal = Math.max(0, Math.round(walletBalance));
+        if (completedLocalAdjustmentIdsRef.current.has(adjustmentId)) {
+          return {
+            ok: true,
+            duplicate: true,
+            adjustmentId,
+            previousBalance: prevBal,
+            newBalance: prevBal,
+            actualAdded: 0,
+          };
+        }
+        completedLocalAdjustmentIdsRef.current.add(adjustmentId);
+
+        const nextBal = prevBal + amount;
+        const nowDisplay = formatNow();
+        const nextCounter = rechargeCounter + 1;
+        setRechargeCounter(nextCounter);
+        const localRecharge: RechargeRecord = {
+          id: `rec-adm-${adjustmentId}`,
+          rechargeNo: `ADM-${String(nextCounter).padStart(4, '0')}`,
+          userId: currentUser.userId,
+          userName: currentUser.name,
+          userPhone: currentUser.phone,
+          userEmail: currentUser.email,
+          amountMmk: amount,
+          provider: 'Admin Added',
+          accountNumber: 'Admin Added',
+          screenshotName: 'Admin Added',
+          status: 'အတည်ပြုပြီး',
+          credited: true,
+          adminNote: cleanNote
+            ? `Admin Added · ${cleanNote}`
+            : 'Admin Added (Admin မှ Wallet ထဲသို့ တိုက်ရိုက် ငွေပေါင်းထည့်ပေးထားပါသည်)',
+          createdAt: nowDisplay,
+        };
+        setWalletBalance(nextBal);
+        setRecharges((prev) => [localRecharge, ...prev.filter((r) => r.id !== localRecharge.id)]);
+        setAdminRecharges((prev) => [localRecharge, ...prev.filter((r) => r.id !== localRecharge.id)]);
+        const localRecord: CustomerWalletRecord = {
+          userId: currentUser.userId,
+          userName: currentUser.name,
+          userPhone: currentUser.phone,
+          userEmail: currentUser.email,
+          walletBalance: nextBal,
+          lastLoginAt: currentUser.lastLoginAt,
+        };
+        setAdminCustomerWallets([localRecord]);
         return {
           ok: true,
-          previousBalance: res.previousBalance,
-          newBalance: res.newBalance,
-          actualAdded: res.actualAdded,
-          customerWallet: updatedWallet,
-          recharge: addedRecharge,
+          duplicate: false,
+          adjustmentId,
+          previousBalance: prevBal,
+          newBalance: nextBal,
+          actualAdded: amount,
+          customerWallet: localRecord,
+          recharge: localRecharge,
         };
+      } finally {
+        addWalletInFlightRef.current = false;
       }
-
-      // Offline fallback
-      const currentUser = latestRef.current.user;
-      const activePhone = normalizePhone(currentUser?.phone || '');
-      const activeEmail = (currentUser?.email || '').trim().toLowerCase();
-      const matchesLocalUser =
-        currentUser &&
-        ((cleanUserId && cleanUserId === currentUser.userId) ||
-          (cleanPhone && cleanPhone === activePhone) ||
-          (cleanEmail && cleanEmail === activeEmail));
-
-      if (!matchesLocalUser) {
-        return { ok: false, error: 'Matching local customer wallet not found.' };
-      }
-
-      const prevBal = Math.max(0, Math.round(walletBalance));
-      const nextBal = prevBal + amount;
-      const nowDisplay = formatNow();
-      const nextCounter = rechargeCounter + 1;
-      setRechargeCounter(nextCounter);
-      const localRecharge: RechargeRecord = {
-        id: `rec-adm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        rechargeNo: `ADM-${String(nextCounter).padStart(4, '0')}`,
-        userId: currentUser.userId,
-        userName: currentUser.name,
-        userPhone: currentUser.phone,
-        userEmail: currentUser.email,
-        amountMmk: amount,
-        provider: 'Admin Added',
-        accountNumber: 'Admin Added',
-        screenshotName: 'Admin Added',
-        status: 'အတည်ပြုပြီး',
-        adminNote: cleanNote
-          ? `Admin Added · ${cleanNote}`
-          : 'Admin Added (Admin မှ Wallet ထဲသို့ တိုက်ရိုက် ငွေပေါင်းထည့်ပေးထားပါသည်)',
-        createdAt: nowDisplay,
-      };
-      setWalletBalance(nextBal);
-      setRecharges((prev) => [localRecharge, ...prev]);
-      setAdminRecharges((prev) => [localRecharge, ...prev]);
-      const localRecord: CustomerWalletRecord = {
-        userId: currentUser.userId,
-        userName: currentUser.name,
-        userPhone: currentUser.phone,
-        userEmail: currentUser.email,
-        walletBalance: nextBal,
-        lastLoginAt: currentUser.lastLoginAt,
-      };
-      setAdminCustomerWallets([localRecord]);
-      return {
-        ok: true,
-        previousBalance: prevBal,
-        newBalance: nextBal,
-        actualAdded: amount,
-        customerWallet: localRecord,
-        recharge: localRecharge,
-      };
     },
     [walletBalance, rechargeCounter],
   );
@@ -4099,6 +4205,7 @@ export function useStoreState() {
     playSpinWheel,
     commitSpinWheelRewardToWallet,
     adjustWalletForMiniGame,
+    settleMiniGameRound,
     verifyAdminPin,
     updateAdminPin,
     updateGame,

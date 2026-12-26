@@ -51,6 +51,7 @@ interface RechargeViewProps {
     precompressedBlob?: Blob;
     screenshotPreview?: string;
     screenshotName?: string;
+    clientRequestId?: string;
     onTelegramResult?: (result: TelegramNotifyResult) => void;
   }) => Promise<void> | void;
   onOpenPaymentGuide: (account: PaymentAccount) => void;
@@ -59,6 +60,14 @@ interface RechargeViewProps {
 }
 
 const PRESET_AMOUNTS = [5000, 10000, 20000, 50000, 100000];
+const MIN_RECHARGE_MMK = 1000;
+const MAX_RECHARGE_MMK = 50_000_000;
+const MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
+
+function isSupportedRechargeProvider(provider: string | undefined | null): boolean {
+  if (!provider) return false;
+  return /kbz|kpay|\bkp\b|wave|\bwv\b/i.test(provider.trim());
+}
 
 const RECHARGE_FILTERS: RechargeFilter[] = [
   'အားလုံး',
@@ -109,6 +118,8 @@ export function RechargeView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const precompressedBlobRef = useRef<{ file: File; promise: Promise<Blob> } | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
+  const submitLockRef = useRef(false);
+  const activeRequestIdRef = useRef<string | null>(null);
 
   // Sync open detail modal live when DB status/credited flag updates (e.g. RC-0094 -> ပြီးစီးပါပြီ)
   useEffect(() => {
@@ -210,8 +221,25 @@ export function RechargeView({
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      onNotify('ကျေးဇူးပြု၍ Image ဖိုင် (PNG/JPG) သာ ရွေးချယ်ပါ။', 'warn');
+    if (!file.type || !file.type.startsWith('image/')) {
+      const msg = 'ကျေးဇူးပြု၍ Image ဖိုင် (PNG/JPG/WEBP) သာ ရွေးချယ်ပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    if (file.size <= 0) {
+      const msg = 'ရွေးချယ်ထားသော ပုံဖိုင် ပျက်စီးနေပါသည်။ အခြားပုံ ပြန်ရွေးပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    if (file.size > MAX_RECEIPT_BYTES) {
+      const msg = 'ပြေစာပုံ အရွယ်အစား ကြီးလွန်းနေပါသည် (အများဆုံး 10MB သာ)။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
     try {
@@ -226,9 +254,12 @@ export function RechargeView({
         previewObjectUrlRef.current = objectUrl;
         setScreenshotPreview(objectUrl);
         // Start background compression immediately while user reviews/taps Submit
+        const compressPromise = compressImageToBlob(file, 840);
+        // Prevent unhandledrejection before handleSubmit awaits this promise
+        compressPromise.catch(() => {});
         precompressedBlobRef.current = {
           file,
-          promise: compressImageToBlob(file, 840),
+          promise: compressPromise,
         };
       } else {
         precompressedBlobRef.current = null;
@@ -236,9 +267,13 @@ export function RechargeView({
         setScreenshotPreview(previewUrl);
       }
       setScreenshotName(file.name);
+      activeRequestIdRef.current = null;
       onNotify('ငွေလွှဲပြေစာ Screenshot ထည့်သွင်းပြီးပါပြီ။', 'success');
     } catch {
-      onNotify('ပုံဖတ်ရှုရာတွင် အမှားဖြစ်ပေါ်ပါသည်။', 'error');
+      const msg = 'ပုံဖတ်ရှုရာတွင် အမှားဖြစ်ပေါ်ပါသည်။ PNG သို့မဟုတ် JPG ပုံဖြင့် ပြန်စမ်းပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'error');
+      clearPreviewState();
     }
   };
 
@@ -246,11 +281,13 @@ export function RechargeView({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || submitLockRef.current) return;
     setSubmitError(null);
 
     if (!user) {
-      onNotify('ငွေဖြည့်သွင်းရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။', 'warn');
+      const msg = 'ငွေဖြည့်သွင်းရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
       onRequireLogin();
       return;
     }
@@ -262,40 +299,98 @@ export function RechargeView({
       return;
     }
 
-    const numericAmount = Math.round(
-      Number(amountInput.replace(/,/g, '').replace(/[^0-9.]/g, '')),
-    );
-    if (!numericAmount || numericAmount < 1000) {
-      onNotify('အနည်းဆုံး 1,000 MMK မှစတင်၍ ဖြည့်သွင်းနိုင်ပါသည်။', 'warn');
+    const cleanedAmountStr = amountInput.replace(/,/g, '').trim();
+    if (!cleanedAmountStr || !/^\d+(\.\d+)?$/.test(cleanedAmountStr)) {
+      const msg = 'ငွေပမာဏကို မှန်ကန်သော ဂဏန်းဖြင့် ထည့်သွင်းပါ (ဥပမာ - 10000)။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      return;
+    }
+    const numericAmount = Math.round(Number(cleanedAmountStr));
+    if (!Number.isFinite(numericAmount) || numericAmount < MIN_RECHARGE_MMK) {
+      const msg = `အနည်းဆုံး ${MIN_RECHARGE_MMK.toLocaleString('en-US')} MMK မှစတင်၍ ဖြည့်သွင်းနိုင်ပါသည်။`;
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      return;
+    }
+    if (numericAmount > MAX_RECHARGE_MMK) {
+      const msg = `တစ်ကြိမ်လျှင် အများဆုံး ${MAX_RECHARGE_MMK.toLocaleString('en-US')} MMK အထိသာ ဖြည့်သွင်းနိုင်ပါသည်။`;
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
       return;
     }
 
     if (!selectedAccount) {
-      onNotify('လက်ရှိ ငွေဖြည့်နိုင်သော Payment Account မရှိသေးပါ။', 'warn');
+      const msg = 'လက်ရှိ ငွေဖြည့်နိုင်သော Payment Account (KBZPay / WavePay) မရှိသေးပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      return;
+    }
+
+    if (!isSupportedRechargeProvider(selectedAccount.provider)) {
+      const msg = 'KBZPay သို့မဟုတ် WavePay ငွေပေးချေမှု နည်းလမ်းကိုသာ ရွေးချယ်ပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
+      return;
+    }
+
+    const accountDigits = (selectedAccount.accountNumber || '').replace(/[^0-9]/g, '');
+    if (accountDigits.length < 6) {
+      const msg = 'ရွေးချယ်ထားသော ဖုန်းနံပါတ် / အကောင့်နံပါတ် မပြည့်စုံပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
       return;
     }
 
     if (!screenshotPreview && !receiptFile) {
-      onNotify('ငွေလွှဲပြေစာ Screenshot ပုံကို Upload တင်ပေးပါ။', 'warn');
+      const msg = 'ငွေလွှဲပြေစာ Screenshot ပုံကို Upload တင်ပေးပါ။';
+      setSubmitError(msg);
+      onNotify(msg, 'warn');
       return;
     }
 
+    if (receiptFile) {
+      if (!receiptFile.type || !receiptFile.type.startsWith('image/')) {
+        const msg = 'ကျေးဇူးပြု၍ Image ဖိုင် (PNG/JPG/WEBP) သာ Upload တင်ပါ။';
+        setSubmitError(msg);
+        onNotify(msg, 'warn');
+        return;
+      }
+      if (receiptFile.size > MAX_RECEIPT_BYTES) {
+        const msg = 'ပြေစာပုံ အရွယ်အစား ကြီးလွန်းနေပါသည် (အများဆုံး 10MB သာ)။';
+        setSubmitError(msg);
+        onNotify(msg, 'warn');
+        return;
+      }
+    }
+
+    submitLockRef.current = true;
     setIsSubmitting(true);
     setTelegramNotice(null);
+    const requestId =
+      activeRequestIdRef.current ||
+      `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeRequestIdRef.current = requestId;
+
     try {
-      const precompressedBlob =
-        receiptFile && precompressedBlobRef.current?.file === receiptFile
-          ? await precompressedBlobRef.current.promise
-          : undefined;
+      let precompressedBlob: Blob | undefined;
+      if (receiptFile && precompressedBlobRef.current?.file === receiptFile) {
+        try {
+          precompressedBlob = await precompressedBlobRef.current.promise;
+        } catch {
+          precompressedBlob = receiptFile;
+        }
+      }
 
       await onSubmitRecharge({
         amountMmk: numericAmount,
-        provider: selectedAccount.provider,
-        accountNumber: selectedAccount.accountNumber,
+        provider: selectedAccount.provider.trim(),
+        accountNumber: selectedAccount.accountNumber.trim(),
         receiptFile,
         precompressedBlob,
         screenshotPreview,
         screenshotName,
+        clientRequestId: requestId,
         onTelegramResult: (tgResult) => {
           if (!tgResult.ok) {
             setTelegramNotice({
@@ -311,6 +406,7 @@ export function RechargeView({
         },
       });
 
+      activeRequestIdRef.current = null;
       setSubmitError(null);
       clearPreviewState();
       setShowHistory(true);
@@ -326,10 +422,14 @@ export function RechargeView({
             : typeof err === 'string'
               ? err
               : 'Unknown error';
-      const fullMessage = `ငွေဖြည့်သွင်းမှု တင်သွင်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။ (${rawMsg})`;
+      const friendlyMsg = /500|internal server error/i.test(rawMsg)
+        ? 'ဆာဗာခဏ အဆင်မပြေဖြစ်နေပါသည်။ ခဏအကြာတွင် ပြန်လည်စမ်းသပ်ပါ။'
+        : rawMsg;
+      const fullMessage = `ငွေဖြည့်သွင်းမှု တင်သွင်းရာတွင် အမှားဖြစ်ပေါ်ပါသည်။ (${friendlyMsg})`;
       setSubmitError(fullMessage);
       onNotify(fullMessage, 'error');
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };

@@ -451,6 +451,7 @@ export default function App() {
               user={store.user}
               walletBalance={store.walletBalance}
               onAdjustLiveWallet={store.adjustWalletForMiniGame}
+              onSettleGameRound={store.settleMiniGameRound}
               onUpdateSettings={(next) => store.updateShopSettings({ gamesHubSettings: next })}
               onRequireLogin={() => setAuthModalOpen(true)}
               onNotify={notify}

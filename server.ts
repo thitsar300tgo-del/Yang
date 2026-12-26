@@ -10,6 +10,7 @@ import {
   handleCustomerHistory,
   handleCustomerPasswordAction,
   handleCustomerReferral,
+  handleGameRoundSettle,
   handleHealth,
   handleNotifyOrder,
   handleNotifyRecharge,
@@ -183,6 +184,20 @@ async function bootstrapServer() {
       res.status(result.statusCode).json(result.payload);
     } catch (err) {
       console.error('[server:POST /api/customer/referral] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.post('/api/games/settle', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleGameRoundSettle(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/games/settle] Unexpected error:', err);
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Internal server error',

@@ -240,7 +240,20 @@ const recentOrderPayloads = new Map<string, DbOrderRow>();
 const inFlightTelegramCallbackLocks = new Set<string>();
 const WALLET_CREDITED_MARKER = '[WALLET_OK]';
 const creditedRechargeIds = new Set<string>();
+const creditedRechargeRefs = new Set<string>();
 const inFlightRechargeApproveIds = new Set<string>();
+const completedAdjustmentIds = new Set<string>();
+const inFlightAdjustmentIds = new Set<string>();
+const settledGameBetRoundIds = new Set<string>();
+const settledGameWinRoundIds = new Set<string>();
+const inFlightGameRoundIds = new Set<string>();
+const ALLOWED_MINI_GAME_IDS = new Set([
+  'golden777',
+  'aviator',
+  'plinko',
+  'mines25',
+  'luckyWheel',
+]);
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const spinPlayLocks = new Set<string>();
 const spinUsageTodayCache = new Map<
@@ -1256,11 +1269,11 @@ function extractRechargeCodeFromMessageText(messageText?: string | null): string
   const tagMatch = messageText.match(/\[REF:([^\]\s]+)\]/i);
   if (tagMatch?.[1]) return tagMatch[1].trim();
   const codeLineMatch = messageText.match(
-    /(?:Code|Ref|TxID|Txn|TID):\s*(RC-[A-Za-z0-9-]+|ADM-[A-Za-z0-9-]+|WP-[A-Za-z0-9-]+|WV-[A-Za-z0-9-]+|WAVE-[A-Za-z0-9-]+|KP-[A-Za-z0-9-]+|KPAY-[A-Za-z0-9-]+|KBZ-[A-Za-z0-9-]+)/i,
+    /(?:Code|Ref|TxID|Txn|TID):\s*(RC-[A-Za-z0-9-]+|WP-[A-Za-z0-9-]+|WV-[A-Za-z0-9-]+|WAVE-[A-Za-z0-9-]+|KP-[A-Za-z0-9-]+|KPAY-[A-Za-z0-9-]+|KBZ-[A-Za-z0-9-]+)/i,
   );
   if (codeLineMatch?.[1]) return codeLineMatch[1].trim().toUpperCase();
   const match = messageText.match(
-    /\b(RC-[A-Za-z0-9-]{3,}|ADM-[A-Za-z0-9-]{3,}|WP-[A-Za-z0-9-]{3,}|WV-[A-Za-z0-9-]{3,}|WAVE-[A-Za-z0-9-]{3,}|KP-[A-Za-z0-9-]{3,}|KPAY-[A-Za-z0-9-]{3,}|KBZ-[A-Za-z0-9-]{3,})\b/i,
+    /\b(RC-[A-Za-z0-9-]{3,}|WP-[A-Za-z0-9-]{3,}|WV-[A-Za-z0-9-]{3,}|WAVE-[A-Za-z0-9-]{3,}|KP-[A-Za-z0-9-]{3,}|KPAY-[A-Za-z0-9-]{3,}|KBZ-[A-Za-z0-9-]{3,})\b/i,
   );
   return match?.[1] ? match[1].toUpperCase() : null;
 }
@@ -1269,7 +1282,7 @@ function extractPaymentRefCandidates(text?: string | null): string[] {
   if (!text) return [];
   const out = new Set<string>();
   const matches = text.matchAll(
-    /\b(?:RC|ADM|WP|WV|WAVE|KP|KPAY|KBZ)-[A-Za-z0-9-]{3,}\b/gi,
+    /\b(?:RC|WP|WV|WAVE|KP|KPAY|KBZ)-[A-Za-z0-9-]{3,}\b/gi,
   );
   for (const m of matches) {
     if (m[0]) out.add(m[0].toUpperCase());
@@ -1760,83 +1773,63 @@ async function adjustUserWalletOnServer(params: {
       return { ok: false, error: lookup.error };
     }
 
-    const applyUpdate = async (row: ActivityWalletRow) => {
-      const currentBal = Math.max(0, Math.round(Number(row.wallet_balance) || 0));
-      if (delta < 0 && currentBal <= 0) {
-        return {
-          ok: false,
-          previousBalance: 0,
-          newBalance: 0,
-          actualDelta: 0,
-          matchedRow: row,
-          error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
-        };
-      }
-      const nextBal = Math.max(0, currentBal + delta);
-      const actualDelta = nextBal - currentBal;
+    const applyUpdate = async (initialRow: ActivityWalletRow) => {
+      let currentRow: ActivityWalletRow = initialRow;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const currentBal = Math.max(0, Math.round(Number(currentRow.wallet_balance) || 0));
+        if (delta < 0 && currentBal <= 0) {
+          return {
+            ok: false,
+            previousBalance: 0,
+            newBalance: 0,
+            actualDelta: 0,
+            matchedRow: currentRow,
+            error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
+          };
+        }
+        const nextBal = Math.max(0, currentBal + delta);
+        const actualDelta = nextBal - currentBal;
 
-      const { data: updated, error: updErr } = await supabaseAdmin
-        .from('users_activity')
-        .update({ wallet_balance: nextBal })
-        .eq('user_id', row.user_id)
-        .eq('wallet_balance', row.wallet_balance)
-        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
-        .maybeSingle();
+        // Always use compare-and-swap on wallet_balance to prevent lost updates / double-write races
+        const { data: updated, error: updErr } = await supabaseAdmin
+          .from('users_activity')
+          .update({ wallet_balance: nextBal })
+          .eq('user_id', currentRow.user_id)
+          .eq('wallet_balance', currentRow.wallet_balance)
+          .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+          .maybeSingle();
 
-      if (updErr) {
-        return { ok: false, error: updErr.message };
+        if (updErr) {
+          return { ok: false, error: updErr.message };
+        }
+
+        if (updated) {
+          return {
+            ok: true,
+            previousBalance: currentBal,
+            newBalance: nextBal,
+            actualDelta,
+            matchedRow: updated as ActivityWalletRow,
+          };
+        }
+
+        const { data: fresh, error: freshErr } = await supabaseAdmin
+          .from('users_activity')
+          .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+          .eq('user_id', currentRow.user_id)
+          .maybeSingle();
+        if (freshErr || !fresh) {
+          return {
+            ok: false,
+            error: freshErr?.message || 'Concurrent wallet update failed',
+          };
+        }
+        currentRow = fresh as ActivityWalletRow;
       }
 
-      if (updated) {
-        return {
-          ok: true,
-          previousBalance: currentBal,
-          newBalance: nextBal,
-          actualDelta,
-          matchedRow: updated as ActivityWalletRow,
-        };
-      }
-
-      // Single retry on concurrent balance update
-      const { data: fresh, error: freshErr } = await supabaseAdmin
-        .from('users_activity')
-        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
-        .eq('user_id', row.user_id)
-        .maybeSingle();
-      if (freshErr || !fresh) {
-        return {
-          ok: false,
-          error: freshErr?.message || 'Concurrent wallet update failed',
-        };
-      }
-      const freshRow = fresh as ActivityWalletRow;
-      const freshBal = Math.max(0, Math.round(Number(freshRow.wallet_balance) || 0));
-      if (delta < 0 && freshBal <= 0) {
-        return {
-          ok: false,
-          previousBalance: 0,
-          newBalance: 0,
-          actualDelta: 0,
-          matchedRow: freshRow,
-          error: 'Customer Wallet လက်ကျန်ငွေ 0 MMK ဖြစ်နေပါသဖြင့် ထပ်မံနှုတ်ယူ၍မရပါ။',
-        };
-      }
-      const retryNextBal = Math.max(0, freshBal + delta);
-      const { data: retryUpd, error: retryErr } = await supabaseAdmin
-        .from('users_activity')
-        .update({ wallet_balance: retryNextBal })
-        .eq('user_id', freshRow.user_id)
-        .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
-        .single();
-      if (retryErr) {
-        return { ok: false, error: retryErr.message };
-      }
       return {
-        ok: true,
-        previousBalance: freshBal,
-        newBalance: retryNextBal,
-        actualDelta: retryNextBal - freshBal,
-        matchedRow: retryUpd as ActivityWalletRow,
+        ok: false,
+        error: 'Wallet is busy with concurrent updates. Please try again.',
       };
     };
 
@@ -2330,8 +2323,11 @@ async function addCustomerBalanceOnServer(params: {
   amount: number;
   note?: string | null;
   reviewer?: string | null;
+  adjustmentId?: string | null;
 }): Promise<{
   ok: boolean;
+  adjustmentId?: string;
+  duplicate?: boolean;
   previousBalance?: number;
   newBalance?: number;
   actualAdded?: number;
@@ -2356,6 +2352,23 @@ async function addCustomerBalanceOnServer(params: {
     };
   }
 
+  const rawAdjId = normalizeTextField(params.adjustmentId, 80) || '';
+  const adjustmentId =
+    rawAdjId && /^[a-zA-Z0-9_-]{6,80}$/.test(rawAdjId)
+      ? rawAdjId
+      : `adj-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const rechargeId = `rec-adm-${adjustmentId}`;
+  const ledgerId = `wh-adm-${adjustmentId}`;
+
+  if (inFlightAdjustmentIds.has(adjustmentId)) {
+    return {
+      ok: false,
+      adjustmentId,
+      error: 'ဤ Admin adjustment ကို လုပ်ဆောင်နေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+    };
+  }
+
+  inFlightAdjustmentIds.add(adjustmentId);
   try {
     const resolved = await resolveCustomerAccountForAdmin({
       userId: cleanUserId,
@@ -2367,8 +2380,65 @@ async function addCustomerBalanceOnServer(params: {
     if (!resolved.found) {
       return {
         ok: false,
+        adjustmentId,
         error:
           'သက်ဆိုင်ရာ Customer Account ကို ရှာမတွေ့ပါ (Phone Number, Email, သို့မဟုတ် User ID မှန်ကန်စွာ စစ်ဆေးပါ)။',
+      };
+    }
+
+    const canonicalLookup = await findCustomerActivityRow({
+      userId: resolved.canonicalUserId || cleanUserId,
+      userPhone: resolved.canonicalPhone || cleanPhone || params.userPhone,
+      userEmail: resolved.canonicalEmail || cleanEmail,
+    });
+    const currentBal = canonicalLookup.row
+      ? Math.max(0, Math.round(Number(canonicalLookup.row.wallet_balance) || 0))
+      : 0;
+
+    // Strict idempotency check in memory + persistent ledger (wallet_history) + recharges row
+    let alreadyApplied = completedAdjustmentIds.has(adjustmentId);
+    let existingRechargeRow: DbRechargeRow | undefined;
+
+    if (!alreadyApplied) {
+      try {
+        const { data: existingLedger } = await supabaseAdmin
+          .from('wallet_history')
+          .select('id')
+          .eq('id', ledgerId)
+          .maybeSingle();
+        if (existingLedger) {
+          alreadyApplied = true;
+        }
+      } catch {
+        // Non-fatal if wallet_history table is not migrated yet
+      }
+    }
+
+    try {
+      const { data: existingRec } = await supabaseAdmin
+        .from('recharges')
+        .select('*')
+        .eq('id', rechargeId)
+        .maybeSingle();
+      if (existingRec) {
+        alreadyApplied = true;
+        existingRechargeRow = existingRec as DbRechargeRow;
+      }
+    } catch {
+      // Non-fatal lookup error
+    }
+
+    if (alreadyApplied) {
+      completedAdjustmentIds.add(adjustmentId);
+      return {
+        ok: true,
+        adjustmentId,
+        duplicate: true,
+        previousBalance: currentBal,
+        newBalance: currentBal,
+        actualAdded: 0,
+        customerWallet: canonicalLookup.row || undefined,
+        rechargeRow: existingRechargeRow,
       };
     }
 
@@ -2383,6 +2453,7 @@ async function addCustomerBalanceOnServer(params: {
     if (!creditRes.ok || !creditRes.matchedRow) {
       return {
         ok: false,
+        adjustmentId,
         error: creditRes.error || 'Wallet balance update failed',
       };
     }
@@ -2392,8 +2463,32 @@ async function addCustomerBalanceOnServer(params: {
     const nowIso = new Date().toISOString();
     const cleanNote = normalizeTextField(params.note, 300);
     const reviewer = normalizeTextField(params.reviewer, 80) || 'admin_panel';
-    const rechargeId = `rec-adm-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const reviewerWithMarker = withWalletCreditedMarker(reviewer);
 
+    completedAdjustmentIds.add(adjustmentId);
+    if (completedAdjustmentIds.size > 1000) {
+      const oldest = completedAdjustmentIds.values().next().value;
+      if (oldest) completedAdjustmentIds.delete(oldest);
+    }
+
+    // Record single immutable ledger entry in wallet_history
+    try {
+      await supabaseAdmin.from('wallet_history').insert({
+        id: ledgerId,
+        user_id: matched.user_id,
+        amount_mmk: actualAdded,
+        entry_type: 'admin_adjustment',
+        description: cleanNote
+          ? `Admin Added · ${cleanNote}`
+          : 'Admin Added (Manual Wallet Credit)',
+        reference_id: adjustmentId,
+        created_at: nowIso,
+      });
+    } catch {
+      // Non-fatal if wallet_history table is not migrated yet
+    }
+
+    // Log display history row in recharges marked [WALLET_OK] so deposit approvals never touch it
     const baseInsertPayload = {
       id: rechargeId,
       user_id: matched.user_id,
@@ -2409,7 +2504,7 @@ async function addCustomerBalanceOnServer(params: {
       admin_note: cleanNote
         ? `Admin Added · ${cleanNote}`
         : 'Admin Added (Admin မှ Wallet ထဲသို့ တိုက်ရိုက် ငွေပေါင်းထည့်ပေးထားပါသည်)',
-      reviewed_by: reviewer,
+      reviewed_by: reviewerWithMarker,
       reviewed_at: nowIso,
     };
 
@@ -2421,17 +2516,16 @@ async function addCustomerBalanceOnServer(params: {
       .maybeSingle();
 
     if (!firstInsert.error && firstInsert.data) {
-      rechargeRow = firstInsert.data as DbRechargeRow;
+      rechargeRow = { ...(firstInsert.data as DbRechargeRow), wallet_credited: true };
     } else {
-      // Fallback if recharge_code column has no default sequence on a legacy schema
-      const fallbackCode = `ADM-${Date.now().toString().slice(-4)}${crypto.randomBytes(1).toString('hex').toUpperCase()}`;
+      const fallbackCode = `ADM-${adjustmentId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase()}`;
       const secondInsert = await supabaseAdmin
         .from('recharges')
         .insert({ ...baseInsertPayload, recharge_code: fallbackCode })
         .select()
         .maybeSingle();
       if (!secondInsert.error && secondInsert.data) {
-        rechargeRow = secondInsert.data as DbRechargeRow;
+        rechargeRow = { ...(secondInsert.data as DbRechargeRow), wallet_credited: true };
       } else {
         console.error(
           '[addCustomerBalanceOnServer] Failed to log Admin Added recharge history:',
@@ -2440,8 +2534,14 @@ async function addCustomerBalanceOnServer(params: {
       }
     }
 
+    if (rechargeRow) {
+      markRechargeCreditedInMemory(rechargeRow);
+    }
+
     return {
       ok: true,
+      adjustmentId,
+      duplicate: false,
       previousBalance: creditRes.previousBalance ?? 0,
       newBalance: creditRes.newBalance ?? matched.wallet_balance,
       actualAdded,
@@ -2451,8 +2551,11 @@ async function addCustomerBalanceOnServer(params: {
   } catch (err) {
     return {
       ok: false,
+      adjustmentId,
       error: err instanceof Error ? err.message : 'Admin add balance failed',
     };
+  } finally {
+    inFlightAdjustmentIds.delete(adjustmentId);
   }
 }
 
@@ -2669,10 +2772,24 @@ function resolveEffectiveRpcIdentifier(
   return clean;
 }
 
+function normalizeRechargeRefKey(ref: string | null | undefined): string {
+  const clean = typeof ref === 'string' ? ref.trim().toUpperCase() : '';
+  if (!clean || clean === 'RC-...' || clean === 'RC-NEW' || clean === 'RC-0000') return '';
+  return clean;
+}
+
+function markRechargeCreditedInMemory(row: DbRechargeRow): void {
+  if (row.id) creditedRechargeIds.add(row.id);
+  const refKey = normalizeRechargeRefKey(row.recharge_code);
+  if (refKey) creditedRechargeRefs.add(refKey);
+}
+
 async function hasRechargeWalletBeenCredited(row: DbRechargeRow): Promise<boolean> {
   if (creditedRechargeIds.has(row.id)) return true;
+  const refKey = normalizeRechargeRefKey(row.recharge_code);
+  if (refKey && creditedRechargeRefs.has(refKey)) return true;
   if (typeof row.reviewed_by === 'string' && row.reviewed_by.includes(WALLET_CREDITED_MARKER)) {
-    creditedRechargeIds.add(row.id);
+    markRechargeCreditedInMemory(row);
     return true;
   }
   try {
@@ -2682,8 +2799,21 @@ async function hasRechargeWalletBeenCredited(row: DbRechargeRow): Promise<boolea
       .eq('id', `wh-rec-${row.id}`)
       .maybeSingle();
     if (!error && data) {
-      creditedRechargeIds.add(row.id);
+      markRechargeCreditedInMemory(row);
       return true;
+    }
+    if (refKey) {
+      const { data: refData, error: refErr } = await supabaseAdmin
+        .from('wallet_history')
+        .select('id')
+        .eq('entry_type', 'recharge_approved')
+        .eq('reference_id', refKey)
+        .limit(1)
+        .maybeSingle();
+      if (!refErr && refData) {
+        markRechargeCreditedInMemory(row);
+        return true;
+      }
     }
   } catch {
     // Non-fatal if wallet_history table is not migrated yet
@@ -2777,7 +2907,8 @@ async function annotateAndReconcileApprovedRecharges(
   rows: DbRechargeRow[],
   options?: { allowCredit?: boolean },
 ): Promise<{ rows: DbRechargeRow[]; creditedAny: boolean }> {
-  const allowCredit = options?.allowCredit !== false;
+  // Never auto-credit wallets from read/poll endpoints unless explicitly requested.
+  const allowCredit = options?.allowCredit === true;
   let creditedAny = false;
   const out: DbRechargeRow[] = [];
 
@@ -2889,6 +3020,16 @@ async function approveRechargeInDb(
       return { row: null, existing, alreadyProcessed: true };
     }
 
+    // Never allow deposit approval flow to touch manual Admin Added (ADM-) adjustments
+    if (
+      existing &&
+      (existing.payment_method === 'Admin Added' ||
+        /^ADM-/i.test((existing.recharge_code || '').trim()) ||
+        /^rec-adm-/i.test((existing.id || '').trim()))
+    ) {
+      return { row: null, existing, alreadyProcessed: true };
+    }
+
     lockKey = existing?.id || targetId;
     if (lockKey && inFlightRechargeApproveIds.has(lockKey)) {
       return {
@@ -2904,11 +3045,15 @@ async function approveRechargeInDb(
     const nowIso = new Date().toISOString();
     const reviewerWithMarker = withWalletCreditedMarker(reviewer);
 
-    // Recovery / idempotency path for already-approved recharges:
-    // Block true duplicates, but recover wallet credit if an earlier approve locked status without crediting.
+    // Idempotency guard for already-approved recharges:
+    // Block all duplicates strictly; only recover if an earlier run explicitly crashed in [PROCESSING].
     if (existing && isRechargeApprovedStatus(existing.status)) {
       const alreadyCredited = await hasRechargeWalletBeenCredited(existing);
-      if (alreadyCredited) {
+      const interruptedProcessing =
+        typeof existing.reviewed_by === 'string' &&
+        /^\[PROCESSING\]/i.test(existing.reviewed_by.trim()) &&
+        !existing.reviewed_by.includes(WALLET_CREDITED_MARKER);
+      if (alreadyCredited || !interruptedProcessing) {
         return { row: null, existing, alreadyProcessed: true };
       }
       const recoverWallet = await creditUserWalletOnServer(existing);
@@ -2924,7 +3069,7 @@ async function approveRechargeInDb(
           error: recoverWallet.error || 'Wallet credit recovery failed',
         };
       }
-      creditedRechargeIds.add(existing.id);
+      markRechargeCreditedInMemory(existing);
       await recordRechargeWalletHistory(existing, nowIso);
       const stampPatch: Record<string, unknown> = {
         reviewed_by: withWalletCreditedMarker(existing.reviewed_by || reviewer),
@@ -2961,10 +3106,61 @@ async function approveRechargeInDb(
     }
 
     if (HAS_SERVICE_ROLE_KEY && existing) {
-      const amount = Math.round(Number(existing.amount) || 0);
-      const walletRes = await creditUserWalletOnServer(existing);
+      // Check idempotency BEFORE claiming status so duplicate orderId/txId records never double-credit
+      if (await hasRechargeWalletBeenCredited(existing)) {
+        return { row: null, existing, alreadyProcessed: true };
+      }
+
+      // Claim the status transition atomically FIRST with [PROCESSING] marker
+      // so concurrent Telegram webhooks / Admin clicks across instances cannot both credit.
+      const processingReviewer = `[PROCESSING] ${formatStoredReviewer(reviewer) || 'Admin'}`;
+      const claimRes = await updateRechargeApprovedRowWithFallback({
+        id: existing.id,
+        existingStatus: existing.status,
+        reviewerWithMarker: processingReviewer,
+        nowIso,
+        chatId,
+        messageId,
+      });
+
+      if (!claimRes.data) {
+        if (claimRes.error) {
+          return { row: null, existing, error: claimRes.error.message };
+        }
+        const refreshed = await lookupRechargeRecord(existing.id, messageId, messageText);
+        const latest = refreshed.row || existing;
+        const doneAlready =
+          isRechargeApprovedStatus(latest.status) || isRechargeRejectedStatus(latest.status);
+        return {
+          row: null,
+          existing: latest,
+          alreadyProcessed: doneAlready,
+          error: doneAlready
+            ? undefined
+            : `Database status update matched 0 rows (current status: ${latest.status || 'empty'}).`,
+        };
+      }
+
+      const claimedRow = claimRes.data;
+      const walletRes = await creditUserWalletOnServer(claimedRow);
       if (!walletRes.ok) {
-        console.error('[approveRechargeInDb] wallet credit failed before status update:', existing.id, walletRes.error);
+        console.error(
+          '[approveRechargeInDb] wallet credit failed after claim, reverting status:',
+          claimedRow.id,
+          walletRes.error,
+        );
+        try {
+          await supabaseAdmin
+            .from('recharges')
+            .update({
+              status: existing.status || 'စစ်ဆေးဆဲ',
+              reviewed_by: existing.reviewed_by ?? null,
+              reviewed_at: existing.reviewed_at ?? null,
+            })
+            .eq('id', claimedRow.id);
+        } catch {
+          // Non-fatal rollback error
+        }
         return {
           row: null,
           existing,
@@ -2972,63 +3168,38 @@ async function approveRechargeInDb(
         };
       }
 
-      const updRes = await updateRechargeApprovedRowWithFallback({
-        id: existing.id,
-        existingStatus: existing.status,
-        reviewerWithMarker,
-        nowIso,
-        chatId,
-        messageId,
-      });
+      markRechargeCreditedInMemory(claimedRow);
+      await recordRechargeWalletHistory(claimedRow, nowIso);
 
-      if (updRes.data) {
-        const row = updRes.data;
-        creditedRechargeIds.add(row.id);
-        await recordRechargeWalletHistory(row, nowIso);
-        recentRechargePayloads.set(row.id, row);
-        void tryCreditReferralBonusOnQualifyingActivity({
-          referredUserId: row.user_id || '',
-          referredPhone: row.user_phone || '',
-          referredEmail: row.user_email || '',
-          qualifyingType: 'recharge',
-          qualifyingRef: row.recharge_code || row.id,
-          amountMmk: Number(row.amount) || 0,
-        }).catch(() => {});
-        return { row, existing };
-      }
-
-      // Roll back wallet credit strictly if DB status update failed or matched 0 rows
-      if (amount > 0) {
-        console.error(
-          '[approveRechargeInDb] status update failed after wallet credit, rolling back:',
-          existing.id,
-          updRes.error?.message || '0 rows matched',
-        );
-        await adjustUserWalletOnServer({
-          userId: existing.user_id,
-          userPhone: existing.user_phone,
-          userEmail: existing.user_email,
-          userName: existing.user_name,
-          deltaMmk: -amount,
-        }).catch(() => {});
-      }
-
-      if (updRes.error) {
-        return { row: null, existing, error: updRes.error.message };
-      }
-
-      const refreshed = await lookupRechargeRecord(existing.id, messageId, messageText);
-      const latest = refreshed.row || existing;
-      const doneAlready =
-        isRechargeApprovedStatus(latest.status) || isRechargeRejectedStatus(latest.status);
-      return {
-        row: null,
-        existing: latest,
-        alreadyProcessed: doneAlready,
-        error: doneAlready
-          ? undefined
-          : `Database status update matched 0 rows (current status: ${latest.status || 'empty'}).`,
+      let finalizedRow: DbRechargeRow = {
+        ...claimedRow,
+        reviewed_by: reviewerWithMarker,
+        wallet_credited: true,
       };
+      try {
+        const { data: stamped } = await supabaseAdmin
+          .from('recharges')
+          .update({ reviewed_by: reviewerWithMarker })
+          .eq('id', claimedRow.id)
+          .select()
+          .maybeSingle();
+        if (stamped) {
+          finalizedRow = { ...(stamped as DbRechargeRow), wallet_credited: true };
+        }
+      } catch {
+        // Non-fatal if reviewed_by column is unavailable in older schema
+      }
+
+      recentRechargePayloads.set(finalizedRow.id, finalizedRow);
+      void tryCreditReferralBonusOnQualifyingActivity({
+        referredUserId: finalizedRow.user_id || '',
+        referredPhone: finalizedRow.user_phone || '',
+        referredEmail: finalizedRow.user_email || '',
+        qualifyingType: 'recharge',
+        qualifyingRef: finalizedRow.recharge_code || finalizedRow.id,
+        amountMmk: Number(finalizedRow.amount) || 0,
+      }).catch(() => {});
+      return { row: finalizedRow, existing };
     }
 
     // Non-service-role RPC path: snapshot wallet balance first so we never double-credit
@@ -5466,6 +5637,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         amount: amountNum,
         note: extraNote || undefined,
         reviewer: formatReviewerName(msg.from),
+        adjustmentId: `tg-add-${String(chatId).replace(/[^a-zA-Z0-9_-]/g, '')}-${msg.message_id}`,
       });
       if (!addRes.ok) {
         await telegramApi('sendMessage', {
@@ -6080,6 +6252,29 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
         statusCode: 400,
         payload: { ok: false, error: 'Invalid rechargeId' },
       };
+    }
+
+    if (parsed.payloadRow) {
+      const amt = Number(parsed.payloadRow.amount);
+      if (!Number.isFinite(amt) || amt < 1000 || amt > 50_000_000) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'Invalid recharge amount (must be between 1,000 and 50,000,000 MMK).',
+          },
+        };
+      }
+      const method = (parsed.payloadRow.payment_method || '').trim();
+      if (method && !/kbz|kpay|\bkp\b|wave|\bwv\b|admin added/i.test(method)) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'Unsupported payment method (only KBZPay and WavePay are allowed).',
+          },
+        };
+      }
     }
 
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
@@ -7004,7 +7199,7 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
     const rawAdminRecharges = (rechargesRes.data || []) as DbRechargeRow[];
     const reconciledAdminRecharges = await annotateAndReconcileApprovedRecharges(
       rawAdminRecharges,
-      { allowCredit: true },
+      { allowCredit: false },
     );
 
     return {
@@ -7522,6 +7717,11 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         };
       }
 
+      const rawAdjId =
+        normalizeTextField(body.adjustmentId, 80) ||
+        normalizeTextField(body.idempotencyKey, 80) ||
+        normalizeTextField(body.requestId, 80);
+
       const addRes = await addCustomerBalanceOnServer({
         userId: addUserId,
         userPhone: addPhone || rawPhone,
@@ -7530,6 +7730,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         amount: rawAmount,
         note: addNote,
         reviewer: 'admin_panel',
+        adjustmentId: rawAdjId || undefined,
       });
 
       if (!addRes.ok) {
@@ -7546,9 +7747,11 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         statusCode: 200,
         payload: {
           ok: true,
+          adjustmentId: addRes.adjustmentId,
+          duplicate: Boolean(addRes.duplicate),
           previousBalance: addRes.previousBalance ?? 0,
           newBalance: addRes.newBalance ?? 0,
-          actualAdded: addRes.actualAdded ?? rawAmount,
+          actualAdded: addRes.actualAdded ?? (addRes.duplicate ? 0 : rawAmount),
           customerWallet: addRes.customerWallet || null,
           row: addRes.rechargeRow || null,
         },
@@ -8008,7 +8211,7 @@ export async function handleCustomerHistory(authHeader: string): Promise<Handler
     const rawCustomerRecharges = (rechargesRes.data || []) as DbRechargeRow[];
     const reconciledCustomerRecharges = await annotateAndReconcileApprovedRecharges(
       rawCustomerRecharges,
-      { allowCredit: true },
+      { allowCredit: false },
     );
 
     // Re-read authoritative DB wallet balance after any auto-reconciliation credit
@@ -9349,4 +9552,297 @@ export async function handleCustomerReferral(
     };
   }
 }
+
+export async function handleGameRoundSettle(
+  authHeader: string,
+  rawBody: unknown,
+): Promise<HandlerResult> {
+  const bearerMatch = (authHeader || '').match(/^Bearer\s+(.+)$/i);
+  if (!bearerMatch) {
+    return {
+      statusCode: 401,
+      payload: {
+        ok: false,
+        error: 'Live Wallet ဖြင့် ကစားရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
+      },
+    };
+  }
+
+  const token = bearerMatch[1].trim();
+  const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+  if (authErr || !authData?.user) {
+    return {
+      statusCode: 401,
+      payload: {
+        ok: false,
+        error: 'Session သက်တမ်းကုန်ဆုံးနေပါသည်။ အကောင့်ပြန်ဝင်ပေးပါ။',
+      },
+    };
+  }
+
+  const authUid = authData.user.id;
+  const verifiedEmail = (authData.user.email || '').trim().toLowerCase();
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const action = (normalizeTextField(body.action, 20) || '').toLowerCase();
+  const roundId = normalizeTextField(body.roundId, 96) || '';
+  const gameId = normalizeTextField(body.gameId, 32) || '';
+  const summary = normalizeTextField(body.summary, 140) || `${gameId} round`;
+  const stakeMmk = Math.round(Number(body.stakeMmk) || 0);
+  const payoutMmk = Math.round(Number(body.payoutMmk) || 0);
+
+  if (action !== 'reserve' && action !== 'settle' && action !== 'refund') {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid game settlement action' } };
+  }
+  if (!roundId || !/^[a-zA-Z0-9_-]{6,96}$/.test(roundId)) {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid roundId' } };
+  }
+  if (!ALLOWED_MINI_GAME_IDS.has(gameId)) {
+    return { statusCode: 400, payload: { ok: false, error: 'Unsupported game ID' } };
+  }
+  if (!Number.isFinite(stakeMmk) || stakeMmk <= 0 || stakeMmk > 10_000_000) {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid stake amount' } };
+  }
+
+  const maxAllowedPayout = Math.max(5_000_000, stakeMmk * 250);
+  if (action === 'settle' && (!Number.isFinite(payoutMmk) || payoutMmk < 0 || payoutMmk > maxAllowedPayout)) {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid payout amount' } };
+  }
+
+  const lockKey = `${action}:${roundId}`;
+  if (inFlightGameRoundIds.has(lockKey)) {
+    return {
+      statusCode: 409,
+      payload: { ok: false, error: 'Round is already being processed.' },
+    };
+  }
+
+  inFlightGameRoundIds.add(lockKey);
+  try {
+    const profileRes = await supabaseAdmin
+      .from('user_profiles')
+      .select('user_id, phone, email')
+      .eq('id', authUid)
+      .maybeSingle();
+    const profileRow = (profileRes.data || null) as {
+      user_id?: string | null;
+      phone?: string | null;
+      email?: string | null;
+    } | null;
+    const resolvedUserId = profileRow?.user_id || authUid;
+    const resolvedPhone = profileRow?.phone ? normalizePhone(profileRow.phone) : '';
+    const resolvedEmail = (profileRow?.email || verifiedEmail || '').trim().toLowerCase();
+
+    const actLookup = await findCustomerActivityRow({
+      userId: resolvedUserId,
+      userPhone: resolvedPhone,
+      userEmail: resolvedEmail,
+    });
+    const currentBal = actLookup.row
+      ? Math.max(0, Math.round(Number(actLookup.row.wallet_balance) || 0))
+      : 0;
+
+    const historyId =
+      action === 'reserve'
+        ? `wh-game-bet-${roundId}`
+        : action === 'refund'
+          ? `wh-game-ref-${roundId}`
+          : `wh-game-win-${roundId}`;
+
+    // Idempotency check in memory + persistent wallet_history table
+    const memSet = action === 'reserve' ? settledGameBetRoundIds : settledGameWinRoundIds;
+    if (action !== 'refund' && memSet.has(roundId)) {
+      return {
+        statusCode: 200,
+        payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
+      };
+    }
+
+    try {
+      const { data: existingWh } = await supabaseAdmin
+        .from('wallet_history')
+        .select('id')
+        .eq('id', historyId)
+        .maybeSingle();
+      if (existingWh) {
+        if (action !== 'refund') memSet.add(roundId);
+        return {
+          statusCode: 200,
+          payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
+        };
+      }
+    } catch {
+      // Non-fatal if wallet_history table is not migrated yet
+    }
+
+    if (action === 'reserve') {
+      if (currentBal < stakeMmk) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            walletBalance: currentBal,
+            error: 'MMK Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။',
+          },
+        };
+      }
+      const res = await adjustUserWalletOnServer({
+        userId: resolvedUserId,
+        userPhone: resolvedPhone,
+        userEmail: resolvedEmail,
+        deltaMmk: -stakeMmk,
+      });
+      if (!res.ok) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            walletBalance: currentBal,
+            error: res.error || 'Could not reserve game stake.',
+          },
+        };
+      }
+      settledGameBetRoundIds.add(roundId);
+      try {
+        await supabaseAdmin.from('wallet_history').insert({
+          id: historyId,
+          user_id: res.matchedRow?.user_id || resolvedUserId,
+          amount_mmk: -stakeMmk,
+          entry_type: 'game_bet',
+          description: summary,
+          reference_id: roundId,
+          created_at: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal if wallet_history table is not migrated yet
+      }
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          roundId,
+          walletBalance: res.newBalance ?? Math.max(0, currentBal - stakeMmk),
+        },
+      };
+    }
+
+    if (action === 'refund') {
+      if (!settledGameBetRoundIds.has(roundId) || settledGameWinRoundIds.has(roundId)) {
+        return {
+          statusCode: 200,
+          payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
+        };
+      }
+      const res = await adjustUserWalletOnServer({
+        userId: resolvedUserId,
+        userPhone: resolvedPhone,
+        userEmail: resolvedEmail,
+        deltaMmk: stakeMmk,
+      });
+      if (!res.ok) {
+        return { statusCode: 400, payload: { ok: false, error: res.error || 'Refund failed.' } };
+      }
+      settledGameWinRoundIds.add(roundId);
+      try {
+        await supabaseAdmin.from('wallet_history').insert({
+          id: historyId,
+          user_id: res.matchedRow?.user_id || resolvedUserId,
+          amount_mmk: stakeMmk,
+          entry_type: 'game_refund',
+          description: `Refund: ${summary}`,
+          reference_id: roundId,
+          created_at: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, roundId, walletBalance: res.newBalance ?? currentBal },
+      };
+    }
+
+    // settle
+    if (payoutMmk === 0) {
+      settledGameWinRoundIds.add(roundId);
+      return {
+        statusCode: 200,
+        payload: { ok: true, roundId, walletBalance: currentBal },
+      };
+    }
+
+    // Ensure this roundId has a matching reserved bet before crediting any payout
+    let hasReservedBet = settledGameBetRoundIds.has(roundId);
+    if (!hasReservedBet) {
+      try {
+        const { data: betRow } = await supabaseAdmin
+          .from('wallet_history')
+          .select('id')
+          .eq('id', `wh-game-bet-${roundId}`)
+          .maybeSingle();
+        if (betRow) {
+          hasReservedBet = true;
+          settledGameBetRoundIds.add(roundId);
+        }
+      } catch {
+        // Ignore if wallet_history table not migrated
+      }
+    }
+    if (!hasReservedBet) {
+      return {
+        statusCode: 400,
+        payload: {
+          ok: false,
+          walletBalance: currentBal,
+          error: 'No reserved bet found for this roundId.',
+        },
+      };
+    }
+
+    const res = await adjustUserWalletOnServer({
+      userId: resolvedUserId,
+      userPhone: resolvedPhone,
+      userEmail: resolvedEmail,
+      deltaMmk: payoutMmk,
+    });
+    if (!res.ok) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, walletBalance: currentBal, error: res.error || 'Settlement failed.' },
+      };
+    }
+    settledGameWinRoundIds.add(roundId);
+    try {
+      await supabaseAdmin.from('wallet_history').insert({
+        id: historyId,
+        user_id: res.matchedRow?.user_id || resolvedUserId,
+        amount_mmk: payoutMmk,
+        entry_type: 'game_payout',
+        description: summary,
+        reference_id: roundId,
+        created_at: new Date().toISOString(),
+      });
+    } catch {
+      // Non-fatal if wallet_history table is not migrated yet
+    }
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        roundId,
+        walletBalance: res.newBalance ?? currentBal + payoutMmk,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Game settlement error',
+      },
+    };
+  } finally {
+    inFlightGameRoundIds.delete(lockKey);
+  }
+}
+
 

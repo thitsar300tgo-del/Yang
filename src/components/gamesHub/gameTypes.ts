@@ -5,6 +5,7 @@ export interface MiniGameRoundPayload {
   stakeMmk: number;
   rawMultiplier: number;
   isJackpot?: boolean;
+  roundId?: string;
   summary: string;
 }
 

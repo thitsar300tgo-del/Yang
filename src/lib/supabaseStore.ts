@@ -2824,6 +2824,22 @@ export async function createCloudRecharge(params: {
     throw new Error('Supabase is not configured');
   }
 
+  const cleanAmount = Math.round(Number(params.amountMmk));
+  if (!Number.isFinite(cleanAmount) || cleanAmount < 1000 || cleanAmount > 50_000_000) {
+    throw new Error('ငွေပမာဏကို 1,000 MMK မှ 50,000,000 MMK အတွင်း မှန်ကန်စွာ ထည့်သွင်းပါ။');
+  }
+  const cleanProvider = (params.provider || '').trim();
+  if (!/kbz|kpay|\bkp\b|wave|\bwv\b/i.test(cleanProvider)) {
+    throw new Error('KBZPay သို့မဟုတ် WavePay ငွေပေးချေမှု နည်းလမ်းကိုသာ ရွေးချယ်ပါ။');
+  }
+  const cleanAccountNumber = (params.accountNumber || '').trim();
+  if (cleanAccountNumber.replace(/[^0-9]/g, '').length < 6) {
+    throw new Error('ဖုန်းနံပါတ် / အကောင့်နံပါတ် မပြည့်စုံပါ။');
+  }
+  if (!params.receiptFile && !params.precompressedBlob) {
+    throw new Error('ငွေလွှဲပြေစာ Screenshot ပုံကို Upload တင်ပေးပါ။');
+  }
+
   const activeBan = await checkCloudBanStatus(params.user);
   if (activeBan) {
     throw new Error(formatAccountBannedMessage(activeBan.reason));
@@ -2834,15 +2850,23 @@ export async function createCloudRecharge(params: {
     params.receiptName || params.receiptFile?.name || null;
 
   if (params.precompressedBlob || params.receiptFile) {
-    const blobToUpload =
-      params.precompressedBlob ||
-      (params.receiptFile ? await compressImageToBlob(params.receiptFile, 840) : null);
-    if (blobToUpload) {
-      const uploaded = await uploadReceiptToStorage(blobToUpload, {
-        folder: 'slips',
-        fileName: resolvedReceiptName || 'receipt.jpg',
-      });
-      receiptUrl = uploaded.publicUrl;
+    try {
+      const blobToUpload =
+        params.precompressedBlob ||
+        (params.receiptFile ? await compressImageToBlob(params.receiptFile, 840) : null);
+      if (blobToUpload) {
+        const uploaded = await uploadReceiptToStorage(blobToUpload, {
+          folder: 'slips',
+          fileName: resolvedReceiptName || 'receipt.jpg',
+        });
+        receiptUrl = uploaded.publicUrl;
+      }
+    } catch (uploadErr) {
+      const reason =
+        uploadErr instanceof Error && uploadErr.message
+          ? uploadErr.message
+          : 'Receipt upload failed';
+      throw new Error(`ပြေစာပုံ Upload မအောင်မြင်ပါ (${reason})။ PNG/JPG ပုံဖြင့် ပြန်စမ်းပါ။`);
     }
   }
 
@@ -2855,6 +2879,11 @@ export async function createCloudRecharge(params: {
     params.user?.userId || (normalizedUserPhone ? deriveUserIdFromPhone(normalizedUserPhone) : null);
 
   const sbClient = supabase;
+  const isDuplicateError = (err: { code?: string; message?: string } | null | undefined) =>
+    Boolean(
+      err &&
+        (err.code === '23505' || /duplicate key|already exists/i.test(err.message || '')),
+    );
 
   // 1. Primary path: SECURITY DEFINER RPC submit_recharge_request (bypasses RLS insert+select edge cases safely)
   if (!cachedRechargeRpcMissing) {
@@ -2866,9 +2895,9 @@ export async function createCloudRecharge(params: {
           p_user_name: params.user?.name || null,
           p_user_phone: normalizedUserPhone,
           p_user_email: normalizedUserEmail,
-          p_payment_method: params.provider,
-          p_account_number: params.accountNumber,
-          p_amount: Math.round(params.amountMmk),
+          p_payment_method: cleanProvider,
+          p_account_number: cleanAccountNumber,
+          p_amount: cleanAmount,
           p_receipt_url: receiptUrl,
           p_receipt_name: resolvedReceiptName,
         }),
@@ -2882,6 +2911,34 @@ export async function createCloudRecharge(params: {
 
     if (!rpcRes.error && rpcRes.data) {
       return mapRechargeRowToRecord(rpcRes.data as DbRechargeRow);
+    }
+
+    if (isDuplicateError(rpcRes.error)) {
+      const { data: existingDup } = await sbClient
+        .from('recharges')
+        .select('*')
+        .eq('id', params.id)
+        .maybeSingle();
+      if (existingDup) {
+        return mapRechargeRowToRecord(existingDup as DbRechargeRow);
+      }
+      const nowIso = new Date().toISOString();
+      return {
+        id: params.id,
+        rechargeNo: `RC-${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'NEW'}`,
+        userId: params.user?.userId,
+        userName: params.user?.name,
+        userPhone: params.user?.phone,
+        userEmail: params.user?.email,
+        amountMmk: cleanAmount,
+        provider: cleanProvider,
+        accountNumber: cleanAccountNumber,
+        screenshotPreview: sanitizeMediaUrl(receiptUrl || undefined),
+        screenshotName: resolvedReceiptName || undefined,
+        status: 'စစ်ဆေးဆဲ',
+        createdAt: formatDbTimestamp(nowIso),
+        createdAtIso: nowIso,
+      };
     }
 
     const bannedReason = extractBannedReasonFromError(rpcRes.error?.message);
@@ -2908,9 +2965,9 @@ export async function createCloudRecharge(params: {
     user_name: params.user?.name || null,
     user_phone: normalizedUserPhone,
     user_email: normalizedUserEmail,
-    payment_method: params.provider,
-    account_number: params.accountNumber,
-    amount: Math.round(params.amountMmk),
+    payment_method: cleanProvider,
+    account_number: cleanAccountNumber,
+    amount: cleanAmount,
     receipt_url: receiptUrl,
     receipt_name: resolvedReceiptName,
     status: 'စစ်ဆေးဆဲ',
@@ -2935,6 +2992,34 @@ export async function createCloudRecharge(params: {
     return mapRechargeRowToRecord(inserted as DbRechargeRow);
   }
 
+  if (isDuplicateError(error)) {
+    const { data: existingDup } = await sbClient
+      .from('recharges')
+      .select('*')
+      .eq('id', params.id)
+      .maybeSingle();
+    if (existingDup) {
+      return mapRechargeRowToRecord(existingDup as DbRechargeRow);
+    }
+    const nowIso = new Date().toISOString();
+    return {
+      id: params.id,
+      rechargeNo: `RC-${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'NEW'}`,
+      userId: params.user?.userId,
+      userName: params.user?.name,
+      userPhone: params.user?.phone,
+      userEmail: params.user?.email,
+      amountMmk: cleanAmount,
+      provider: cleanProvider,
+      accountNumber: cleanAccountNumber,
+      screenshotPreview: sanitizeMediaUrl(receiptUrl || undefined),
+      screenshotName: resolvedReceiptName || undefined,
+      status: 'စစ်ဆေးဆဲ',
+      createdAt: formatDbTimestamp(nowIso),
+      createdAtIso: nowIso,
+    };
+  }
+
   if (
     error &&
     (error.code === '42501' || error.message?.toLowerCase().includes('row-level security'))
@@ -2952,18 +3037,18 @@ export async function createCloudRecharge(params: {
       },
     );
 
-    if (!insertOnlyErr) {
+    if (!insertOnlyErr || isDuplicateError(insertOnlyErr)) {
       const nowIso = new Date().toISOString();
       return {
         id: params.id,
-        rechargeNo: `RC-${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'NEW'}`,
+        rechargeNo: `RC-${params.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'NEW'}`,
         userId: params.user?.userId,
         userName: params.user?.name,
         userPhone: params.user?.phone,
         userEmail: params.user?.email,
-        amountMmk: Math.round(params.amountMmk),
-        provider: params.provider,
-        accountNumber: params.accountNumber,
+        amountMmk: cleanAmount,
+        provider: cleanProvider,
+        accountNumber: cleanAccountNumber,
         screenshotPreview: sanitizeMediaUrl(receiptUrl || undefined),
         screenshotName: resolvedReceiptName || undefined,
         status: 'စစ်ဆေးဆဲ',
@@ -3892,10 +3977,13 @@ export async function performAdminCloudAction(params: {
   warningLevel?: UserWarningLevel;
   customMessage?: string;
   amount?: number;
+  adjustmentId?: string;
   origin?: string;
   settings?: ReferralSettings;
 }): Promise<{
   ok: boolean;
+  duplicate?: boolean;
+  adjustmentId?: string;
   serviceRoleConfigured?: boolean;
   order?: OrderRecord;
   recharge?: RechargeRecord;
@@ -3912,6 +4000,8 @@ export async function performAdminCloudAction(params: {
   error?: string;
 }> {
   try {
+    const isNonIdempotentMutation =
+      params.action === 'add_wallet' || params.action === 'deduct_wallet';
     const res = await fetchWithAutoRetry(
       '/api/admin/action',
       {
@@ -3929,14 +4019,17 @@ export async function performAdminCloudAction(params: {
           warningLevel: params.warningLevel,
           customMessage: params.customMessage,
           amount: params.amount,
+          adjustmentId: params.adjustmentId,
           origin: params.origin,
           settings: params.settings,
         }),
       },
-      { maxRetries: 2, retryDelayMs: 1500 },
+      { maxRetries: isNonIdempotentMutation ? 0 : 2, retryDelayMs: 1500 },
     );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      duplicate?: boolean;
+      adjustmentId?: string;
       serviceRoleConfigured?: boolean;
       row?: Record<string, unknown>;
       customerWallet?: DbCustomerWalletRow | null;
@@ -3983,6 +4076,8 @@ export async function performAdminCloudAction(params: {
 
     return {
       ok: true,
+      duplicate: Boolean(data.duplicate),
+      adjustmentId: data.adjustmentId,
       recharge: isRecharge && row ? mapRechargeRowToRecord(row as unknown as DbRechargeRow) : undefined,
       order: isOrder && row ? mapOrderRowToRecord(row as unknown as DbOrderRow) : undefined,
       bannedUser: isBan && row ? mapBannedUserRowToRecord(row as unknown as DbBannedUserRow) : undefined,
@@ -4201,5 +4296,88 @@ export async function saveCustomerReferralCodeToCloud(params: {
     };
   }
 }
+
+export async function settleMiniGameRoundOnServer(params: {
+  action: 'reserve' | 'settle' | 'refund';
+  roundId: string;
+  gameId: string;
+  stakeMmk: number;
+  payoutMmk?: number;
+  summary?: string;
+}): Promise<{
+  ok: boolean;
+  roundId?: string;
+  walletBalance?: number;
+  duplicate?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Supabase is not configured' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return {
+        ok: false,
+        error: 'Live Wallet ဖြင့် ကစားရန် အကောင့်ပြန်ဝင်ပေးပါ။',
+      };
+    }
+
+    const res = await fetch('/api/games/settle', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        action: params.action,
+        roundId: params.roundId,
+        gameId: params.gameId,
+        stakeMmk: Math.round(params.stakeMmk),
+        payoutMmk:
+          typeof params.payoutMmk === 'number' ? Math.round(params.payoutMmk) : 0,
+        summary: params.summary || `${params.gameId} round`,
+      }),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      roundId?: string;
+      walletBalance?: unknown;
+      duplicate?: boolean;
+      error?: string;
+    };
+    const rawBal = data?.walletBalance;
+    const parsedBal =
+      rawBal !== null && rawBal !== undefined && rawBal !== ('' as unknown)
+        ? Number(rawBal)
+        : NaN;
+    const cleanBal = Number.isFinite(parsedBal) ? Math.max(0, Math.round(parsedBal)) : undefined;
+
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        walletBalance: cleanBal,
+        error: data?.error || `Settlement error (${res.status})`,
+      };
+    }
+
+    return {
+      ok: true,
+      roundId: data.roundId || params.roundId,
+      walletBalance: cleanBal,
+      duplicate: Boolean(data.duplicate),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Game settlement request failed',
+    };
+  }
+}
+
 
 
