@@ -987,6 +987,17 @@ export function RechargeView({
                           ? `ပယ်ဖျက်ပြီး — အကြောင်းပြချက်: ${detail.adminNote}`
                           : `ပယ်ဖျက်ပြီး — ${defaultRejectedText}`
                         : 'Admin စစ်ဆေးနေပါသည် — အတည်ပြုပြီးပါက Wallet ထဲသို့ ငွေထည့်သွင်းပေးပါမည်။'}
+                    {(detail.provider || detail.reviewedBy || detail.reviewedAtIso) && (
+                      <div className="text-[10px] font-medium opacity-80 mt-1.5 pt-1 border-t border-current/15 font-mono-num">
+                        Wallet: {/wave|wv\b/i.test(detail.provider) ? 'WavePay' : /kbz|kpay|\bkp\b/i.test(detail.provider) ? 'KBZPay' : detail.provider}
+                        {detail.reviewedBy
+                          ? ` · ${detail.reviewedBy === 'admin_panel' ? 'Admin Panel' : `Telegram (${detail.reviewedBy})`}`
+                          : ''}
+                        {detail.reviewedAtIso
+                          ? ` · ${new Date(detail.reviewedAtIso).toLocaleString()}`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                 </div>
 

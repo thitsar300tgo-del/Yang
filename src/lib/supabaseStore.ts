@@ -4,6 +4,7 @@ import type {
   CustomerWalletRecord,
   GameInputMode,
   GameItem,
+  GamesHubSettings,
   MainBannerSettings,
   NewsEventItem,
   OrderRecord,
@@ -48,6 +49,7 @@ import {
   normalizeReferralCode,
   sanitizeReferralSettings,
 } from '../utils/referral';
+import { sanitizeGamesHubSettings } from '../utils/gamesHub';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -91,6 +93,7 @@ interface DbOrderRow {
   status: string;
   admin_note: string | null;
   reviewed_by?: string | null;
+  reviewed_at?: string | null;
   created_at: string;
 }
 
@@ -108,6 +111,7 @@ interface DbRechargeRow {
   receipt_name: string | null;
   status: string;
   admin_note: string | null;
+  reviewed_by?: string | null;
   reviewed_at?: string | null;
   created_at: string;
 }
@@ -276,6 +280,8 @@ export function mapOrderRowToRecord(row: DbOrderRow): OrderRecord {
     playerName: extractOrderPlayerName(row),
     status: effectiveStatus,
     adminNote: row.admin_note || undefined,
+    reviewedBy: row.reviewed_by || undefined,
+    reviewedAtIso: row.reviewed_at || undefined,
     createdAt: formatDbTimestamp(row.created_at),
   };
 }
@@ -295,6 +301,7 @@ export function mapRechargeRowToRecord(row: DbRechargeRow): RechargeRecord {
     screenshotName: row.receipt_name || undefined,
     status: normalizeStatus(row.status),
     adminNote: row.admin_note || undefined,
+    reviewedBy: row.reviewed_by || undefined,
     createdAt: formatDbTimestamp(row.created_at),
     createdAtIso: row.created_at || undefined,
     reviewedAtIso: row.reviewed_at || undefined,
@@ -1052,6 +1059,21 @@ export async function fetchCloudSnapshot(
       referralSettings = sanitizeReferralSettings(rawReferralSettings);
     }
 
+    let gamesHubSettings: GamesHubSettings | undefined;
+    const rawGamesHubSettings =
+      rawGiveawaysObj?.gamesHubSettings &&
+      typeof rawGiveawaysObj.gamesHubSettings === 'object' &&
+      !Array.isArray(rawGiveawaysObj.gamesHubSettings)
+        ? rawGiveawaysObj.gamesHubSettings
+        : rawSupportObj?.gamesHubSettingsFallback &&
+            typeof rawSupportObj.gamesHubSettingsFallback === 'object' &&
+            !Array.isArray(rawSupportObj.gamesHubSettingsFallback)
+          ? rawSupportObj.gamesHubSettingsFallback
+          : undefined;
+    if (rawGamesHubSettings) {
+      gamesHubSettings = sanitizeGamesHubSettings(rawGamesHubSettings);
+    }
+
     shopSettings = {
       shopName: s.shop_name || undefined,
       shopTagline: s.shop_tagline || undefined,
@@ -1067,6 +1089,7 @@ export async function fetchCloudSnapshot(
       seasonalManager,
       avatarPresets,
       referralSettings,
+      gamesHubSettings,
     };
     if (Array.isArray(s.custom_items) && s.custom_items.length > 0) {
       games = s.custom_items
@@ -2258,13 +2281,21 @@ export async function syncShopSettingsToCloud(params: {
       : existingGiveawaysObj.referralSettings
         ? sanitizeReferralSettings(existingGiveawaysObj.referralSettings)
         : undefined;
+  const gamesHubSettingsPayload = params.shopSettings.gamesHubSettings
+    ? sanitizeGamesHubSettings(params.shopSettings.gamesHubSettings)
+    : existingSupportObj.gamesHubSettingsFallback
+      ? sanitizeGamesHubSettings(existingSupportObj.gamesHubSettingsFallback)
+      : existingGiveawaysObj.gamesHubSettings
+        ? sanitizeGamesHubSettings(existingGiveawaysObj.gamesHubSettings)
+        : undefined;
 
   const giveawaysPayload =
     mainBannerPayload !== undefined ||
     newsEventsPayload !== undefined ||
     seasonalManagerPayload !== undefined ||
     avatarPresetsPayload !== undefined ||
-    referralSettingsPayload !== undefined
+    referralSettingsPayload !== undefined ||
+    gamesHubSettingsPayload !== undefined
       ? {
           ...existingGiveawaysObj,
           ...(mainBannerPayload !== undefined ? { mainBanner: mainBannerPayload } : {}),
@@ -2277,6 +2308,9 @@ export async function syncShopSettingsToCloud(params: {
             : {}),
           ...(referralSettingsPayload !== undefined
             ? { referralSettings: referralSettingsPayload }
+            : {}),
+          ...(gamesHubSettingsPayload !== undefined
+            ? { gamesHubSettings: gamesHubSettingsPayload }
             : {}),
         }
       : undefined;
@@ -2304,6 +2338,9 @@ export async function syncShopSettingsToCloud(params: {
       : {}),
     ...(referralSettingsPayload !== undefined
       ? { referralSettingsFallback: referralSettingsPayload }
+      : {}),
+    ...(gamesHubSettingsPayload !== undefined
+      ? { gamesHubSettingsFallback: gamesHubSettingsPayload }
       : {}),
   };
 

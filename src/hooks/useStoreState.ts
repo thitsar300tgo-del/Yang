@@ -112,6 +112,10 @@ import {
 } from '../utils/seasonalOverlay';
 import { sanitizeAvatarPresets } from '../utils/avatars';
 import {
+  DEFAULT_GAMES_HUB_SETTINGS,
+  sanitizeGamesHubSettings,
+} from '../utils/gamesHub';
+import {
   getDefaultLabelsForInputMode,
   resolveGameInputConfig,
 } from '../utils/gameInput';
@@ -162,6 +166,7 @@ const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   seasonalManager: DEFAULT_SEASONAL_MANAGER_SETTINGS,
   avatarPresets: [],
   referralSettings: DEFAULT_REFERRAL_SETTINGS,
+  gamesHubSettings: DEFAULT_GAMES_HUB_SETTINGS,
 };
 
 function readArrayStorage<T>(key: string, fallback: T[]): T[] {
@@ -449,6 +454,7 @@ export function useStoreState() {
       seasonalManager: resolveSeasonalManagerSettings(stored.seasonalManager),
       avatarPresets: sanitizeAvatarPresets(stored.avatarPresets),
       referralSettings: sanitizeReferralSettings(stored.referralSettings),
+      gamesHubSettings: sanitizeGamesHubSettings(stored.gamesHubSettings),
     };
   });
   const [games, setGames] = useState<GameItem[]>(() =>
@@ -741,6 +747,10 @@ export function useStoreState() {
                 snapshot.shopSettings?.referralSettings !== undefined
                   ? sanitizeReferralSettings(snapshot.shopSettings.referralSettings)
                   : sanitizeReferralSettings(prev.referralSettings),
+              gamesHubSettings:
+                snapshot.shopSettings?.gamesHubSettings !== undefined
+                  ? sanitizeGamesHubSettings(snapshot.shopSettings.gamesHubSettings)
+                  : sanitizeGamesHubSettings(prev.gamesHubSettings),
             }));
           }
           if (Array.isArray(snapshot.games)) setGames(normalizeGamesList(snapshot.games));
@@ -3009,6 +3019,12 @@ export function useStoreState() {
     [],
   );
 
+  const adjustWalletForMiniGame = useCallback((deltaMmk: number, _summary: string) => {
+    const cleanDelta = Math.round(Number(deltaMmk) || 0);
+    if (!cleanDelta) return;
+    setWalletBalance((bal) => Math.max(0, Math.round(bal + cleanDelta)));
+  }, []);
+
   const banCustomerAccount = useCallback(
     async (params: {
       userId?: string;
@@ -4006,6 +4022,7 @@ export function useStoreState() {
     resetSpinDailyLimits,
     playSpinWheel,
     commitSpinWheelRewardToWallet,
+    adjustWalletForMiniGame,
     verifyAdminPin,
     updateAdminPin,
     updateGame,

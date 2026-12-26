@@ -898,6 +898,19 @@ export function OrdersView({
                         {formatMmk(detail.totalPriceMmk)} ကို သင့် Wallet ထဲသို့ ပြန်လည်ထည့်သွင်းပေးပြီးပါပြီ။
                       </div>
                     )}
+                    {(detail.reviewedBy || detail.reviewedAtIso) && (
+                      <div className="text-[10px] opacity-80 mt-1.5 pt-1 border-t border-current/15 font-mono-num">
+                        Audit:{' '}
+                        {detail.reviewedBy === 'admin_panel'
+                          ? 'Admin Panel'
+                          : detail.reviewedBy
+                            ? `Telegram (${detail.reviewedBy.replace(/^\[PROCESSING\]\s*/i, '')})`
+                            : 'System Sync'}
+                        {detail.reviewedAtIso
+                          ? ` · ${new Date(detail.reviewedAtIso).toLocaleString()}`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                 </div>
 

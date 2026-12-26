@@ -1,4 +1,4 @@
-export type NavTab = 'home' | 'orders' | 'recharge' | 'invite' | 'account';
+export type NavTab = 'home' | 'orders' | 'recharge' | 'games' | 'invite' | 'account';
 
 export type ServerRegion = 'Global' | 'Myanmar';
 
@@ -262,6 +262,65 @@ export interface ShopSettings {
   seasonalManager?: SeasonalManagerSettings;
   avatarPresets?: AvatarPreset[];
   referralSettings?: ReferralSettings;
+  gamesHubSettings?: GamesHubSettings;
+}
+
+export type MiniGameId =
+  | 'golden777'
+  | 'aviator'
+  | 'plinko'
+  | 'mines25'
+  | 'luckyWheel';
+
+export interface WheelSegmentConfig {
+  id: string;
+  label: string;
+  mult: number;
+  weight: number;
+  isLoss?: boolean;
+  color?: string;
+}
+
+export type SlotJackpotRule = 'random_odds' | 'min_bet_threshold' | 'high_streak';
+export type PlinkoRiskLevel = 'low' | 'medium' | 'high';
+
+export interface MiniGameConfig {
+  id: MiniGameId;
+  name: string;
+  myanmarName: string;
+  subtitle: string;
+  image: string;
+  enabled: boolean;
+  minBetMmk: number;
+  maxBetMmk: number;
+  poolCostMmk: number;
+  targetProfitPercent: number; // House profit target % (implied RTP = 100 - targetProfitPercent)
+  winBiasPercent: number; // -30 (tighter) to +30 (generous)
+  payoutBonusPercent: number; // 0 to 50 extra bonus on wins
+  doubleUpOddsPercent: number; // 10 to 85 (Golden 777 double-up odds)
+  zeroRiskChancePercent: number; // 5 to 75 (Lucky Wheel 0x chance)
+  multiplierCap: number; // Hard cash-out / multiplier cap
+  jackpotPoolMmk: number; // Live jackpot pool balance
+  jackpotContributionPercent: number; // 0 to 20% of stake added to jackpot pool
+  jackpotTriggerChancePercent: number; // 0 to 10% jackpot trigger probability
+  // Per-game Loss / Bomb / Risk Slot controls
+  minesAllowedCounts?: number[];
+  minesMinCount?: number;
+  minesMaxCount?: number;
+  minesDefaultCount?: number;
+  wheelSegments?: WheelSegmentConfig[];
+  aviatorEarlyCrashPercent?: number;
+  plinkoLowBucketWeightPercent?: number;
+  plinkoDefaultRisk?: PlinkoRiskLevel;
+  slotNoWinWeightPercent?: number;
+  slotJackpotRule?: SlotJackpotRule;
+  slotJackpotMinBetMmk?: number;
+}
+
+export interface GamesHubSettings {
+  globalEnabled: boolean;
+  updatedAt: string;
+  games: Record<MiniGameId, MiniGameConfig>;
 }
 
 export type GameInputMode =
@@ -391,6 +450,8 @@ export interface OrderRecord {
   serverIdLabel?: string;
   status: OrderStatus;
   adminNote?: string;
+  reviewedBy?: string;
+  reviewedAtIso?: string;
   createdAt: string;
 }
 
@@ -408,6 +469,7 @@ export interface RechargeRecord {
   screenshotName?: string;
   status: OrderStatus;
   adminNote?: string;
+  reviewedBy?: string;
   createdAt: string;
   createdAtIso?: string;
   reviewedAtIso?: string;

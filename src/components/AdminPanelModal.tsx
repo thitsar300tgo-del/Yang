@@ -18,6 +18,7 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  Gamepad2,
   Gift,
   Headphones,
   ImagePlus,
@@ -155,6 +156,7 @@ import {
   resolveGameInputConfig,
 } from '../utils/gameInput';
 import { AdminAvatarManagerPanel } from './AdminAvatarManagerPanel';
+import { AdminGamesHubPanel } from './AdminGamesHubPanel';
 import { AdminReferralManagerPanel } from './AdminReferralManagerPanel';
 import { SeasonalManagerPanel } from './SeasonalManagerPanel';
 import { SpinWheelSvg } from './SpinWheelWidget';
@@ -364,6 +366,7 @@ type AdminTab =
   | 'seasonal'
   | 'avatars'
   | 'referrals'
+  | 'gameshub'
   | 'wallets'
   | 'warnings'
   | 'banned'
@@ -3485,6 +3488,19 @@ export function AdminPanelModal({
               >
                 <Gift className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Referrals ({adminReferrals.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('gameshub')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'gameshub'
+                    ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] shadow-xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                }`}
+              >
+                <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Games Hub (5)</span>
               </button>
 
               <button
@@ -9349,6 +9365,16 @@ export function AdminPanelModal({
                   return { ok: true };
                 }}
                 onRefresh={() => onRefreshCloud?.()}
+                onNotify={onNotify}
+              />
+            )}
+
+            {activeTab === 'gameshub' && (
+              <AdminGamesHubPanel
+                settings={shopSettings?.gamesHubSettings}
+                onSaveSettings={(next) => {
+                  onUpdateShopSettings({ gamesHubSettings: next });
+                }}
                 onNotify={onNotify}
               />
             )}

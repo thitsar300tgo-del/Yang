@@ -10,6 +10,7 @@ import { AdminPanelModal } from './components/AdminPanelModal';
 import { AuthModal } from './components/AuthModal';
 import { BottomNav } from './components/BottomNav';
 import { GameDetailView } from './components/GameDetailView';
+import { GamesHubView } from './components/gamesHub/GamesHubView';
 import { HomeView } from './components/HomeView';
 import {
   GuideModal,
@@ -384,6 +385,18 @@ export default function App() {
               notify('Recharge တင်သွင်းမှု လက်ခံရရှိပါပြီ။ Admin စစ်ဆေးနေပါသည်။', 'success');
             }}
             onOpenPaymentGuide={(account) => setPaymentGuideAccount(account)}
+            onRequireLogin={() => setAuthModalOpen(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'games' && (
+          <GamesHubView
+            settings={store.shopSettings.gamesHubSettings}
+            user={store.user}
+            walletBalance={store.walletBalance}
+            onAdjustLiveWallet={store.adjustWalletForMiniGame}
+            onUpdateSettings={(next) => store.updateShopSettings({ gamesHubSettings: next })}
             onRequireLogin={() => setAuthModalOpen(true)}
             onNotify={notify}
           />

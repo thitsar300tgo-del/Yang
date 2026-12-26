@@ -1235,14 +1235,45 @@ function parseIncomingRechargePayload(rawBody: unknown): {
   };
 }
 
+function normalizeWalletProviderLabel(raw?: string | null): string {
+  const s = (raw || '').trim();
+  if (!s) return 'Payment';
+  if (/wave|wv\b/i.test(s)) return 'WavePay';
+  if (/kbz|kpay|\bkp\b/i.test(s)) return 'KBZPay';
+  return s;
+}
+
 function extractRechargeCodeFromMessageText(messageText?: string | null): string | null {
   if (!messageText) return null;
   const tagMatch = messageText.match(/\[REF:([^\]\s]+)\]/i);
   if (tagMatch?.[1]) return tagMatch[1].trim();
-  const codeLineMatch = messageText.match(/(?:Code|Ref):\s*(RC-[A-Za-z0-9-]+|ADM-[A-Za-z0-9-]+)/i);
+  const codeLineMatch = messageText.match(
+    /(?:Code|Ref|TxID|Txn|TID):\s*(RC-[A-Za-z0-9-]+|ADM-[A-Za-z0-9-]+|WP-[A-Za-z0-9-]+|WV-[A-Za-z0-9-]+|WAVE-[A-Za-z0-9-]+|KP-[A-Za-z0-9-]+|KPAY-[A-Za-z0-9-]+|KBZ-[A-Za-z0-9-]+)/i,
+  );
   if (codeLineMatch?.[1]) return codeLineMatch[1].trim().toUpperCase();
-  const match = messageText.match(/\b(RC-[A-Za-z0-9]{3,}|ADM-[A-Za-z0-9]{3,})\b/i);
+  const match = messageText.match(
+    /\b(RC-[A-Za-z0-9-]{3,}|ADM-[A-Za-z0-9-]{3,}|WP-[A-Za-z0-9-]{3,}|WV-[A-Za-z0-9-]{3,}|WAVE-[A-Za-z0-9-]{3,}|KP-[A-Za-z0-9-]{3,}|KPAY-[A-Za-z0-9-]{3,}|KBZ-[A-Za-z0-9-]{3,})\b/i,
+  );
   return match?.[1] ? match[1].toUpperCase() : null;
+}
+
+function extractPaymentRefCandidates(text?: string | null): string[] {
+  if (!text) return [];
+  const out = new Set<string>();
+  const matches = text.matchAll(
+    /\b(?:RC|ADM|WP|WV|WAVE|KP|KPAY|KBZ)-[A-Za-z0-9-]{3,}\b/gi,
+  );
+  for (const m of matches) {
+    if (m[0]) out.add(m[0].toUpperCase());
+  }
+  const numMatches = text.matchAll(/(?:ref|txid|txn|tid|reference)[\s:#-]*([0-9]{6,20})/gi);
+  for (const m of numMatches) {
+    if (m[1]) {
+      out.add(m[1]);
+      out.add(`RC-${m[1]}`);
+    }
+  }
+  return Array.from(out).slice(0, 8);
 }
 
 async function lookupRechargeRecord(
@@ -1310,16 +1341,46 @@ async function lookupRechargeRecord(
     }
 
     const extractedCode = extractRechargeCodeFromMessageText(messageText);
-    if (extractedCode) {
+    const refCandidates = Array.from(
+      new Set([
+        ...(extractedCode ? [extractedCode] : []),
+        ...extractPaymentRefCandidates(messageText),
+      ]),
+    );
+    if (refCandidates.length > 0) {
       const byExtracted = await supabaseAdmin
         .from('recharges')
         .select('*')
-        .eq('recharge_code', extractedCode)
+        .in('recharge_code', refCandidates)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
       if (byExtracted.data) {
         return { row: byExtracted.data as DbRechargeRow };
+      }
+      // Also check WavePay / KBZPay wallet hint + recent pending record if text matches
+      const providerHint = normalizeWalletProviderLabel(messageText);
+      if (providerHint === 'WavePay' || providerHint === 'KBZPay') {
+        const recentPending = await supabaseAdmin
+          .from('recharges')
+          .select('*')
+          .eq('status', 'စစ်ဆေးဆဲ')
+          .order('created_at', { ascending: false })
+          .limit(15);
+        const rows = (recentPending.data || []) as DbRechargeRow[];
+        const matched = rows.find((r) => {
+          const matchesProvider =
+            normalizeWalletProviderLabel(r.payment_method) === providerHint;
+          const acctSuffix = (r.account_number || '').replace(/\D+/g, '').slice(-4);
+          return (
+            matchesProvider &&
+            acctSuffix.length === 4 &&
+            Boolean(messageText && messageText.replace(/\D+/g, '').includes(acctSuffix))
+          );
+        });
+        if (matched) {
+          return { row: matched };
+        }
       }
     }
 
@@ -5939,6 +6000,19 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+const processedTelegramUpdateIds = new Set<number>();
+
+function recordProcessedUpdateId(updateId?: number): boolean {
+  if (typeof updateId !== 'number' || !Number.isFinite(updateId)) return false;
+  if (processedTelegramUpdateIds.has(updateId)) return true;
+  processedTelegramUpdateIds.add(updateId);
+  if (processedTelegramUpdateIds.size > 1000) {
+    const oldest = processedTelegramUpdateIds.values().next().value;
+    if (typeof oldest === 'number') processedTelegramUpdateIds.delete(oldest);
+  }
+  return false;
+}
+
 export async function handleTelegramWebhook(
   secretHeader: string,
   rawBody: unknown,
@@ -5972,6 +6046,12 @@ export async function handleTelegramWebhook(
   try {
     if (parsedUpdate && typeof parsedUpdate === 'object') {
       const upd = parsedUpdate as TelegramUpdate;
+      if (recordProcessedUpdateId(upd.update_id)) {
+        return {
+          statusCode: 200,
+          payload: { ok: true, handled: false, duplicate: true },
+        };
+      }
       if (upd.callback_query || upd.message || upd.edited_message) {
         await handleTelegramUpdate(upd);
       } else {
