@@ -110,6 +110,41 @@ export function RechargeView({
   const precompressedBlobRef = useRef<{ file: File; promise: Promise<Blob> } | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
 
+  // Sync open detail modal live when DB status/credited flag updates (e.g. RC-0094 -> ပြီးစီးပါပြီ)
+  useEffect(() => {
+    if (!selectedRechargeDetail) return;
+    const latest = safeRecharges.find(
+      (r) =>
+        r &&
+        (r.id === selectedRechargeDetail.id ||
+          (r.rechargeNo && r.rechargeNo === selectedRechargeDetail.rechargeNo)),
+    );
+    if (
+      latest &&
+      (latest.status !== selectedRechargeDetail.status ||
+        latest.credited !== selectedRechargeDetail.credited ||
+        latest.reviewedBy !== selectedRechargeDetail.reviewedBy ||
+        latest.adminNote !== selectedRechargeDetail.adminNote)
+    ) {
+      setSelectedRechargeDetail(latest);
+    }
+  }, [safeRecharges, selectedRechargeDetail]);
+
+  // Refresh pending deposits when viewing Recharge history or returning to tab
+  useEffect(() => {
+    if (!onRefresh) return;
+    if (showHistory) {
+      void onRefresh();
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void onRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [showHistory, onRefresh]);
+
   const filteredRecharges = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return safeRecharges.filter((item) => {
@@ -521,6 +556,8 @@ export function RechargeView({
                         <img
                           src={item.screenshotPreview}
                           alt={`Slip for ${item.rechargeNo}`}
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="w-12 h-12 rounded-xl object-cover border border-[var(--border-soft)] shrink-0"
                         />
@@ -540,6 +577,11 @@ export function RechargeView({
                         </div>
                         <div className="text-[11px] text-[var(--ink-muted)] mt-0.5 font-mono-num">
                           {item.createdAt}
+                        </div>
+                        <div className="text-[10px] text-[var(--ink-muted)]/85 mt-0.5 font-mono-num">
+                          ID: {item.rechargeNo} · status:{' '}
+                          {isConfirmed ? 'approved' : isRejected ? 'rejected' : 'pending'} · credited:{' '}
+                          {String(Boolean(item.credited))}
                         </div>
                       </div>
                     </div>
@@ -693,6 +735,8 @@ export function RechargeView({
                                 <img
                                   src={acc.logoUrl}
                                   alt={`${acc.provider} logo`}
+                                  loading="lazy"
+                                  decoding="async"
                                   referrerPolicy="no-referrer"
                                   onError={() =>
                                     setFailedLogoIds((prev) => ({
@@ -991,13 +1035,18 @@ export function RechargeView({
                       <div className="text-[10px] font-medium opacity-80 mt-1.5 pt-1 border-t border-current/15 font-mono-num">
                         Wallet: {/wave|wv\b/i.test(detail.provider) ? 'WavePay' : /kbz|kpay|\bkp\b/i.test(detail.provider) ? 'KBZPay' : detail.provider}
                         {detail.reviewedBy
-                          ? ` · ${detail.reviewedBy === 'admin_panel' ? 'Admin Panel' : `Telegram (${detail.reviewedBy})`}`
+                          ? ` · ${detail.reviewedBy === 'admin_panel' ? 'Admin Panel' : `Telegram (${detail.reviewedBy.replace(/^\[PROCESSING\]\s*/i, '').replace(/\s*\[WALLET_OK\]\s*/gi, ' ').trim()})`}`
                           : ''}
                         {detail.reviewedAtIso
                           ? ` · ${new Date(detail.reviewedAtIso).toLocaleString()}`
                           : ''}
                       </div>
                     )}
+                    <div className="text-[10px] font-semibold opacity-80 mt-1 font-mono-num">
+                      ID: {detail.rechargeNo} · status:{' '}
+                      {isConfirmed ? 'approved' : isRejected ? 'rejected' : 'pending'} · credited:{' '}
+                      {String(Boolean(detail.credited))}
+                    </div>
                   </div>
                 </div>
 
@@ -1040,6 +1089,8 @@ export function RechargeView({
                       <img
                         src={detail.screenshotPreview}
                         alt={`Receipt image for ${detail.rechargeNo}`}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className={
                           receiptZoomed

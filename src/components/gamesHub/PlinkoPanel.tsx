@@ -53,9 +53,29 @@ export function PlinkoPanel({
   }, [config.plinkoDefaultRisk, dropping]);
 
   useEffect(() => {
+    const cleanup = () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (autoTimerRef.current) {
+        window.clearTimeout(autoTimerRef.current);
+        autoTimerRef.current = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (autoTimerRef.current) {
+          window.clearTimeout(autoTimerRef.current);
+          autoTimerRef.current = null;
+        }
+        setAutoDrop(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      if (autoTimerRef.current) window.clearTimeout(autoTimerRef.current);
+      document.removeEventListener('visibilitychange', onVisibility);
+      cleanup();
     };
   }, []);
 

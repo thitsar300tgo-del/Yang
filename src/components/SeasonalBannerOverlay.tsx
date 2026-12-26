@@ -304,19 +304,24 @@ export function SeasonalBannerOverlay({
     });
   }, [explicitSeason, dataSeason, domDetected, src, alt, textHints]);
 
-  const petals = pickByDensity(THINGYAN_PETALS, density, compact);
-  const droplets = pickByDensity(THINGYAN_DROPLETS, density, compact);
-  const splashes = pickByDensity(THINGYAN_SPLASHES, density, compact);
-  const snowflakes = pickByDensity(CHRISTMAS_SNOW, density, compact);
-  const fairyLights = compact
+  const isMobile =
+    typeof window !== 'undefined' &&
+    (window.innerWidth < 640 || window.matchMedia?.('(pointer: coarse)').matches);
+  const effectiveCompact = compact || isMobile;
+
+  const petals = pickByDensity(THINGYAN_PETALS, density, effectiveCompact);
+  const droplets = pickByDensity(THINGYAN_DROPLETS, density, effectiveCompact);
+  const splashes = pickByDensity(THINGYAN_SPLASHES, density, effectiveCompact);
+  const snowflakes = pickByDensity(CHRISTMAS_SNOW, density, effectiveCompact);
+  const fairyLights = effectiveCompact
     ? CHRISTMAS_FAIRY_LIGHTS.filter((_, i) => i % 2 === 0)
     : CHRISTMAS_FAIRY_LIGHTS;
-  const christmasStars = pickByDensity(CHRISTMAS_STARS, density, compact);
-  const lanterns = pickByDensity(THADINGYUT_LANTERNS, density, compact);
-  const candles = pickByDensity(THADINGYUT_CANDLES, density, compact);
-  const confetti = pickByDensity(NEWYEAR_CONFETTI, density, compact);
-  const bursts = pickByDensity(NEWYEAR_BURSTS, density, compact);
-  const sparkles = pickByDensity(NEWYEAR_SPARKLES, density, compact);
+  const christmasStars = pickByDensity(CHRISTMAS_STARS, density, effectiveCompact);
+  const lanterns = pickByDensity(THADINGYUT_LANTERNS, density, effectiveCompact);
+  const candles = pickByDensity(THADINGYUT_CANDLES, density, effectiveCompact);
+  const confetti = pickByDensity(NEWYEAR_CONFETTI, density, effectiveCompact);
+  const bursts = pickByDensity(NEWYEAR_BURSTS, density, effectiveCompact);
+  const sparkles = pickByDensity(NEWYEAR_SPARKLES, density, effectiveCompact);
 
   const scopeScale = scope === 'viewport' ? 1.55 : 1;
   const speedScale = speed === 'slow' ? 1.45 : speed === 'fast' ? 0.65 : 1;

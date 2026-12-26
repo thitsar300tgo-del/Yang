@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Lock, Play, Volume2, VolumeX, Wallet } from 'lucide-react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2, Lock, Play, Volume2, VolumeX, Wallet } from 'lucide-react';
 import { formatMmk } from '../../data/catalog';
 import type { GamesHubSettings, MiniGameId, UserAccount } from '../../types/store';
 import { gamesAudio } from '../../utils/gamesAudio';
@@ -9,12 +9,23 @@ import {
   MINI_GAME_ORDER,
   sanitizeGamesHubSettings,
 } from '../../utils/gamesHub';
-import { AviatorPanel } from './AviatorPanel';
-import { Golden777Panel } from './Golden777Panel';
-import { LuckyWheelPanel } from './LuckyWheelPanel';
-import { Mines25Panel } from './Mines25Panel';
-import { PlinkoPanel } from './PlinkoPanel';
 import type { MiniGameRoundPayload, MiniGameSettlement } from './gameTypes';
+
+const AviatorPanel = lazy(() =>
+  import('./AviatorPanel').then((m) => ({ default: m.AviatorPanel })),
+);
+const Golden777Panel = lazy(() =>
+  import('./Golden777Panel').then((m) => ({ default: m.Golden777Panel })),
+);
+const LuckyWheelPanel = lazy(() =>
+  import('./LuckyWheelPanel').then((m) => ({ default: m.LuckyWheelPanel })),
+);
+const Mines25Panel = lazy(() =>
+  import('./Mines25Panel').then((m) => ({ default: m.Mines25Panel })),
+);
+const PlinkoPanel = lazy(() =>
+  import('./PlinkoPanel').then((m) => ({ default: m.PlinkoPanel })),
+);
 
 interface GamesHubViewProps {
   settings?: GamesHubSettings;
@@ -59,12 +70,31 @@ export function GamesHubView({
     }
   });
 
+  const lastSavedPlaysRef = useRef<string>('');
+  const didMountPlaysRef = useRef(false);
+
   useEffect(() => {
-    try {
-      window.localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(recentPlays));
-    } catch {
-      // ignore
+    if (!didMountPlaysRef.current) {
+      didMountPlaysRef.current = true;
+      try {
+        lastSavedPlaysRef.current = JSON.stringify(recentPlays);
+      } catch {
+        lastSavedPlaysRef.current = '';
+      }
+      return;
     }
+    const timer = window.setTimeout(() => {
+      try {
+        const serialized = JSON.stringify(recentPlays);
+        if (serialized !== lastSavedPlaysRef.current) {
+          lastSavedPlaysRef.current = serialized;
+          window.localStorage.setItem(LOG_STORAGE_KEY, serialized);
+        }
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [recentPlays]);
 
   const handleToggleMute = () => {
@@ -198,20 +228,33 @@ export function GamesHubView({
       onNotify,
     };
 
-    switch (selectedConfig.id) {
-      case 'golden777':
-        return <Golden777Panel {...props} />;
-      case 'aviator':
-        return <AviatorPanel {...props} />;
-      case 'plinko':
-        return <PlinkoPanel {...props} />;
-      case 'mines25':
-        return <Mines25Panel {...props} />;
-      case 'luckyWheel':
-        return <LuckyWheelPanel {...props} />;
-      default:
-        return null;
-    }
+    const fallback = (
+      <div className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-soft)] py-16 flex items-center justify-center">
+        <div className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink-muted)]">
+          <Loader2 className="w-4 h-4 animate-spin text-[var(--theme-accent-text)]" />
+          <span>Loading game...</span>
+        </div>
+      </div>
+    );
+
+    const content = (() => {
+      switch (selectedConfig.id) {
+        case 'golden777':
+          return <Golden777Panel {...props} />;
+        case 'aviator':
+          return <AviatorPanel {...props} />;
+        case 'plinko':
+          return <PlinkoPanel {...props} />;
+        case 'mines25':
+          return <Mines25Panel {...props} />;
+        case 'luckyWheel':
+          return <LuckyWheelPanel {...props} />;
+        default:
+          return null;
+      }
+    })();
+
+    return <Suspense fallback={fallback}>{content}</Suspense>;
   };
 
   return (

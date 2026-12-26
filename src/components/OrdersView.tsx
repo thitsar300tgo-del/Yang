@@ -904,7 +904,7 @@ export function OrdersView({
                         {detail.reviewedBy === 'admin_panel'
                           ? 'Admin Panel'
                           : detail.reviewedBy
-                            ? `Telegram (${detail.reviewedBy.replace(/^\[PROCESSING\]\s*/i, '')})`
+                            ? `Telegram (${detail.reviewedBy.replace(/^\[PROCESSING\]\s*/i, '').replace(/\s*\[WALLET_OK\]\s*/gi, ' ').trim()})`
                             : 'System Sync'}
                         {detail.reviewedAtIso
                           ? ` · ${new Date(detail.reviewedAtIso).toLocaleString()}`

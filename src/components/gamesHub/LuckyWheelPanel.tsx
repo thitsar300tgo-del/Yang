@@ -38,10 +38,34 @@ export function LuckyWheelPanel({
   }, [config.minBetMmk, config.maxBetMmk]);
 
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (tickRef.current) {
+          window.clearInterval(tickRef.current);
+          tickRef.current = null;
+        }
+        if (autoTimerRef.current) {
+          window.clearTimeout(autoTimerRef.current);
+          autoTimerRef.current = null;
+        }
+        setAutoSpin(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (timerRef.current) window.clearTimeout(timerRef.current);
-      if (tickRef.current) window.clearInterval(tickRef.current);
-      if (autoTimerRef.current) window.clearTimeout(autoTimerRef.current);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (timerRef.current) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (tickRef.current) {
+        window.clearInterval(tickRef.current);
+        tickRef.current = null;
+      }
+      if (autoTimerRef.current) {
+        window.clearTimeout(autoTimerRef.current);
+        autoTimerRef.current = null;
+      }
     };
   }, []);
 

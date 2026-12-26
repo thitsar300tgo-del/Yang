@@ -275,6 +275,8 @@ function PackageCard({
               <img
                 src={pkg.image}
                 alt={pkg.name}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />

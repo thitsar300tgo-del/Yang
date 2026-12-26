@@ -468,6 +468,7 @@ export interface RechargeRecord {
   screenshotPreview?: string;
   screenshotName?: string;
   status: OrderStatus;
+  credited?: boolean;
   adminNote?: string;
   reviewedBy?: string;
   createdAt: string;

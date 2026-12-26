@@ -280,6 +280,8 @@ export function AccountView({
                     <img
                       src={resolvedAvatar.imageUrl}
                       alt={resolvedAvatar.preset?.name || user.name}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() => setAvatarImgFailed(true)}
                       className="w-full h-full object-cover"

@@ -3,31 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
-import { Ban } from 'lucide-react';
-import { AccountView } from './components/AccountView';
-import { AdminPanelModal } from './components/AdminPanelModal';
-import { AuthModal } from './components/AuthModal';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Ban, Loader2 } from 'lucide-react';
 import { BottomNav } from './components/BottomNav';
-import { GameDetailView } from './components/GameDetailView';
-import { GamesHubView } from './components/gamesHub/GamesHubView';
 import { HomeView } from './components/HomeView';
-import {
-  GuideModal,
-  NewsEventsModal,
-  PaymentGuideModal,
-  SupportModal,
-} from './components/InfoModals';
-import { InviteView } from './components/InviteView';
-import { OrdersView } from './components/OrdersView';
-import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
-import { PurchaseModal } from './components/PurchaseModal';
-import { RechargeView } from './components/RechargeView';
 import { DEFAULT_REFERRAL_SETTINGS } from './utils/referral';
-import {
-  SpinWheelFloatingWidget,
-  SpinWheelModal,
-} from './components/SpinWheelWidget';
+import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
+import { SpinWheelFloatingWidget } from './components/SpinWheelWidget';
 import { GlobalErrorBanner } from './components/ErrorFixHelper';
 import { SeasonalAmbientOverlay } from './components/SeasonalStorefrontLayer';
 import { ToastContainer } from './components/ToastContainer';
@@ -45,6 +27,61 @@ import type {
 import { resolveGameInputConfig } from './utils/gameInput';
 import { formatAccountBannedMessage } from './utils/ban';
 import { applyStoreThemeToDocument } from './utils/storeTheme';
+
+// Lazy-loaded tabs & heavy modals so Storefront (Home) loads instantaneously
+const AccountView = lazy(() =>
+  import('./components/AccountView').then((m) => ({ default: m.AccountView })),
+);
+const AdminPanelModal = lazy(() =>
+  import('./components/AdminPanelModal').then((m) => ({ default: m.AdminPanelModal })),
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal })),
+);
+const GameDetailView = lazy(() =>
+  import('./components/GameDetailView').then((m) => ({ default: m.GameDetailView })),
+);
+const GamesHubView = lazy(() =>
+  import('./components/gamesHub/GamesHubView').then((m) => ({ default: m.GamesHubView })),
+);
+const InviteView = lazy(() =>
+  import('./components/InviteView').then((m) => ({ default: m.InviteView })),
+);
+const OrdersView = lazy(() =>
+  import('./components/OrdersView').then((m) => ({ default: m.OrdersView })),
+);
+const PurchaseModal = lazy(() =>
+  import('./components/PurchaseModal').then((m) => ({ default: m.PurchaseModal })),
+);
+const RechargeView = lazy(() =>
+  import('./components/RechargeView').then((m) => ({ default: m.RechargeView })),
+);
+const SpinWheelModal = lazy(() =>
+  import('./components/SpinWheelWidget').then((m) => ({ default: m.SpinWheelModal })),
+);
+const GuideModal = lazy(() =>
+  import('./components/InfoModals').then((m) => ({ default: m.GuideModal })),
+);
+const SupportModal = lazy(() =>
+  import('./components/InfoModals').then((m) => ({ default: m.SupportModal })),
+);
+const NewsEventsModal = lazy(() =>
+  import('./components/InfoModals').then((m) => ({ default: m.NewsEventsModal })),
+);
+const PaymentGuideModal = lazy(() =>
+  import('./components/InfoModals').then((m) => ({ default: m.PaymentGuideModal })),
+);
+
+function TabLoadingFallback() {
+  return (
+    <div className="flex items-center justify-center py-16 text-[var(--theme-page-ink-muted)]">
+      <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] text-xs font-semibold">
+        <Loader2 className="w-4 h-4 animate-spin text-[var(--theme-accent-text)]" />
+        <span>Loading...</span>
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const store = useStoreState();
@@ -157,6 +194,11 @@ export default function App() {
     }
   }, [activeTab]);
 
+  const refreshCloudRef = useRef(store.refreshCloudData);
+  const userRef = useRef(store.user);
+  refreshCloudRef.current = store.refreshCloudData;
+  userRef.current = store.user;
+
   const handleNavigateTab = useCallback((tab: NavTab) => {
     setActiveTab(tab);
     if (tab !== 'home') {
@@ -169,6 +211,16 @@ export default function App() {
     if (tab === 'recharge') {
       setRechargeHistoryOpen(false);
     }
+    if (tab === 'orders' || tab === 'recharge' || tab === 'games') {
+      void refreshCloudRef.current(userRef.current, {
+        silent: true,
+        force: tab === 'recharge' || tab === 'orders',
+      });
+    }
+  }, []);
+
+  const handleForceRefresh = useCallback(() => {
+    return refreshCloudRef.current(userRef.current, { force: true });
   }, []);
 
   const handleNavigateOrders = useCallback((subView: OrdersSubView) => {
@@ -298,18 +350,20 @@ export default function App() {
         )}
 
         {activeTab === 'home' && selectedGame && (
-          <GameDetailView
-            game={selectedGame}
-            games={safeGames}
-            savedId={safeSavedIds[selectedGame.id]}
-            vipTier={store.vipSummary?.currentTier || null}
-            onBack={() => setSelectedGameId(null)}
-            onGoHome={() => setSelectedGameId(null)}
-            onSwitchGame={(game) => setSelectedGameId(game.id)}
-            onSelectPackage={(pkg, server) =>
-              setPurchaseTarget({ gameId: selectedGame.id, pkg, server })
-            }
-          />
+          <Suspense fallback={<TabLoadingFallback />}>
+            <GameDetailView
+              game={selectedGame}
+              games={safeGames}
+              savedId={safeSavedIds[selectedGame.id]}
+              vipTier={store.vipSummary?.currentTier || null}
+              onBack={() => setSelectedGameId(null)}
+              onGoHome={() => setSelectedGameId(null)}
+              onSwitchGame={(game) => setSelectedGameId(game.id)}
+              onSelectPackage={(pkg, server) =>
+                setPurchaseTarget({ gameId: selectedGame.id, pkg, server })
+              }
+            />
+          </Suspense>
         )}
 
         {activeTab === 'home' && !selectedGame && (
@@ -327,122 +381,124 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'orders' && (
-          <OrdersView
-            key={store.user?.userId || 'guest'}
-            subView={ordersSubView}
-            orders={safeOrders}
-            messages={safeMessages}
-            warnings={store.userWarnings}
-            unreadCount={store.unreadCount}
-            isRefreshing={store.isSyncingCloud}
-            telegramNotice={orderTelegramNotice}
-            onDismissTelegramNotice={() => setOrderTelegramNotice(null)}
-            onRefresh={() => store.refreshCloudData(store.user)}
-            onChangeSubView={setOrdersSubView}
-            onMarkMessageRead={store.markMessageRead}
-            onMarkAllRead={store.markAllMessagesRead}
-            onGoShop={() => handleNavigateTab('home')}
-            onNotify={notify}
-          />
-        )}
+        <Suspense fallback={<TabLoadingFallback />}>
+          {activeTab === 'orders' && (
+            <OrdersView
+              key={store.user?.userId || 'guest'}
+              subView={ordersSubView}
+              orders={safeOrders}
+              messages={safeMessages}
+              warnings={store.userWarnings}
+              unreadCount={store.unreadCount}
+              isRefreshing={store.isSyncingCloud}
+              telegramNotice={orderTelegramNotice}
+              onDismissTelegramNotice={() => setOrderTelegramNotice(null)}
+              onRefresh={handleForceRefresh}
+              onChangeSubView={setOrdersSubView}
+              onMarkMessageRead={store.markMessageRead}
+              onMarkAllRead={store.markAllMessagesRead}
+              onGoShop={() => handleNavigateTab('home')}
+              onNotify={notify}
+            />
+          )}
 
-        {activeTab === 'recharge' && (
-          <RechargeView
-            key={`${store.user?.userId || 'guest'}-${rechargeHistoryOpen ? 'history' : 'form'}`}
-            user={store.user}
-            banStatus={store.banStatus}
-            walletBalance={store.walletBalance}
-            recharges={safeRecharges}
-            paymentAccounts={safePaymentAccounts}
-            initialShowHistory={rechargeHistoryOpen}
-            isRefreshing={store.isSyncingCloud}
-            onRefresh={() => store.refreshCloudData(store.user)}
-            onSubmitRecharge={async (params) => {
-              await store.submitRecharge({
-                amountMmk: params.amountMmk,
-                provider: params.provider,
-                accountNumber: params.accountNumber,
-                receiptFile: params.receiptFile,
-                precompressedBlob: params.precompressedBlob,
-                screenshotPreview: params.screenshotPreview,
-                screenshotName: params.screenshotName,
-                onTelegramResult: (tg) => {
-                  params.onTelegramResult?.(tg);
-                  if (!tg.ok) {
-                    notify(
-                      `Telegram Error: ${tg.error || 'Telegram Bot ဆီ message မပို့နိုင်ပါ။'}`,
-                      'error',
-                    );
-                  } else if (tg.fallbackToText) {
-                    notify(
-                      `Telegram သို့ စာသား + Receipt link ဖြင့် ပို့ပြီးပါပြီ (${tg.warning || 'receipt photo unreachable'})`,
-                      'warn',
-                    );
-                  }
-                },
-              });
-              notify('Recharge တင်သွင်းမှု လက်ခံရရှိပါပြီ။ Admin စစ်ဆေးနေပါသည်။', 'success');
-            }}
-            onOpenPaymentGuide={(account) => setPaymentGuideAccount(account)}
-            onRequireLogin={() => setAuthModalOpen(true)}
-            onNotify={notify}
-          />
-        )}
+          {activeTab === 'recharge' && (
+            <RechargeView
+              key={`${store.user?.userId || 'guest'}-${rechargeHistoryOpen ? 'history' : 'form'}`}
+              user={store.user}
+              banStatus={store.banStatus}
+              walletBalance={store.walletBalance}
+              recharges={safeRecharges}
+              paymentAccounts={safePaymentAccounts}
+              initialShowHistory={rechargeHistoryOpen}
+              isRefreshing={store.isSyncingCloud}
+              onRefresh={handleForceRefresh}
+              onSubmitRecharge={async (params) => {
+                await store.submitRecharge({
+                  amountMmk: params.amountMmk,
+                  provider: params.provider,
+                  accountNumber: params.accountNumber,
+                  receiptFile: params.receiptFile,
+                  precompressedBlob: params.precompressedBlob,
+                  screenshotPreview: params.screenshotPreview,
+                  screenshotName: params.screenshotName,
+                  onTelegramResult: (tg) => {
+                    params.onTelegramResult?.(tg);
+                    if (!tg.ok) {
+                      notify(
+                        `Telegram Error: ${tg.error || 'Telegram Bot ဆီ message မပို့နိုင်ပါ။'}`,
+                        'error',
+                      );
+                    } else if (tg.fallbackToText) {
+                      notify(
+                        `Telegram သို့ စာသား + Receipt link ဖြင့် ပို့ပြီးပါပြီ (${tg.warning || 'receipt photo unreachable'})`,
+                        'warn',
+                      );
+                    }
+                  },
+                });
+                notify('Recharge တင်သွင်းမှု လက်ခံရရှိပါပြီ။ Admin စစ်ဆေးနေပါသည်။', 'success');
+              }}
+              onOpenPaymentGuide={(account) => setPaymentGuideAccount(account)}
+              onRequireLogin={() => setAuthModalOpen(true)}
+              onNotify={notify}
+            />
+          )}
 
-        {activeTab === 'games' && (
-          <GamesHubView
-            settings={store.shopSettings.gamesHubSettings}
-            user={store.user}
-            walletBalance={store.walletBalance}
-            onAdjustLiveWallet={store.adjustWalletForMiniGame}
-            onUpdateSettings={(next) => store.updateShopSettings({ gamesHubSettings: next })}
-            onRequireLogin={() => setAuthModalOpen(true)}
-            onNotify={notify}
-          />
-        )}
+          {activeTab === 'games' && (
+            <GamesHubView
+              settings={store.shopSettings.gamesHubSettings}
+              user={store.user}
+              walletBalance={store.walletBalance}
+              onAdjustLiveWallet={store.adjustWalletForMiniGame}
+              onUpdateSettings={(next) => store.updateShopSettings({ gamesHubSettings: next })}
+              onRequireLogin={() => setAuthModalOpen(true)}
+              onNotify={notify}
+            />
+          )}
 
-        {activeTab === 'invite' && (
-          <InviteView
-            user={store.user}
-            referralCode={store.referralCode}
-            referredBy={store.referredBy}
-            settings={store.shopSettings.referralSettings || DEFAULT_REFERRAL_SETTINGS}
-            referrals={store.customerReferrals}
-            stats={store.referralStats}
-            isLoading={store.isLoadingReferrals}
-            referralError={store.referralError}
-            onRefresh={store.refreshCustomerReferrals}
-            onApplyReferralCode={store.applyReferralCodeForCurrentUser}
-            onOpenAuth={() => setAuthModalOpen(true)}
-            onNotify={notify}
-          />
-        )}
+          {activeTab === 'invite' && (
+            <InviteView
+              user={store.user}
+              referralCode={store.referralCode}
+              referredBy={store.referredBy}
+              settings={store.shopSettings.referralSettings || DEFAULT_REFERRAL_SETTINGS}
+              referrals={store.customerReferrals}
+              stats={store.referralStats}
+              isLoading={store.isLoadingReferrals}
+              referralError={store.referralError}
+              onRefresh={store.refreshCustomerReferrals}
+              onApplyReferralCode={store.applyReferralCodeForCurrentUser}
+              onOpenAuth={() => setAuthModalOpen(true)}
+              onNotify={notify}
+            />
+          )}
 
-        {activeTab === 'account' && (
-          <AccountView
-            user={store.user}
-            banStatus={store.banStatus}
-            warnings={store.userWarnings}
-            walletBalance={store.walletBalance}
-            ordersCount={safeOrders.length}
-            rechargesCount={safeRecharges.length}
-            unreadCount={store.unreadCount}
-            savedIds={safeSavedIds}
-            games={safeGames}
-            shopSettings={store.shopSettings}
-            vipSummary={store.vipSummary}
-            onClaimVipBonus={store.claimVipBonus}
-            onChangePassword={store.changePassword}
-            onUpdateAvatar={store.updateCustomerAvatar}
-            onOpenAuth={() => setAuthModalOpen(true)}
-            onLogout={store.logoutUser}
-            onNavigateTab={handleNavigateTab}
-            onNavigateOrders={handleNavigateOrders}
-            onRemoveSavedId={store.removeSavedGameId}
-            onNotify={notify}
-          />
-        )}
+          {activeTab === 'account' && (
+            <AccountView
+              user={store.user}
+              banStatus={store.banStatus}
+              warnings={store.userWarnings}
+              walletBalance={store.walletBalance}
+              ordersCount={safeOrders.length}
+              rechargesCount={safeRecharges.length}
+              unreadCount={store.unreadCount}
+              savedIds={safeSavedIds}
+              games={safeGames}
+              shopSettings={store.shopSettings}
+              vipSummary={store.vipSummary}
+              onClaimVipBonus={store.claimVipBonus}
+              onChangePassword={store.changePassword}
+              onUpdateAvatar={store.updateCustomerAvatar}
+              onOpenAuth={() => setAuthModalOpen(true)}
+              onLogout={store.logoutUser}
+              onNavigateTab={handleNavigateTab}
+              onNavigateOrders={handleNavigateOrders}
+              onRemoveSavedId={store.removeSavedGameId}
+              onNotify={notify}
+            />
+          )}
+        </Suspense>
       </main>
 
       <BottomNav
@@ -451,126 +507,142 @@ export default function App() {
         onSelectTab={handleNavigateTab}
       />
 
-      <PurchaseModal
-        isOpen={Boolean(purchaseTarget && purchaseGame)}
-        game={purchaseGame}
-        pkg={purchaseTarget?.pkg || null}
-        server={purchaseTarget?.server || 'Global'}
-        user={store.user}
-        banStatus={store.banStatus}
-        walletBalance={store.walletBalance}
-        savedId={purchaseGame ? safeSavedIds[purchaseGame.id] : undefined}
-        vipTier={store.vipSummary?.currentTier || null}
-        nextVipTier={store.vipSummary?.nextTier || null}
-        remainingToNextMmk={store.vipSummary?.remainingToNextMmk ?? 0}
-        onClose={() => setPurchaseTarget(null)}
-        onSaveId={store.saveGameId}
-        onConfirmPurchase={handleConfirmPurchase}
-        onGoToRecharge={() => {
-          setPurchaseTarget(null);
-          setSelectedGameId(null);
-          setActiveTab('recharge');
-        }}
-        onRequireLogin={() => setAuthModalOpen(true)}
-        onNotify={notify}
-      />
+      <Suspense fallback={null}>
+        {purchaseTarget && purchaseGame && (
+          <PurchaseModal
+            isOpen
+            game={purchaseGame}
+            pkg={purchaseTarget.pkg}
+            server={purchaseTarget.server || 'Global'}
+            user={store.user}
+            banStatus={store.banStatus}
+            walletBalance={store.walletBalance}
+            savedId={safeSavedIds[purchaseGame.id]}
+            vipTier={store.vipSummary?.currentTier || null}
+            nextVipTier={store.vipSummary?.nextTier || null}
+            remainingToNextMmk={store.vipSummary?.remainingToNextMmk ?? 0}
+            onClose={() => setPurchaseTarget(null)}
+            onSaveId={store.saveGameId}
+            onConfirmPurchase={handleConfirmPurchase}
+            onGoToRecharge={() => {
+              setPurchaseTarget(null);
+              setSelectedGameId(null);
+              setActiveTab('recharge');
+            }}
+            onRequireLogin={() => setAuthModalOpen(true)}
+            onNotify={notify}
+          />
+        )}
 
-      <AuthModal
-        isOpen={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onSuccess={(account, cloudBal) => store.loginUser(account, cloudBal)}
-        onNotify={notify}
-      />
+        {authModalOpen && (
+          <AuthModal
+            isOpen
+            onClose={() => setAuthModalOpen(false)}
+            onSuccess={(account, cloudBal) => store.loginUser(account, cloudBal)}
+            onNotify={notify}
+          />
+        )}
 
-      <GuideModal isOpen={guideModalOpen} onClose={() => setGuideModalOpen(false)} />
-      <SupportModal
-        isOpen={supportModalOpen}
-        shopSettings={store.shopSettings}
-        onClose={() => setSupportModalOpen(false)}
-        onNotify={notify}
-      />
-      <NewsEventsModal
-        isOpen={newsModalOpen}
-        games={safeGames}
-        newsEvents={store.shopSettings.newsEvents}
-        onClose={() => setNewsModalOpen(false)}
-        onSelectGame={handleSelectGame}
-      />
-      <PaymentGuideModal
-        account={paymentGuideAccount}
-        onClose={() => setPaymentGuideAccount(null)}
-      />
+        {guideModalOpen && (
+          <GuideModal isOpen onClose={() => setGuideModalOpen(false)} />
+        )}
+        {supportModalOpen && (
+          <SupportModal
+            isOpen
+            shopSettings={store.shopSettings}
+            onClose={() => setSupportModalOpen(false)}
+            onNotify={notify}
+          />
+        )}
+        {newsModalOpen && (
+          <NewsEventsModal
+            isOpen
+            games={safeGames}
+            newsEvents={store.shopSettings.newsEvents}
+            onClose={() => setNewsModalOpen(false)}
+            onSelectGame={handleSelectGame}
+          />
+        )}
+        {paymentGuideAccount && (
+          <PaymentGuideModal
+            account={paymentGuideAccount}
+            onClose={() => setPaymentGuideAccount(null)}
+          />
+        )}
 
-      <AdminPanelModal
-        isOpen={adminModalOpen}
-        isSyncingCloud={store.isSyncingCloud}
-        adminSyncError={store.adminSyncError}
-        adminServiceRoleConfigured={store.adminServiceRoleConfigured}
-        recharges={store.adminRecharges}
-        orders={store.adminOrders}
-        shopSettings={store.shopSettings}
-        games={safeGames}
-        paymentAccounts={safePaymentAccounts}
-        promoSlides={safePromoSlides}
-        onClose={() => {
-          store.lockAdminSession();
-          setAdminModalOpen(false);
-        }}
-        onRefreshCloud={store.refreshAdminSnapshot}
-        onUnlockAdmin={store.unlockAdminSession}
-        onLockAdmin={store.lockAdminSession}
-        onVerifyAdminPin={store.verifyAdminPin}
-        onApproveRecharge={store.approveRecharge}
-        onRejectRecharge={store.rejectRecharge}
-        onApproveOrder={store.approveOrder}
-        onProcessOrder={store.processOrder}
-        onRejectOrder={store.rejectOrder}
-        onUpdateShopSettings={store.updateShopSettings}
-        onSaveAvatarPresets={store.saveAvatarPresets}
-        adminReferrals={store.adminReferrals}
-        adminTopReferrers={store.adminTopReferrers}
-        onSaveReferralSettings={store.saveReferralSettings}
-        onUpdateAdminPin={store.updateAdminPin}
-        onUpdateGame={store.updateGame}
-        onAddGameSlot={store.addGameSlot}
-        onUpdatePackage={store.updatePackage}
-        onAddPackage={store.addPackage}
-        onAddBlankPackageSlots={store.addBlankPackageSlots}
-        onDeletePackage={store.deletePackage}
-        onUpdatePaymentAccount={store.updatePaymentAccount}
-        onAddPaymentAccount={store.addPaymentAccount}
-        onDeletePaymentAccount={store.deletePaymentAccount}
-        onRestoreDefaultPaymentAccounts={store.restoreDefaultPaymentAccounts}
-        onAddPromoSlide={store.addPromoSlide}
-        onUpdatePromoSlide={store.updatePromoSlide}
-        onDeletePromoSlide={store.deletePromoSlide}
-        onResetPromoSlides={store.resetPromoSlides}
-        vipLevels={safeVipLevels}
-        vipClaims={store.adminVipClaims}
-        onAddVipLevel={store.addVipLevel}
-        onUpdateVipLevel={store.updateVipLevel}
-        onDeleteVipLevel={store.deleteVipLevel}
-        onResetVipLevels={store.resetVipLevels}
-        onResetVipClaim={store.resetVipClaim}
-        onResetAllVipClaims={store.resetAllVipClaims}
-        spinWheelSettings={store.spinWheelSettings}
-        onUpdateSpinWheelSettings={store.updateSpinWheelSettings}
-        onResetSpinDailyLimits={store.resetSpinDailyLimits}
-        bannedUsers={store.adminBannedUsers}
-        onBanUser={store.banCustomerAccount}
-        onUnbanUser={store.unbanCustomerAccount}
-        userWarnings={store.adminUserWarnings}
-        onSendWarning={store.sendCustomerWarning}
-        onClearWarning={store.clearCustomerWarning}
-        onEscalateWarningToBan={store.escalateWarningToBan}
-        customerWallets={store.adminCustomerWallets}
-        onDeductWallet={store.deductCustomerWallet}
-        onAddWallet={store.addCustomerWallet}
-        onDeleteUserAccount={store.deleteCustomerAccount}
-        onCheckTelegramWebhook={store.checkTelegramWebhookStatus}
-        onSyncTelegramWebhook={store.syncTelegramWebhook}
-        onNotify={notify}
-      />
+        {adminModalOpen && (
+          <AdminPanelModal
+            isOpen
+            isSyncingCloud={store.isSyncingCloud}
+            adminSyncError={store.adminSyncError}
+            adminServiceRoleConfigured={store.adminServiceRoleConfigured}
+            recharges={store.adminRecharges}
+            orders={store.adminOrders}
+            shopSettings={store.shopSettings}
+            games={safeGames}
+            paymentAccounts={safePaymentAccounts}
+            promoSlides={safePromoSlides}
+            onClose={() => {
+              store.lockAdminSession();
+              setAdminModalOpen(false);
+            }}
+            onRefreshCloud={store.refreshAdminSnapshot}
+            onUnlockAdmin={store.unlockAdminSession}
+            onLockAdmin={store.lockAdminSession}
+            onVerifyAdminPin={store.verifyAdminPin}
+            onApproveRecharge={store.approveRecharge}
+            onRejectRecharge={store.rejectRecharge}
+            onApproveOrder={store.approveOrder}
+            onProcessOrder={store.processOrder}
+            onRejectOrder={store.rejectOrder}
+            onUpdateShopSettings={store.updateShopSettings}
+            onSaveAvatarPresets={store.saveAvatarPresets}
+            adminReferrals={store.adminReferrals}
+            adminTopReferrers={store.adminTopReferrers}
+            onSaveReferralSettings={store.saveReferralSettings}
+            onUpdateAdminPin={store.updateAdminPin}
+            onUpdateGame={store.updateGame}
+            onAddGameSlot={store.addGameSlot}
+            onUpdatePackage={store.updatePackage}
+            onAddPackage={store.addPackage}
+            onAddBlankPackageSlots={store.addBlankPackageSlots}
+            onDeletePackage={store.deletePackage}
+            onUpdatePaymentAccount={store.updatePaymentAccount}
+            onAddPaymentAccount={store.addPaymentAccount}
+            onDeletePaymentAccount={store.deletePaymentAccount}
+            onRestoreDefaultPaymentAccounts={store.restoreDefaultPaymentAccounts}
+            onAddPromoSlide={store.addPromoSlide}
+            onUpdatePromoSlide={store.updatePromoSlide}
+            onDeletePromoSlide={store.deletePromoSlide}
+            onResetPromoSlides={store.resetPromoSlides}
+            vipLevels={safeVipLevels}
+            vipClaims={store.adminVipClaims}
+            onAddVipLevel={store.addVipLevel}
+            onUpdateVipLevel={store.updateVipLevel}
+            onDeleteVipLevel={store.deleteVipLevel}
+            onResetVipLevels={store.resetVipLevels}
+            onResetVipClaim={store.resetVipClaim}
+            onResetAllVipClaims={store.resetAllVipClaims}
+            spinWheelSettings={store.spinWheelSettings}
+            onUpdateSpinWheelSettings={store.updateSpinWheelSettings}
+            onResetSpinDailyLimits={store.resetSpinDailyLimits}
+            bannedUsers={store.adminBannedUsers}
+            onBanUser={store.banCustomerAccount}
+            onUnbanUser={store.unbanCustomerAccount}
+            userWarnings={store.adminUserWarnings}
+            onSendWarning={store.sendCustomerWarning}
+            onClearWarning={store.clearCustomerWarning}
+            onEscalateWarningToBan={store.escalateWarningToBan}
+            customerWallets={store.adminCustomerWallets}
+            onDeductWallet={store.deductCustomerWallet}
+            onAddWallet={store.addCustomerWallet}
+            onDeleteUserAccount={store.deleteCustomerAccount}
+            onCheckTelegramWebhook={store.checkTelegramWebhookStatus}
+            onSyncTelegramWebhook={store.syncTelegramWebhook}
+            onNotify={notify}
+          />
+        )}
+      </Suspense>
 
       {activeTab === 'home' && !selectedGame && !spinWheelDismissed && (
         <SpinWheelFloatingWidget
@@ -584,22 +656,26 @@ export default function App() {
         />
       )}
 
-      <SpinWheelModal
-        isOpen={spinWheelModalOpen}
-        settings={store.spinWheelSettings}
-        user={store.user}
-        walletBalance={store.walletBalance}
-        eligibility={store.spinEligibility}
-        onClose={() => setSpinWheelModalOpen(false)}
-        onRequireLogin={() => setAuthModalOpen(true)}
-        onGoRecharge={() => {
-          setSpinWheelModalOpen(false);
-          handleNavigateTab('recharge');
-        }}
-        onPlaySpin={store.playSpinWheel}
-        onCommitReward={store.commitSpinWheelRewardToWallet}
-        onNotify={notify}
-      />
+      {spinWheelModalOpen && (
+        <Suspense fallback={null}>
+          <SpinWheelModal
+            isOpen
+            settings={store.spinWheelSettings}
+            user={store.user}
+            walletBalance={store.walletBalance}
+            eligibility={store.spinEligibility}
+            onClose={() => setSpinWheelModalOpen(false)}
+            onRequireLogin={() => setAuthModalOpen(true)}
+            onGoRecharge={() => {
+              setSpinWheelModalOpen(false);
+              handleNavigateTab('recharge');
+            }}
+            onPlaySpin={store.playSpinWheel}
+            onCommitReward={store.commitSpinWheelRewardToWallet}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       <DailyPWAInstallPrompt
         shopName={store.shopSettings?.shopName}

@@ -417,6 +417,8 @@ export function SeasonalShowcaseCard({
             <img
               src={preset.imageUrl}
               alt={preset.name}
+              loading="lazy"
+              decoding="async"
               draggable={false}
               referrerPolicy="no-referrer"
               onError={() => setImgFailed(true)}
@@ -544,8 +546,21 @@ export function SeasonalAmbientOverlay({
 }: {
   seasonalManager?: SeasonalManagerSettings;
 }) {
+  const [pageHidden, setPageHidden] = useState(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      setPageHidden(document.visibilityState === 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   const resolved = resolveActiveSeasonalPresentation(seasonalManager);
-  if (!resolved.isActive || resolved.effectType === 'none') {
+  if (pageHidden || !resolved.isActive || resolved.effectType === 'none') {
     return null;
   }
 

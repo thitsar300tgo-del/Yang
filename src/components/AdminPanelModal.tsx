@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -156,10 +156,15 @@ import {
   resolveGameInputConfig,
 } from '../utils/gameInput';
 import { AdminAvatarManagerPanel } from './AdminAvatarManagerPanel';
-import { AdminGamesHubPanel } from './AdminGamesHubPanel';
 import { AdminReferralManagerPanel } from './AdminReferralManagerPanel';
-import { SeasonalManagerPanel } from './SeasonalManagerPanel';
 import { SpinWheelSvg } from './SpinWheelWidget';
+
+const AdminGamesHubPanel = lazy(() =>
+  import('./AdminGamesHubPanel').then((m) => ({ default: m.AdminGamesHubPanel })),
+);
+const SeasonalManagerPanel = lazy(() =>
+  import('./SeasonalManagerPanel').then((m) => ({ default: m.SeasonalManagerPanel })),
+);
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -3703,6 +3708,11 @@ export function AdminPanelModal({
                                 {item.userName ? ` · ${item.userName}` : ''}
                                 {item.userPhone ? ` (${item.userPhone})` : ''}
                                 {item.userEmail ? ` · ${item.userEmail}` : ''}
+                              </div>
+                              <div className="font-mono-num text-[10px] text-[#786446] mt-0.5">
+                                ID: {item.rechargeNo} · status:{' '}
+                                {isConfirmed ? 'approved' : isRejected ? 'rejected' : 'pending'} · credited:{' '}
+                                {String(Boolean(item.credited))}
                               </div>
                             </div>
                           </div>
@@ -9327,13 +9337,21 @@ export function AdminPanelModal({
 
             {/* TAB: SEASONAL DECORATION & EFFECT MANAGER */}
             {activeTab === 'seasonal' && (
-              <SeasonalManagerPanel
-                seasonalManager={shopSettings?.seasonalManager}
-                onSave={(nextSeasonalManager) =>
-                  onUpdateShopSettings({ seasonalManager: nextSeasonalManager })
+              <Suspense
+                fallback={
+                  <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                    Loading Seasonal FX panel...
+                  </div>
                 }
-                onNotify={onNotify}
-              />
+              >
+                <SeasonalManagerPanel
+                  seasonalManager={shopSettings?.seasonalManager}
+                  onSave={(nextSeasonalManager) =>
+                    onUpdateShopSettings({ seasonalManager: nextSeasonalManager })
+                  }
+                  onNotify={onNotify}
+                />
+              </Suspense>
             )}
 
             {/* TAB: CUSTOMER PRESET AVATARS MANAGER */}
@@ -9370,13 +9388,21 @@ export function AdminPanelModal({
             )}
 
             {activeTab === 'gameshub' && (
-              <AdminGamesHubPanel
-                settings={shopSettings?.gamesHubSettings}
-                onSaveSettings={(next) => {
-                  onUpdateShopSettings({ gamesHubSettings: next });
-                }}
-                onNotify={onNotify}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                    Loading Games Hub controls...
+                  </div>
+                }
+              >
+                <AdminGamesHubPanel
+                  settings={shopSettings?.gamesHubSettings}
+                  onSaveSettings={(next) => {
+                    onUpdateShopSettings({ gamesHubSettings: next });
+                  }}
+                  onNotify={onNotify}
+                />
+              </Suspense>
             )}
 
             {/* TAB 6: STORE THEME, SHOP LOGO, NAME, BIO & ADMIN PIN SECURITY */}

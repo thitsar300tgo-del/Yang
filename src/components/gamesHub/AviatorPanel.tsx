@@ -132,9 +132,26 @@ export function AviatorPanel({
     draw(mult, phase);
   }, [draw, mult, phase]);
 
+  const loopRef = useRef<((now: number) => void) | null>(null);
+
   useEffect(() => {
+    const stopLoop = () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stopLoop();
+      } else if (roundRef.current && !roundRef.current.settled && loopRef.current) {
+        rafRef.current = requestAnimationFrame(loopRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      document.removeEventListener('visibilitychange', onVisibility);
+      stopLoop();
     };
   }, []);
 
@@ -228,6 +245,7 @@ export function AviatorPanel({
       rafRef.current = requestAnimationFrame(loop);
     };
 
+    loopRef.current = loop;
     rafRef.current = requestAnimationFrame(loop);
   };
 

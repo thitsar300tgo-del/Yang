@@ -98,9 +98,27 @@ export function Golden777Panel({
   }, [config.minBetMmk, config.maxBetMmk]);
 
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (autoTimerRef.current) {
+          window.clearTimeout(autoTimerRef.current);
+          autoTimerRef.current = null;
+        }
+        setAutoSpin(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      timersRef.current.forEach((id) => window.clearTimeout(id));
-      if (autoTimerRef.current) window.clearTimeout(autoTimerRef.current);
+      document.removeEventListener('visibilitychange', onVisibility);
+      timersRef.current.forEach((id) => {
+        window.clearTimeout(id);
+        window.clearInterval(id);
+      });
+      timersRef.current = [];
+      if (autoTimerRef.current) {
+        window.clearTimeout(autoTimerRef.current);
+        autoTimerRef.current = null;
+      }
     };
   }, []);
 

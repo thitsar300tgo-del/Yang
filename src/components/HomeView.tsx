@@ -87,6 +87,7 @@ export function HomeView({
       return;
     }
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       setMainBannerIndex((prev) => (prev + 1) % visibleMainCards.length);
     }, mainBannerIntervalMs);
     return () => window.clearInterval(timer);
@@ -100,6 +101,7 @@ export function HomeView({
   useEffect(() => {
     if (safePromoSlides.length <= 1) return;
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       setSlideIndex((prev) => (prev + 1) % safePromoSlides.length);
     }, 5000);
     return () => window.clearInterval(timer);
@@ -310,6 +312,8 @@ export function HomeView({
                         <img
                           src={card.imageUrl}
                           alt={card.title}
+                          loading={cardIdx === 0 ? 'eager' : 'lazy'}
+                          decoding="async"
                           draggable={false}
                           referrerPolicy="no-referrer"
                           onError={() =>
@@ -378,6 +382,8 @@ export function HomeView({
             <img
               src={activeSlide.image}
               alt={activeSlide.title}
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => setBannerImgFailed(true)}
               className="absolute inset-0 w-full h-full object-cover opacity-20 mix-blend-luminosity"

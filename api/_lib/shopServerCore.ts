@@ -111,6 +111,7 @@ export interface DbRechargeRow {
   reviewed_by: string | null;
   reviewed_at: string | null;
   created_at: string;
+  wallet_credited?: boolean;
 }
 
 export interface DbOrderRow {
@@ -237,6 +238,9 @@ const promptMessageToDeductTarget = new Map<
 const recentRechargePayloads = new Map<string, DbRechargeRow>();
 const recentOrderPayloads = new Map<string, DbOrderRow>();
 const inFlightTelegramCallbackLocks = new Set<string>();
+const WALLET_CREDITED_MARKER = '[WALLET_OK]';
+const creditedRechargeIds = new Set<string>();
+const inFlightRechargeApproveIds = new Set<string>();
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const spinPlayLocks = new Set<string>();
 const spinUsageTodayCache = new Map<
@@ -443,7 +447,9 @@ function buildRechargeMessageHtml(row: DbRechargeRow): string {
     statusUpper.toLowerCase() === 'rejected' ||
     statusUpper.toLowerCase() === 'cancelled';
 
-  const reviewerLabel = row.reviewed_by ? truncatePlainText(row.reviewed_by, 48) : 'Admin';
+  const reviewerLabel = formatStoredReviewer(row.reviewed_by)
+    ? truncatePlainText(formatStoredReviewer(row.reviewed_by), 48)
+    : 'Admin';
   const headerLine = isApproved
     ? `✅ <b>RECHARGE COMPLETED — ${escapeHtml(row.recharge_code)}</b>`
     : isRejected
@@ -478,7 +484,7 @@ function buildRechargeMessageHtml(row: DbRechargeRow): string {
 
     if (row.reviewed_by && (isApproved || isRejected)) {
       lines.push(
-        `👮 <b>Reviewed by:</b> ${escapeHtml(truncatePlainText(row.reviewed_by, 48))} · ${escapeHtml(
+        `👮 <b>Reviewed by:</b> ${escapeHtml(truncatePlainText(formatStoredReviewer(row.reviewed_by) || 'Admin', 48))} · ${escapeHtml(
           formatReadableTimestamp(row.reviewed_at),
         )}`,
       );
@@ -503,9 +509,11 @@ function buildRechargeMessageHtml(row: DbRechargeRow): string {
 
 function formatStoredReviewer(raw: string | null | undefined): string {
   if (!raw) return '';
-  return raw.startsWith(PROCESSING_REVIEWER_PREFIX)
-    ? raw.slice(PROCESSING_REVIEWER_PREFIX.length).trim()
-    : raw;
+  let clean = raw.trim();
+  if (clean.startsWith(PROCESSING_REVIEWER_PREFIX)) {
+    clean = clean.slice(PROCESSING_REVIEWER_PREFIX.length).trim();
+  }
+  return clean.replace(/\s*\[WALLET_OK\]\s*/gi, ' ').trim();
 }
 
 function getEffectiveOrderStatus(row: DbOrderRow): string {
@@ -1347,36 +1355,59 @@ async function lookupRechargeRecord(
         ...extractPaymentRefCandidates(messageText),
       ]),
     );
-    if (refCandidates.length > 0) {
-      const byExtracted = await supabaseAdmin
-        .from('recharges')
-        .select('*')
-        .in('recharge_code', refCandidates)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (byExtracted.data) {
-        return { row: byExtracted.data as DbRechargeRow };
+    // Also check WavePay / KBZPay wallet hint, account suffix, user_id, or exact amount on pending records
+    const providerHint = normalizeWalletProviderLabel(messageText);
+    const hasProviderHint = providerHint === 'WavePay' || providerHint === 'KBZPay';
+    const textDigits = (messageText || '').replace(/\D+/g, '');
+    const amountMatches = Array.from((messageText || '').matchAll(/\b([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]{3,7})\b/g))
+      .map((m) => Number(m[1].replace(/,/g, '')))
+      .filter((n) => Number.isFinite(n) && n >= 100);
+    if (refCandidates.length > 0 || hasProviderHint || (clean && /^usr_/i.test(clean))) {
+      if (refCandidates.length > 0) {
+        const byExtracted = await supabaseAdmin
+          .from('recharges')
+          .select('*')
+          .in('recharge_code', refCandidates)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (byExtracted.data) {
+          return { row: byExtracted.data as DbRechargeRow };
+        }
       }
-      // Also check WavePay / KBZPay wallet hint + recent pending record if text matches
-      const providerHint = normalizeWalletProviderLabel(messageText);
-      if (providerHint === 'WavePay' || providerHint === 'KBZPay') {
+      if (clean && (UUID_REGEX.test(clean) || /^usr_/i.test(clean))) {
+        const byUserPending = await supabaseAdmin
+          .from('recharges')
+          .select('*')
+          .eq('user_id', clean)
+          .in('status', ['စစ်ဆေးဆဲ', 'pending', 'Pending'])
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (byUserPending.data) {
+          return { row: byUserPending.data as DbRechargeRow };
+        }
+      }
+      if (hasProviderHint) {
         const recentPending = await supabaseAdmin
           .from('recharges')
           .select('*')
-          .eq('status', 'စစ်ဆေးဆဲ')
+          .in('status', ['စစ်ဆေးဆဲ', 'pending', 'Pending'])
           .order('created_at', { ascending: false })
-          .limit(15);
+          .limit(20);
         const rows = (recentPending.data || []) as DbRechargeRow[];
         const matched = rows.find((r) => {
           const matchesProvider =
             normalizeWalletProviderLabel(r.payment_method) === providerHint;
+          if (!matchesProvider) return false;
           const acctSuffix = (r.account_number || '').replace(/\D+/g, '').slice(-4);
-          return (
-            matchesProvider &&
-            acctSuffix.length === 4 &&
-            Boolean(messageText && messageText.replace(/\D+/g, '').includes(acctSuffix))
-          );
+          const hasAcctMatch = acctSuffix.length === 4 && textDigits.includes(acctSuffix);
+          const rowUserId = (r.user_id || '').trim();
+          const hasUserMatch =
+            Boolean(rowUserId) && Boolean(messageText && messageText.includes(rowUserId));
+          const hasAmountMatch =
+            amountMatches.length > 0 && amountMatches.includes(Math.round(Number(r.amount) || 0));
+          return hasAcctMatch || (hasUserMatch && hasAmountMatch);
         });
         if (matched) {
           return { row: matched };
@@ -2638,6 +2669,185 @@ function resolveEffectiveRpcIdentifier(
   return clean;
 }
 
+async function hasRechargeWalletBeenCredited(row: DbRechargeRow): Promise<boolean> {
+  if (creditedRechargeIds.has(row.id)) return true;
+  if (typeof row.reviewed_by === 'string' && row.reviewed_by.includes(WALLET_CREDITED_MARKER)) {
+    creditedRechargeIds.add(row.id);
+    return true;
+  }
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('wallet_history')
+      .select('id')
+      .eq('id', `wh-rec-${row.id}`)
+      .maybeSingle();
+    if (!error && data) {
+      creditedRechargeIds.add(row.id);
+      return true;
+    }
+  } catch {
+    // Non-fatal if wallet_history table is not migrated yet
+  }
+  return false;
+}
+
+async function recordRechargeWalletHistory(row: DbRechargeRow, nowIso: string): Promise<void> {
+  const amount = Math.round(Number(row.amount) || 0);
+  if (!row.user_id || amount <= 0) return;
+  try {
+    const provider = normalizeWalletProviderLabel(row.payment_method);
+    await supabaseAdmin.from('wallet_history').insert({
+      id: `wh-rec-${row.id}`,
+      user_id: row.user_id,
+      amount_mmk: amount,
+      entry_type: 'recharge_approved',
+      description: `Recharge Approved (${provider} · ${row.recharge_code || row.id})`,
+      reference_id: row.recharge_code || row.id,
+      created_at: nowIso,
+    });
+  } catch {
+    // Non-fatal if wallet_history table is not migrated yet
+  }
+}
+
+function withWalletCreditedMarker(reviewer: string): string {
+  const clean = formatStoredReviewer(reviewer) || 'Admin';
+  return `${clean} ${WALLET_CREDITED_MARKER}`;
+}
+
+async function updateRechargeApprovedRowWithFallback(params: {
+  id: string;
+  existingStatus?: string | null;
+  reviewerWithMarker: string;
+  nowIso: string;
+  chatId: string | null;
+  messageId: number | null;
+}): Promise<{ data: DbRechargeRow | null; error: { message: string; code?: string } | null }> {
+  const fullPatch: Record<string, unknown> = {
+    status: 'အတည်ပြုပြီး',
+    reviewed_by: params.reviewerWithMarker,
+    reviewed_at: params.nowIso,
+  };
+  if (params.chatId) fullPatch.telegram_chat_id = params.chatId;
+  if (params.messageId) fullPatch.telegram_message_id = params.messageId;
+
+  const runUpdate = async (patch: Record<string, unknown>) => {
+    const base = supabaseAdmin.from('recharges').update(patch).eq('id', params.id);
+    const filtered = params.existingStatus
+      ? applyStatusMatchFilter(base, params.existingStatus)
+      : base.in('status', ['စစ်ဆေးဆဲ', 'pending', 'Pending']);
+    const res = await filtered.select().maybeSingle();
+    return {
+      data: (res.data as DbRechargeRow | null) ?? null,
+      error: res.error ? { message: res.error.message, code: res.error.code } : null,
+    };
+  };
+
+  let res = await runUpdate(fullPatch);
+  if (res.error && isStatusCheckConstraintError(res.error)) {
+    res = await runUpdate({ ...fullPatch, status: 'approved' });
+  }
+  if (
+    res.error &&
+    /column .* does not exist|schema cache/i.test(res.error.message || '')
+  ) {
+    const minimalPatch: Record<string, unknown> = {
+      status: 'အတည်ပြုပြီး',
+      reviewed_by: params.reviewerWithMarker,
+      reviewed_at: params.nowIso,
+    };
+    res = await runUpdate(minimalPatch);
+    if (res.error && isStatusCheckConstraintError(res.error)) {
+      res = await runUpdate({ ...minimalPatch, status: 'approved' });
+    }
+    if (
+      res.error &&
+      /column .* does not exist|schema cache/i.test(res.error.message || '')
+    ) {
+      res = await runUpdate({ status: 'အတည်ပြုပြီး' });
+      if (res.error && isStatusCheckConstraintError(res.error)) {
+        res = await runUpdate({ status: 'approved' });
+      }
+    }
+  }
+  return res;
+}
+
+async function annotateAndReconcileApprovedRecharges(
+  rows: DbRechargeRow[],
+  options?: { allowCredit?: boolean },
+): Promise<{ rows: DbRechargeRow[]; creditedAny: boolean }> {
+  const allowCredit = options?.allowCredit !== false;
+  let creditedAny = false;
+  const out: DbRechargeRow[] = [];
+
+  for (const row of rows) {
+    if (!row || !row.id) continue;
+    if (!isRechargeApprovedStatus(row.status)) {
+      out.push({ ...row, wallet_credited: false });
+      continue;
+    }
+
+    const alreadyCredited = await hasRechargeWalletBeenCredited(row);
+    if (alreadyCredited) {
+      out.push({ ...row, wallet_credited: true });
+      continue;
+    }
+
+    if (!allowCredit || !HAS_SERVICE_ROLE_KEY || inFlightRechargeApproveIds.has(row.id)) {
+      out.push({ ...row, wallet_credited: false });
+      continue;
+    }
+
+    // Reconcile approved recharge whose wallet credit had not completed yet (e.g. RC-0094)
+    inFlightRechargeApproveIds.add(row.id);
+    try {
+      const stillCredited = await hasRechargeWalletBeenCredited(row);
+      if (stillCredited) {
+        out.push({ ...row, wallet_credited: true });
+        continue;
+      }
+      const creditRes = await creditUserWalletOnServer(row);
+      if (!creditRes.ok) {
+        console.error(
+          '[annotateAndReconcileApprovedRecharges] failed for:',
+          row.recharge_code || row.id,
+          creditRes.error,
+        );
+        out.push({ ...row, wallet_credited: false });
+        continue;
+      }
+      const nowIso = new Date().toISOString();
+      const nextReviewer = withWalletCreditedMarker(row.reviewed_by || 'Telegram');
+      creditedRechargeIds.add(row.id);
+      await recordRechargeWalletHistory(row, nowIso);
+      try {
+        await supabaseAdmin
+          .from('recharges')
+          .update({
+            reviewed_by: nextReviewer,
+            reviewed_at: row.reviewed_at || nowIso,
+          })
+          .eq('id', row.id);
+      } catch {
+        // Non-fatal if reviewed_by column is unavailable in older schema
+      }
+      const updatedRow: DbRechargeRow = {
+        ...row,
+        reviewed_by: nextReviewer,
+        wallet_credited: true,
+      };
+      recentRechargePayloads.set(updatedRow.id, updatedRow);
+      creditedAny = true;
+      out.push(updatedRow);
+    } finally {
+      inFlightRechargeApproveIds.delete(row.id);
+    }
+  }
+
+  return { rows: out, creditedAny };
+}
+
 async function approveRechargeInDb(
   identifier: string,
   reviewer: string,
@@ -2650,78 +2860,131 @@ async function approveRechargeInDb(
   alreadyProcessed?: boolean;
   error?: string;
 }> {
+  let lockKey = '';
   try {
     const lookup = await lookupRechargeRecord(identifier, messageId, messageText);
     const existing = lookup.row;
+    const extractedCode = extractRechargeCodeFromMessageText(messageText);
+    const targetId = resolveEffectiveRpcIdentifier(identifier, existing?.id, extractedCode);
+    const displayId = (identifier && identifier !== '#MSG' ? identifier : targetId) || '#MSG';
+
     if (!existing) {
-      if (lookup.error && HAS_SERVICE_ROLE_KEY) {
-        return { row: null, existing: null, error: lookup.error };
-      }
       if (HAS_SERVICE_ROLE_KEY) {
-        return { row: null, existing: null };
+        return {
+          row: null,
+          existing: null,
+          error: lookup.error || `Order not found (${displayId})`,
+        };
+      }
+      if (!targetId || targetId === '#MSG') {
+        return {
+          row: null,
+          existing: null,
+          error: lookup.error || `Order not found (${displayId})`,
+        };
       }
     }
 
-    if (
-      existing &&
-      (isRechargeApprovedStatus(existing.status) || isRechargeRejectedStatus(existing.status))
-    ) {
+    if (existing && isRechargeRejectedStatus(existing.status)) {
       return { row: null, existing, alreadyProcessed: true };
     }
 
-    const extractedCode = extractRechargeCodeFromMessageText(messageText);
-    const targetId = resolveEffectiveRpcIdentifier(identifier, existing?.id, extractedCode);
-    const nowIso = new Date().toISOString();
-
-    if (HAS_SERVICE_ROLE_KEY && existing) {
-      const updatePatch: Record<string, unknown> = {
-        status: 'အတည်ပြုပြီး',
-        reviewed_by: reviewer,
-        reviewed_at: nowIso,
+    lockKey = existing?.id || targetId;
+    if (lockKey && inFlightRechargeApproveIds.has(lockKey)) {
+      return {
+        row: null,
+        existing,
+        error: 'ဤ Recharge ကို အတည်ပြုနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
       };
-      if (chatId) updatePatch.telegram_chat_id = chatId;
-      if (messageId) updatePatch.telegram_message_id = messageId;
+    }
+    if (lockKey) {
+      inFlightRechargeApproveIds.add(lockKey);
+    }
 
-      let { data: updated, error } = await applyStatusMatchFilter(
-        supabaseAdmin.from('recharges').update(updatePatch).eq('id', targetId),
-        existing.status,
-      )
-        .select()
-        .maybeSingle();
+    const nowIso = new Date().toISOString();
+    const reviewerWithMarker = withWalletCreditedMarker(reviewer);
 
-      if (error && isStatusCheckConstraintError(error)) {
-        const retry = await applyStatusMatchFilter(
-          supabaseAdmin
-            .from('recharges')
-            .update({ ...updatePatch, status: 'approved' })
-            .eq('id', targetId),
-          existing.status,
-        )
+    // Recovery / idempotency path for already-approved recharges:
+    // Block true duplicates, but recover wallet credit if an earlier approve locked status without crediting.
+    if (existing && isRechargeApprovedStatus(existing.status)) {
+      const alreadyCredited = await hasRechargeWalletBeenCredited(existing);
+      if (alreadyCredited) {
+        return { row: null, existing, alreadyProcessed: true };
+      }
+      const recoverWallet = await creditUserWalletOnServer(existing);
+      if (!recoverWallet.ok) {
+        console.error(
+          '[approveRechargeInDb] recovery wallet credit failed:',
+          existing.id,
+          recoverWallet.error,
+        );
+        return {
+          row: null,
+          existing,
+          error: recoverWallet.error || 'Wallet credit recovery failed',
+        };
+      }
+      creditedRechargeIds.add(existing.id);
+      await recordRechargeWalletHistory(existing, nowIso);
+      const stampPatch: Record<string, unknown> = {
+        reviewed_by: withWalletCreditedMarker(existing.reviewed_by || reviewer),
+        reviewed_at: existing.reviewed_at || nowIso,
+      };
+      if (chatId && !existing.telegram_chat_id) stampPatch.telegram_chat_id = chatId;
+      if (messageId && !existing.telegram_message_id) stampPatch.telegram_message_id = messageId;
+      let stampedData: DbRechargeRow | null = null;
+      try {
+        const stamped = await supabaseAdmin
+          .from('recharges')
+          .update(stampPatch)
+          .eq('id', existing.id)
           .select()
           .maybeSingle();
-        updated = retry.data;
-        error = retry.error;
+        stampedData = (stamped?.data as DbRechargeRow | null) ?? null;
+      } catch {
+        stampedData = null;
+      }
+      const recoveredRow = stampedData || {
+        ...existing,
+        reviewed_by: withWalletCreditedMarker(existing.reviewed_by || reviewer),
+      };
+      recentRechargePayloads.set(recoveredRow.id, recoveredRow);
+      void tryCreditReferralBonusOnQualifyingActivity({
+        referredUserId: recoveredRow.user_id || '',
+        referredPhone: recoveredRow.user_phone || '',
+        referredEmail: recoveredRow.user_email || '',
+        qualifyingType: 'recharge',
+        qualifyingRef: recoveredRow.recharge_code || recoveredRow.id,
+        amountMmk: Number(recoveredRow.amount) || 0,
+      }).catch(() => {});
+      return { row: recoveredRow, existing };
+    }
+
+    if (HAS_SERVICE_ROLE_KEY && existing) {
+      const amount = Math.round(Number(existing.amount) || 0);
+      const walletRes = await creditUserWalletOnServer(existing);
+      if (!walletRes.ok) {
+        console.error('[approveRechargeInDb] wallet credit failed before status update:', existing.id, walletRes.error);
+        return {
+          row: null,
+          existing,
+          error: walletRes.error || 'Wallet credit failed',
+        };
       }
 
-      if (updated) {
-        const row = updated as DbRechargeRow;
-        const walletRes = await creditUserWalletOnServer(row);
-        if (!walletRes.ok) {
-          console.error('[approveRechargeInDb] wallet credit failed, rolling back:', row.id, walletRes.error);
-          await supabaseAdmin
-            .from('recharges')
-            .update({
-              status: existing.status || 'စစ်ဆေးဆဲ',
-              reviewed_by: existing.reviewed_by ?? null,
-              reviewed_at: existing.reviewed_at ?? null,
-            })
-            .eq('id', row.id);
-          return {
-            row: null,
-            existing,
-            error: walletRes.error || 'Wallet credit failed',
-          };
-        }
+      const updRes = await updateRechargeApprovedRowWithFallback({
+        id: existing.id,
+        existingStatus: existing.status,
+        reviewerWithMarker,
+        nowIso,
+        chatId,
+        messageId,
+      });
+
+      if (updRes.data) {
+        const row = updRes.data;
+        creditedRechargeIds.add(row.id);
+        await recordRechargeWalletHistory(row, nowIso);
         recentRechargePayloads.set(row.id, row);
         void tryCreditReferralBonusOnQualifyingActivity({
           referredUserId: row.user_id || '',
@@ -2734,13 +2997,27 @@ async function approveRechargeInDb(
         return { row, existing };
       }
 
-      if (error) {
-        console.error('[approveRechargeInDb] db update error:', targetId, error.message);
-        return { row: null, existing, error: error.message };
+      // Roll back wallet credit strictly if DB status update failed or matched 0 rows
+      if (amount > 0) {
+        console.error(
+          '[approveRechargeInDb] status update failed after wallet credit, rolling back:',
+          existing.id,
+          updRes.error?.message || '0 rows matched',
+        );
+        await adjustUserWalletOnServer({
+          userId: existing.user_id,
+          userPhone: existing.user_phone,
+          userEmail: existing.user_email,
+          userName: existing.user_name,
+          deltaMmk: -amount,
+        }).catch(() => {});
       }
 
-      // Re-fetch in case of concurrent click that just finished
-      const refreshed = await lookupRechargeRecord(targetId, messageId, messageText);
+      if (updRes.error) {
+        return { row: null, existing, error: updRes.error.message };
+      }
+
+      const refreshed = await lookupRechargeRecord(existing.id, messageId, messageText);
       const latest = refreshed.row || existing;
       const doneAlready =
         isRechargeApprovedStatus(latest.status) || isRechargeRejectedStatus(latest.status);
@@ -2754,16 +3031,64 @@ async function approveRechargeInDb(
       };
     }
 
+    // Non-service-role RPC path: snapshot wallet balance first so we never double-credit
+    // AND can automatically recover if telegram_approve_recharge didn't credit the wallet.
+    let preWalletBalance: number | null = null;
+    if (existing) {
+      const preLookup = await findCustomerActivityRow({
+        userId: existing.user_id,
+        userPhone: existing.user_phone,
+        userEmail: existing.user_email,
+      }).catch(() => ({ row: null }));
+      if (preLookup?.row) {
+        preWalletBalance = Math.max(0, Math.round(Number(preLookup.row.wallet_balance) || 0));
+      }
+    }
+
     const rpcRes = await supabaseAdmin.rpc('telegram_approve_recharge', {
       p_recharge_identifier: targetId,
-      p_reviewer: reviewer,
+      p_reviewer: reviewerWithMarker,
       p_chat_id: chatId,
       p_message_id: messageId,
     });
 
     const rpcRow = !rpcRes.error ? extractValidRpcRow<DbRechargeRow>(rpcRes.data) : null;
     if (rpcRow) {
+      const expectedAmount = Math.round(Number(rpcRow.amount) || 0);
+      let walletAlreadyIncreased = false;
+      if (preWalletBalance !== null && expectedAmount > 0) {
+        const postLookup = await findCustomerActivityRow({
+          userId: rpcRow.user_id,
+          userPhone: rpcRow.user_phone,
+          userEmail: rpcRow.user_email,
+        }).catch(() => ({ row: null }));
+        if (postLookup?.row) {
+          const postBal = Math.max(0, Math.round(Number(postLookup.row.wallet_balance) || 0));
+          walletAlreadyIncreased = postBal >= preWalletBalance + expectedAmount;
+        }
+      }
+      if (!walletAlreadyIncreased && !(await hasRechargeWalletBeenCredited(rpcRow))) {
+        const walletRes = await creditUserWalletOnServer(rpcRow);
+        if (!walletRes.ok) {
+          console.error('[approveRechargeInDb] RPC wallet sync failed:', rpcRow.id, walletRes.error);
+          return {
+            row: null,
+            existing: rpcRow,
+            error: walletRes.error || 'Wallet balance sync failed after RPC approval',
+          };
+        }
+      }
+      creditedRechargeIds.add(rpcRow.id);
+      await recordRechargeWalletHistory(rpcRow, nowIso);
       recentRechargePayloads.set(rpcRow.id, rpcRow);
+      void tryCreditReferralBonusOnQualifyingActivity({
+        referredUserId: rpcRow.user_id || '',
+        referredPhone: rpcRow.user_phone || '',
+        referredEmail: rpcRow.user_email || '',
+        qualifyingType: 'recharge',
+        qualifyingRef: rpcRow.recharge_code || rpcRow.id,
+        amountMmk: Number(rpcRow.amount) || 0,
+      }).catch(() => {});
       return { row: rpcRow, existing };
     }
 
@@ -2771,40 +3096,45 @@ async function approveRechargeInDb(
       console.error('[approveRechargeInDb] RPC telegram_approve_recharge error:', targetId, rpcRes.error.message);
     }
 
-    const updatePatch: Record<string, unknown> = {
-      status: 'အတည်ပြုပြီး',
-      reviewed_by: reviewer,
-      reviewed_at: nowIso,
-    };
-    if (chatId) updatePatch.telegram_chat_id = chatId;
-    if (messageId) updatePatch.telegram_message_id = messageId;
-
-    const fallbackQuery = supabaseAdmin
-      .from('recharges')
-      .update(updatePatch)
-      .eq('id', targetId);
-    const { data: updated, error } = existing
-      ? await applyStatusMatchFilter(fallbackQuery, existing.status).select().maybeSingle()
-      : await fallbackQuery.in('status', ['စစ်ဆေးဆဲ', 'pending', 'Pending']).select().maybeSingle();
-
-    if (updated) {
-      const row = updated as DbRechargeRow;
-      const walletRes = await creditUserWalletOnServer(row);
-      if (!walletRes.ok) {
-        await supabaseAdmin
-          .from('recharges')
-          .update({
-            status: existing?.status || 'စစ်ဆေးဆဲ',
-            reviewed_by: existing?.reviewed_by ?? null,
-            reviewed_at: existing?.reviewed_at ?? null,
-          })
-          .eq('id', row.id);
+    const fallbackAmount = existing ? Math.round(Number(existing.amount) || 0) : 0;
+    if (existing && fallbackAmount > 0) {
+      const preCredit = await creditUserWalletOnServer(existing);
+      if (!preCredit.ok) {
         return {
           row: null,
           existing,
-          error: walletRes.error || 'Wallet credit failed',
+          error: preCredit.error || 'Wallet credit failed',
         };
       }
+    }
+
+    const fallbackRes = await updateRechargeApprovedRowWithFallback({
+      id: targetId,
+      existingStatus: existing?.status,
+      reviewerWithMarker,
+      nowIso,
+      chatId,
+      messageId,
+    });
+
+    if (fallbackRes.data) {
+      const row = fallbackRes.data;
+      if (!existing && Math.round(Number(row.amount) || 0) > 0) {
+        const postCredit = await creditUserWalletOnServer(row);
+        if (!postCredit.ok) {
+          await supabaseAdmin
+            .from('recharges')
+            .update({ status: 'စစ်ဆေးဆဲ', reviewed_by: null, reviewed_at: null })
+            .eq('id', row.id);
+          return {
+            row: null,
+            existing,
+            error: postCredit.error || 'Wallet credit failed',
+          };
+        }
+      }
+      creditedRechargeIds.add(row.id);
+      await recordRechargeWalletHistory(row, nowIso);
       recentRechargePayloads.set(row.id, row);
       void tryCreditReferralBonusOnQualifyingActivity({
         referredUserId: row.user_id || '',
@@ -2815,6 +3145,16 @@ async function approveRechargeInDb(
         amountMmk: Number(row.amount) || 0,
       }).catch(() => {});
       return { row, existing };
+    }
+
+    if (existing && fallbackAmount > 0) {
+      await adjustUserWalletOnServer({
+        userId: existing.user_id,
+        userPhone: existing.user_phone,
+        userEmail: existing.user_email,
+        userName: existing.user_name,
+        deltaMmk: -fallbackAmount,
+      }).catch(() => {});
     }
 
     const refreshed = await lookupRechargeRecord(targetId, messageId, messageText);
@@ -2829,7 +3169,11 @@ async function approveRechargeInDb(
     return {
       row: null,
       existing: refreshed.row || existing,
-      error: rpcRes.error?.message || error?.message || lookup.error,
+      error:
+        rpcRes.error?.message ||
+        fallbackRes.error?.message ||
+        lookup.error ||
+        `Order not found (${displayId})`,
     };
   } catch (err) {
     return {
@@ -2837,6 +3181,10 @@ async function approveRechargeInDb(
       existing: null,
       error: err instanceof Error ? err.message : 'Recharge approval failed',
     };
+  } finally {
+    if (lockKey) {
+      inFlightRechargeApproveIds.delete(lockKey);
+    }
   }
 }
 
@@ -4717,7 +5065,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           const errMsg = result.error
             ? result.error
             : HAS_SERVICE_ROLE_KEY
-              ? 'Recharge record ကို Database ထဲတွင် ရှာမတွေ့ပါ။'
+              ? `Order not found (${entityId}) — Database ထဲတွင် မတွေ့ပါ။`
               : 'SUPABASE_SERVICE_ROLE_KEY မထည့်ရသေးပါသဖြင့် Status update မလုပ်နိုင်ပါ။';
           console.error('[telegram/callback] Recharge approve failed:', {
             entityId,
@@ -5614,7 +5962,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         chatId,
         msg.message_id,
         targetRechargeIdentifier,
-        res.error || 'Recharge approve failed via reply.',
+        res.error || `Order not found (${targetRechargeIdentifier})`,
       );
       return;
     }
@@ -6653,13 +7001,19 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
     ]);
     const topReferrers = computeTopReferrers(referralsList);
 
+    const rawAdminRecharges = (rechargesRes.data || []) as DbRechargeRow[];
+    const reconciledAdminRecharges = await annotateAndReconcileApprovedRecharges(
+      rawAdminRecharges,
+      { allowCredit: true },
+    );
+
     return {
       statusCode: 200,
       payload: {
         ok: true,
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
         orders: ordersRes.data || [],
-        recharges: rechargesRes.data || [],
+        recharges: reconciledAdminRecharges.rows,
         vipClaims: enrichedVipClaims,
         bannedUsers: !bannedUsersRes.error ? bannedUsersRes.data || [] : [],
         userWarnings: !userWarningsRes.error ? userWarningsRes.data || [] : [],
@@ -7651,20 +8005,43 @@ export async function handleCustomerHistory(authHeader: string): Promise<Handler
       };
     }
 
+    const rawCustomerRecharges = (rechargesRes.data || []) as DbRechargeRow[];
+    const reconciledCustomerRecharges = await annotateAndReconcileApprovedRecharges(
+      rawCustomerRecharges,
+      { allowCredit: true },
+    );
+
+    // Re-read authoritative DB wallet balance after any auto-reconciliation credit
+    let finalWalletBalance: number | undefined;
+    if (reconciledCustomerRecharges.creditedAny) {
+      const refreshedAct = await findCustomerActivityRow({
+        userId: authUid,
+        userPhone: primaryPhone,
+        userEmail: profileData?.email || verifiedEmail,
+      });
+      if (refreshedAct.row) {
+        activityData = refreshedAct.row;
+      }
+    }
+    const rawBal = activityData?.wallet_balance;
+    if (rawBal !== null && rawBal !== undefined && rawBal !== ('' as unknown)) {
+      const numBal = Number(rawBal);
+      if (Number.isFinite(numBal)) {
+        finalWalletBalance = Math.max(0, Math.round(numBal));
+      }
+    }
+
     return {
       statusCode: 200,
       payload: {
         ok: true,
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
         orders: ordersRes.data || [],
-        recharges: rechargesRes.data || [],
+        recharges: reconciledCustomerRecharges.rows,
         vipClaims: !vipClaimsRes.error ? vipClaimsRes.data || [] : [],
         banStatus: !bansRes.error && bansRes.data ? bansRes.data : null,
         warnings: !warningsRes.error ? warningsRes.data || [] : [],
-        userWalletBalance:
-          typeof activityData?.wallet_balance === 'number'
-            ? activityData.wallet_balance
-            : undefined,
+        userWalletBalance: finalWalletBalance,
         resolvedUserIds: userIdList,
       },
     };

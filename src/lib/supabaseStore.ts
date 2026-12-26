@@ -114,6 +114,7 @@ interface DbRechargeRow {
   reviewed_by?: string | null;
   reviewed_at?: string | null;
   created_at: string;
+  wallet_credited?: boolean | null;
 }
 
 interface DbShopSettingsRow {
@@ -196,24 +197,24 @@ export function formatDbTimestamp(isoOrStr: string | null | undefined): string {
 }
 
 function normalizeStatus(raw: string | null | undefined): OrderStatus {
-  const str = typeof raw === 'string' ? raw : '';
-  const lower = str.trim().toLowerCase();
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  const lower = trimmed.toLowerCase();
   if (
-    str === 'အတည်ပြုပြီး' ||
-    str === 'ပြီးစီးပါပြီ' ||
+    trimmed === 'အတည်ပြုပြီး' ||
+    trimmed === 'ပြီးစီးပါပြီ' ||
     lower === 'approved' ||
     lower === 'completed'
   ) {
     return 'အတည်ပြုပြီး';
   }
   if (
-    str === 'လုပ်ဆောင်နေပါသည်' ||
+    trimmed === 'လုပ်ဆောင်နေပါသည်' ||
     lower === 'processing' ||
     lower === 'in_progress'
   ) {
     return 'လုပ်ဆောင်နေပါသည်';
   }
-  if (str === 'ပယ်ဖျက်ပြီး' || lower === 'rejected' || lower === 'cancelled' || lower === 'refunded') {
+  if (trimmed === 'ပယ်ဖျက်ပြီး' || lower === 'rejected' || lower === 'cancelled' || lower === 'refunded') {
     return 'ပယ်ဖျက်ပြီး';
   }
   return 'စစ်ဆေးဆဲ';
@@ -300,6 +301,10 @@ export function mapRechargeRowToRecord(row: DbRechargeRow): RechargeRecord {
     screenshotPreview: sanitizeMediaUrl(row.receipt_url || undefined),
     screenshotName: row.receipt_name || undefined,
     status: normalizeStatus(row.status),
+    credited:
+      typeof row.wallet_credited === 'boolean'
+        ? row.wallet_credited
+        : typeof row.reviewed_by === 'string' && row.reviewed_by.includes('[WALLET_OK]'),
     adminNote: row.admin_note || undefined,
     reviewedBy: row.reviewed_by || undefined,
     createdAt: formatDbTimestamp(row.created_at),
@@ -656,8 +661,10 @@ async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
       '/api/customer/history',
       {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
+          'Cache-Control': 'no-cache',
           Authorization: `Bearer ${accessToken}`,
         },
       },
@@ -702,8 +709,10 @@ async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
         ? data.warnings.map(mapUserWarningRowToRecord).filter((w) => w.isActive)
         : [],
       userWalletBalance:
-        typeof data.userWalletBalance === 'number' && Number.isFinite(data.userWalletBalance)
-          ? data.userWalletBalance
+        data.userWalletBalance !== null &&
+        data.userWalletBalance !== undefined &&
+        Number.isFinite(Number(data.userWalletBalance))
+          ? Math.max(0, Math.round(Number(data.userWalletBalance)))
           : undefined,
       resolvedUserIds: Array.isArray(data.resolvedUserIds) ? data.resolvedUserIds : undefined,
     };
@@ -931,11 +940,16 @@ export async function fetchCloudSnapshot(
 
     banStatus = fetchedBan;
     warnings = fetchedWarnings;
+    const rawDirectBal =
+      !userRes.error && userRes.data
+        ? (userRes.data as { wallet_balance?: unknown }).wallet_balance
+        : undefined;
     userWalletBalance =
-      !userRes.error &&
-      userRes.data &&
-      typeof (userRes.data as { wallet_balance?: unknown }).wallet_balance === 'number'
-        ? (userRes.data as { wallet_balance: number }).wallet_balance
+      rawDirectBal !== null &&
+      rawDirectBal !== undefined &&
+      rawDirectBal !== '' &&
+      Number.isFinite(Number(rawDirectBal))
+        ? Math.max(0, Math.round(Number(rawDirectBal)))
         : undefined;
   }
 

@@ -154,6 +154,7 @@ body {
   user-select: none;
   z-index: 6;
   border-radius: inherit;
+  contain: layout style paint;
   --yy-fall-y: 220px;
   --yy-rise-y: -220px;
 }
@@ -596,7 +597,46 @@ body {
   }
 }
 
+/* Lightweight GPU-only idle rotation for floating spin wheel widget (zero React re-renders) */
+.yy-spin-idle-wheel {
+  will-change: transform;
+  animation: yySpinIdleRotate 28s linear infinite;
+}
+
+@keyframes yySpinIdleRotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 640px) {
+  .yy-seasonal-lantern-body {
+    box-shadow: 0 0 6px 1px rgba(251, 191, 36, 0.34);
+  }
+  .yy-seasonal-lantern-body::after {
+    box-shadow: none;
+  }
+  .yy-seasonal-bulb {
+    box-shadow: none !important;
+  }
+  .yy-seasonal-petal {
+    box-shadow: none;
+  }
+  .yy-seasonal-splash {
+    box-shadow: none;
+  }
+  .yy-seasonal-image-float {
+    animation: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .yy-spin-idle-wheel {
+    animation: none;
+  }
   *,
   *::before,
   *::after {

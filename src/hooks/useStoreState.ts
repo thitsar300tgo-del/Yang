@@ -281,9 +281,62 @@ function normalizePaymentAccountsList(list: PaymentAccount[]): PaymentAccount[] 
     });
 }
 
+const lastSerializedStorageMap = new Map<string, string>();
+const pendingStorageTimers = new Map<string, number>();
+const pendingStoragePayloads = new Map<string, string>();
+let storageFlushBound = false;
+
+function flushPendingStorageWrites(): void {
+  pendingStorageTimers.forEach((timerId) => {
+    window.clearTimeout(timerId);
+  });
+  pendingStorageTimers.clear();
+  pendingStoragePayloads.forEach((serialized, key) => {
+    try {
+      window.localStorage.setItem(key, serialized);
+      lastSerializedStorageMap.set(key, serialized);
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
+  });
+  pendingStoragePayloads.clear();
+}
+
 function writeStorage<T>(key: string, value: T): void {
+  if (typeof window === 'undefined') return;
+  if (!storageFlushBound) {
+    storageFlushBound = true;
+    window.addEventListener('pagehide', flushPendingStorageWrites);
+    window.addEventListener('beforeunload', flushPendingStorageWrites);
+  }
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (lastSerializedStorageMap.get(key) === serialized) return;
+    if (!lastSerializedStorageMap.has(key)) {
+      const existing = window.localStorage.getItem(key);
+      if (existing === serialized) {
+        lastSerializedStorageMap.set(key, serialized);
+        return;
+      }
+    }
+    pendingStoragePayloads.set(key, serialized);
+    const existingTimer = pendingStorageTimers.get(key);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+    }
+    const timerId = window.setTimeout(() => {
+      pendingStorageTimers.delete(key);
+      const nextPayload = pendingStoragePayloads.get(key);
+      pendingStoragePayloads.delete(key);
+      if (nextPayload === undefined) return;
+      try {
+        window.localStorage.setItem(key, nextPayload);
+        lastSerializedStorageMap.set(key, nextPayload);
+      } catch {
+        // Ignore storage quota errors gracefully
+      }
+    }, 250);
+    pendingStorageTimers.set(key, timerId);
   } catch {
     // Ignore storage quota errors gracefully
   }
@@ -586,6 +639,7 @@ export function useStoreState() {
   const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
   const inFlightAdminRefreshRef = useRef<Promise<boolean> | null>(null);
   const lastAvatarLocalWriteRef = useRef<number>(0);
+  const lastCloudSyncAtRef = useRef<number>(0);
 
   // Migrate any legacy plain-text Admin PIN into PBKDF2 hash and remove legacy key
   useEffect(() => {
@@ -676,8 +730,12 @@ export function useStoreState() {
       if (inFlightRefreshRef.current && !options?.force) {
         return inFlightRefreshRef.current;
       }
-
       const silent = Boolean(options?.silent);
+      const nowMs = Date.now();
+      if (silent && !options?.force && nowMs - lastCloudSyncAtRef.current < 900) {
+        return true;
+      }
+      lastCloudSyncAtRef.current = nowMs;
       if (!silent) {
         setIsSyncingCloud(true);
       }
@@ -832,11 +890,23 @@ export function useStoreState() {
           let nextRecharges = rawNextRecharges;
           if (targetUser && recentlyLocalRechargeIdsRef.current.size > 0) {
             const seenRechargeIds = new Set(rawNextRecharges.map((r) => r.id));
+            const seenRechargeCodes = new Set(
+              rawNextRecharges
+                .map((r) => (r.rechargeNo || '').trim().toUpperCase())
+                .filter(Boolean),
+            );
+            for (const rec of rawNextRecharges) {
+              if (rec?.id && rec.status !== 'စစ်ဆေးဆဲ') {
+                recentlyLocalRechargeIdsRef.current.delete(rec.id);
+              }
+            }
             const preservedPendingRecharges = latestRef.current.recharges.filter(
               (r) =>
                 r &&
+                r.status === 'စစ်ဆေးဆဲ' &&
                 recentlyLocalRechargeIdsRef.current.has(r.id) &&
                 !seenRechargeIds.has(r.id) &&
+                !seenRechargeCodes.has((r.rechargeNo || '').trim().toUpperCase()) &&
                 belongsToUser(r, targetUser),
             );
             if (preservedPendingRecharges.length > 0) {
@@ -865,11 +935,13 @@ export function useStoreState() {
           if (
             targetUser &&
             !isSpinAnimating &&
-            !hasUnsettledLocalOrder &&
             typeof snapshot.userWalletBalance === 'number' &&
             Number.isFinite(snapshot.userWalletBalance)
           ) {
-            setWalletBalance(snapshot.userWalletBalance);
+            const dbBalance = Math.max(0, Math.round(snapshot.userWalletBalance));
+            setWalletBalance((prev) =>
+              !hasUnsettledLocalOrder || dbBalance > prev ? dbBalance : prev,
+            );
           }
           const uid = targetUser?.userId;
           if (uid && !isSpinAnimating && typeof snapshot.userSpinsUsedToday === 'number') {
@@ -945,10 +1017,14 @@ export function useStoreState() {
   }, [refreshCloudData]);
 
   const hasPendingItems =
-    (Array.isArray(recharges) ? recharges : []).some((r) => r.status === 'စစ်ဆေးဆဲ') ||
-    (Array.isArray(orders) ? orders : []).some(
-      (o) => o.status === 'စစ်ဆေးဆဲ' || o.status === 'လုပ်ဆောင်နေပါသည်',
-    );
+    (Array.isArray(recharges) ? recharges : []).some((r) => {
+      const s = (r.status || '').trim().toLowerCase();
+      return s === 'စစ်ဆေးဆဲ' || s === 'pending';
+    }) ||
+    (Array.isArray(orders) ? orders : []).some((o) => {
+      const s = (o.status || '').trim().toLowerCase();
+      return s === 'စစ်ဆေးဆဲ' || s === 'လုပ်ဆောင်နေပါသည်' || s === 'pending' || s === 'processing';
+    });
 
   useEffect(() => {
     if (!isSupabaseConfigured) return;
@@ -959,7 +1035,7 @@ export function useStoreState() {
       }
     };
 
-    const scheduleRealtimeRefresh = (delayMs = 600) => {
+    const scheduleRealtimeRefresh = (delayMs = 200) => {
       if (realtimeRefreshTimerRef.current !== null) {
         window.clearTimeout(realtimeRefreshTimerRef.current);
       }
@@ -990,7 +1066,7 @@ export function useStoreState() {
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('visibilitychange', syncIfVisible);
 
-    const intervalMs = hasPendingItems ? 6000 : 25000;
+    const intervalMs = hasPendingItems ? 3000 : 12000;
     const timer = window.setInterval(syncIfVisible, intervalMs);
 
     const client = supabase;
@@ -1009,7 +1085,7 @@ export function useStoreState() {
               ) {
                 return;
               }
-              scheduleRealtimeRefresh(550);
+              scheduleRealtimeRefresh(150);
             },
           )
           .on(
@@ -1024,7 +1100,7 @@ export function useStoreState() {
               ) {
                 return;
               }
-              scheduleRealtimeRefresh(550);
+              scheduleRealtimeRefresh(150);
             },
           )
           .on(
@@ -1059,7 +1135,7 @@ export function useStoreState() {
             'postgres_changes',
             { event: '*', schema: 'public', table: 'users_activity' },
             () => {
-              scheduleRealtimeRefresh(350);
+              scheduleRealtimeRefresh(150);
             },
           )
           .subscribe()

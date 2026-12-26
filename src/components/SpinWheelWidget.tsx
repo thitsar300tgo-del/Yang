@@ -251,19 +251,6 @@ export function SpinWheelFloatingWidget({
     () => getActiveSpinSegments(settings),
     [settings],
   );
-  const [idleAngle, setIdleAngle] = useState(0);
-
-  useEffect(() => {
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) return;
-
-    const timer = window.setInterval(() => {
-      setIdleAngle((prev) => (prev + 12) % 360);
-    }, 1800);
-    return () => window.clearInterval(timer);
-  }, []);
 
   if (!settings.enabled || activeSegments.length === 0) {
     return null;
@@ -302,12 +289,14 @@ export function SpinWheelFloatingWidget({
           className="group flex flex-col items-center p-1.5 rounded-2xl bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[0_8px_24px_rgba(0,0,0,0.22)] hover:border-[var(--ink-main)] active:scale-[0.96] transition-all cursor-pointer"
         >
           <div className="transition-transform duration-300 group-hover:scale-105">
-            <SpinWheelSvg
-              segments={activeSegments}
-              size={60}
-              rotation={idleAngle}
-              mini
-            />
+            <div className="yy-spin-idle-wheel">
+              <SpinWheelSvg
+                segments={activeSegments}
+                size={60}
+                rotation={0}
+                mini
+              />
+            </div>
           </div>
           <span className="mt-1 px-1.5 py-0.5 rounded-lg bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-[10px] font-extrabold font-mono-num tracking-tight whitespace-nowrap leading-none">
             {remainingBadge}

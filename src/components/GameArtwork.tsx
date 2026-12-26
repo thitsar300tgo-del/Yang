@@ -54,6 +54,8 @@ export function GameArtwork({ game, className = '' }: GameArtworkProps) {
         <img
           src={game.image}
           alt={game.title}
+          loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
           className="w-full h-full object-cover"
