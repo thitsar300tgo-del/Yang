@@ -636,11 +636,13 @@ export function useStoreState() {
   const recentlyLocalOrderIdsRef = useRef<Set<string>>(new Set());
   const recentlyLocalRechargeIdsRef = useRef<Set<string>>(new Set());
   const rechargeSubmitInFlightRef = useRef<boolean>(false);
-  const addWalletInFlightRef = useRef<boolean>(false);
+  const addWalletInFlightIdsRef = useRef<Set<string>>(new Set());
+  const referralApplyInFlightRef = useRef<boolean>(false);
   const completedLocalAdjustmentIdsRef = useRef<Set<string>>(new Set());
   const spinAnimatingUntilRef = useRef<number>(0);
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const inFlightRefreshRef = useRef<Promise<boolean> | null>(null);
+  const pendingForceRefreshRef = useRef<{ user?: UserAccount | string | null } | null>(null);
   const inFlightAdminRefreshRef = useRef<Promise<boolean> | null>(null);
   const lastAvatarLocalWriteRef = useRef<number>(0);
   const lastCloudSyncAtRef = useRef<number>(0);
@@ -734,7 +736,12 @@ export function useStoreState() {
       options?: { silent?: boolean; force?: boolean },
     ): Promise<boolean> => {
       if (!isSupabaseConfigured) return false;
-      if (inFlightRefreshRef.current && !options?.force) {
+      if (inFlightRefreshRef.current) {
+        if (options?.force) {
+          // Remember that a forced refresh was requested while the previous one was in flight
+          // so login / recharge approve / realtime events are never dropped or served stale data.
+          pendingForceRefreshRef.current = { user: explicitUser };
+        }
         return inFlightRefreshRef.current;
       }
       const silent = Boolean(options?.silent);
@@ -971,6 +978,14 @@ export function useStoreState() {
           if (!silent) {
             setIsSyncingCloud(false);
           }
+          if (pendingForceRefreshRef.current) {
+            const next = pendingForceRefreshRef.current;
+            pendingForceRefreshRef.current = null;
+            void refreshCloudData(next.user ?? latestRef.current.user, {
+              silent: true,
+              force: true,
+            });
+          }
         }
       })();
 
@@ -982,7 +997,10 @@ export function useStoreState() {
 
   useEffect(() => {
     if (isSupabaseConfigured) {
-      void refreshCloudData(latestRef.current.user ?? user?.userId, { silent: true });
+      void refreshCloudData(latestRef.current.user ?? user?.userId, {
+        silent: true,
+        force: true,
+      });
     }
   }, [refreshCloudData, user?.userId]);
 
@@ -1033,17 +1051,23 @@ export function useStoreState() {
 
     const syncIfVisible = () => {
       if (document.visibilityState === 'visible') {
-        void refreshCloudData(latestRef.current.user?.userId, { silent: true });
+        void refreshCloudData(latestRef.current.user ?? user?.userId, {
+          silent: true,
+          force: true,
+        });
       }
     };
 
-    const scheduleRealtimeRefresh = (delayMs = 200) => {
+    const scheduleRealtimeRefresh = (delayMs = 150) => {
       if (realtimeRefreshTimerRef.current !== null) {
         window.clearTimeout(realtimeRefreshTimerRef.current);
       }
       realtimeRefreshTimerRef.current = window.setTimeout(() => {
         realtimeRefreshTimerRef.current = null;
-        void refreshCloudData(latestRef.current.user?.userId, { silent: true });
+        void refreshCloudData(latestRef.current.user ?? user?.userId, {
+          silent: true,
+          force: true,
+        });
       }, delayMs);
     };
 
@@ -1068,7 +1092,7 @@ export function useStoreState() {
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('visibilitychange', syncIfVisible);
 
-    const intervalMs = hasPendingItems ? 3000 : 12000;
+    const intervalMs = hasPendingItems ? 2500 : user?.userId ? 5000 : 15000;
     const timer = window.setInterval(syncIfVisible, intervalMs);
 
     const client = supabase;
@@ -2021,6 +2045,21 @@ export function useStoreState() {
           setAdminSyncError(apiRes.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
         }
         const errMsg = apiRes.error || 'Recharge cannot be approved';
+        // If duplicate/already processed, sync authoritative DB balance immediately instead of silently ignoring
+        if (apiRes.duplicate || apiRes.alreadyProcessed) {
+          const activeUser = latestRef.current.user;
+          if (
+            activeUser &&
+            belongsToUser(target, activeUser) &&
+            typeof apiRes.newBalance === 'number' &&
+            Number.isFinite(apiRes.newBalance)
+          ) {
+            setWalletBalance(Math.max(0, Math.round(apiRes.newBalance)));
+          }
+          if (activeUser) {
+            void refreshCloudData(activeUser, { silent: true, force: true });
+          }
+        }
         captureAppError({
           source: 'admin',
           action: 'Approve Recharge',
@@ -2033,6 +2072,17 @@ export function useStoreState() {
         reviewedAtIso = apiRes.recharge.reviewedAtIso;
       }
       updatedRecord = { ...apiRes.recharge, reviewedAtIso };
+
+      const activeUser = latestRef.current.user;
+      if (
+        activeUser &&
+        belongsToUser(updatedRecord, activeUser) &&
+        typeof apiRes.newBalance === 'number' &&
+        Number.isFinite(apiRes.newBalance)
+      ) {
+        // Strictly replace displayed balance with authoritative DB balance returned by server
+        setWalletBalance(Math.max(0, Math.round(apiRes.newBalance)));
+      }
     }
 
     setAdminRecharges((prev) =>
@@ -2243,13 +2293,24 @@ export function useStoreState() {
 
   const applyReferralCodeForCurrentUser = useCallback(
     async (rawCode: string): Promise<{ ok: boolean; error?: string }> => {
-      const res = await applyCustomerReferralCode(rawCode);
-      if (res.ok) {
-        if (res.referralCode) setReferralCode(res.referralCode);
-        if (res.referredBy) setReferredBy(res.referredBy);
-        void refreshCustomerReferrals();
+      if (referralApplyInFlightRef.current) {
+        return {
+          ok: false,
+          error: 'မိတ်ဆက်ကုတ်ကို အတည်ပြုနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+        };
       }
-      return { ok: res.ok, error: res.error };
+      referralApplyInFlightRef.current = true;
+      try {
+        const res = await applyCustomerReferralCode(rawCode);
+        if (res.ok) {
+          if (res.referralCode) setReferralCode(res.referralCode);
+          if (res.referredBy) setReferredBy(res.referredBy);
+          void refreshCustomerReferrals();
+        }
+        return { ok: res.ok, error: res.error };
+      } finally {
+        referralApplyInFlightRef.current = false;
+      }
     },
     [refreshCustomerReferrals],
   );
@@ -3623,13 +3684,6 @@ export function useStoreState() {
       recharge?: RechargeRecord;
       error?: string;
     }> => {
-      if (addWalletInFlightRef.current) {
-        return {
-          ok: false,
-          error: 'Wallet ငွေပေါင်းထည့်နေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
-        };
-      }
-
       const cleanUserId = params.userId?.trim() || undefined;
       const cleanEmail = params.email?.trim().toLowerCase() || undefined;
       const cleanPhone = params.phone?.trim()
@@ -3642,6 +3696,15 @@ export function useStoreState() {
         params.adjustmentId && /^[a-zA-Z0-9_-]{6,80}$/.test(params.adjustmentId)
           ? params.adjustmentId
           : `adj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      // Scope idempotency lock strictly per adjustmentId — never lock the whole wallet or other adjustments globally
+      if (addWalletInFlightIdsRef.current.has(adjustmentId)) {
+        return {
+          ok: false,
+          adjustmentId,
+          error: `Duplicate blocked: Adjustment (${adjustmentId}) ကို လုပ်ဆောင်နေဆဲ ဖြစ်ပါသည်။`,
+        };
+      }
 
       if (!Number.isFinite(amount) || amount <= 0) {
         return {
@@ -3657,7 +3720,7 @@ export function useStoreState() {
         };
       }
 
-      addWalletInFlightRef.current = true;
+      addWalletInFlightIdsRef.current.add(adjustmentId);
       try {
         if (isSupabaseConfigured) {
           if (!adminPinRef.current) {
@@ -3827,7 +3890,7 @@ export function useStoreState() {
           recharge: localRecharge,
         };
       } finally {
-        addWalletInFlightRef.current = false;
+        addWalletInFlightIdsRef.current.delete(adjustmentId);
       }
     },
     [walletBalance, rechargeCounter],

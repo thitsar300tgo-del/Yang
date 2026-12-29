@@ -244,6 +244,8 @@ const creditedRechargeRefs = new Set<string>();
 const inFlightRechargeApproveIds = new Set<string>();
 const completedAdjustmentIds = new Set<string>();
 const inFlightAdjustmentIds = new Set<string>();
+const inFlightReferralApplyKeys = new Set<string>();
+const inFlightReferralCreditKeys = new Set<string>();
 const settledGameBetRoundIds = new Set<string>();
 const settledGameWinRoundIds = new Set<string>();
 const inFlightGameRoundIds = new Set<string>();
@@ -1905,9 +1907,16 @@ async function adjustUserWalletOnServer(params: {
 
 async function creditUserWalletOnServer(
   row: DbRechargeRow,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  previousBalance?: number;
+  newBalance?: number;
+  actualDelta?: number;
+  matchedRow?: ActivityWalletRow;
+  error?: string;
+}> {
   const amount = Number(row.amount) || 0;
-  if (!Number.isFinite(amount) || amount <= 0) return { ok: true };
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: true, actualDelta: 0 };
   return adjustUserWalletOnServer({
     userId: row.user_id,
     userPhone: row.user_phone,
@@ -2989,9 +2998,29 @@ async function approveRechargeInDb(
   row: DbRechargeRow | null;
   existing: DbRechargeRow | null;
   alreadyProcessed?: boolean;
+  duplicate?: boolean;
+  previousBalance?: number;
+  newBalance?: number;
+  actualAdded?: number;
   error?: string;
 }> {
   let lockKey = '';
+  const readCurrentBalanceFor = async (rec: DbRechargeRow | null): Promise<number | undefined> => {
+    if (!rec) return undefined;
+    try {
+      const lookup = await findCustomerActivityRow({
+        userId: rec.user_id,
+        userPhone: rec.user_phone,
+        userEmail: rec.user_email,
+      });
+      if (lookup.row && Number.isFinite(Number(lookup.row.wallet_balance))) {
+        return Math.max(0, Math.round(Number(lookup.row.wallet_balance)));
+      }
+    } catch {
+      // ignore read failure
+    }
+    return undefined;
+  };
   try {
     const lookup = await lookupRechargeRecord(identifier, messageId, messageText);
     const existing = lookup.row;
@@ -3017,7 +3046,17 @@ async function approveRechargeInDb(
     }
 
     if (existing && isRechargeRejectedStatus(existing.status)) {
-      return { row: null, existing, alreadyProcessed: true };
+      const currentBal = await readCurrentBalanceFor(existing);
+      return {
+        row: null,
+        existing,
+        alreadyProcessed: true,
+        duplicate: true,
+        previousBalance: currentBal,
+        newBalance: currentBal,
+        actualAdded: 0,
+        error: `Recharge ${existing.recharge_code || existing.id} ကို ပယ်ဖျက်ပြီးသား ဖြစ်ပါသည်။`,
+      };
     }
 
     // Never allow deposit approval flow to touch manual Admin Added (ADM-) adjustments
@@ -3027,7 +3066,17 @@ async function approveRechargeInDb(
         /^ADM-/i.test((existing.recharge_code || '').trim()) ||
         /^rec-adm-/i.test((existing.id || '').trim()))
     ) {
-      return { row: null, existing, alreadyProcessed: true };
+      const currentBal = await readCurrentBalanceFor(existing);
+      return {
+        row: null,
+        existing,
+        alreadyProcessed: true,
+        duplicate: true,
+        previousBalance: currentBal,
+        newBalance: currentBal,
+        actualAdded: 0,
+        error: `Manual Admin Added record (${existing.recharge_code || existing.id}) ကို Recharge approve ဖြင့် ထပ်မံပေါင်း၍ မရပါ။`,
+      };
     }
 
     lockKey = existing?.id || targetId;
@@ -3035,7 +3084,7 @@ async function approveRechargeInDb(
       return {
         row: null,
         existing,
-        error: 'ဤ Recharge ကို အတည်ပြုနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+        error: `ဤ Recharge (${existing?.recharge_code || lockKey}) ကို အတည်ပြုနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။`,
       };
     }
     if (lockKey) {
@@ -3054,7 +3103,17 @@ async function approveRechargeInDb(
         /^\[PROCESSING\]/i.test(existing.reviewed_by.trim()) &&
         !existing.reviewed_by.includes(WALLET_CREDITED_MARKER);
       if (alreadyCredited || !interruptedProcessing) {
-        return { row: null, existing, alreadyProcessed: true };
+        const currentBal = await readCurrentBalanceFor(existing);
+        return {
+          row: null,
+          existing,
+          alreadyProcessed: true,
+          duplicate: true,
+          previousBalance: currentBal,
+          newBalance: currentBal,
+          actualAdded: 0,
+          error: `Duplicate blocked: Recharge ${existing.recharge_code || existing.id} ကို အတည်ပြုပြီး ငွေထည့်သွင်းပြီးသား ဖြစ်ပါသည်။`,
+        };
       }
       const recoverWallet = await creditUserWalletOnServer(existing);
       if (!recoverWallet.ok) {
@@ -3102,13 +3161,29 @@ async function approveRechargeInDb(
         qualifyingRef: recoveredRow.recharge_code || recoveredRow.id,
         amountMmk: Number(recoveredRow.amount) || 0,
       }).catch(() => {});
-      return { row: recoveredRow, existing };
+      return {
+        row: recoveredRow,
+        existing,
+        previousBalance: recoverWallet.previousBalance,
+        newBalance: recoverWallet.newBalance,
+        actualAdded: recoverWallet.actualDelta ?? Math.max(0, Math.round(Number(recoveredRow.amount) || 0)),
+      };
     }
 
     if (HAS_SERVICE_ROLE_KEY && existing) {
       // Check idempotency BEFORE claiming status so duplicate orderId/txId records never double-credit
       if (await hasRechargeWalletBeenCredited(existing)) {
-        return { row: null, existing, alreadyProcessed: true };
+        const currentBal = await readCurrentBalanceFor(existing);
+        return {
+          row: null,
+          existing,
+          alreadyProcessed: true,
+          duplicate: true,
+          previousBalance: currentBal,
+          newBalance: currentBal,
+          actualAdded: 0,
+          error: `Duplicate blocked: Recharge ${existing.recharge_code || existing.id} အတွက် Wallet ထဲသို့ ငွေထည့်သွင်းပြီးသား ဖြစ်ပါသည်။`,
+        };
       }
 
       // Claim the status transition atomically FIRST with [PROCESSING] marker
@@ -3199,7 +3274,13 @@ async function approveRechargeInDb(
         qualifyingRef: finalizedRow.recharge_code || finalizedRow.id,
         amountMmk: Number(finalizedRow.amount) || 0,
       }).catch(() => {});
-      return { row: finalizedRow, existing };
+      return {
+        row: finalizedRow,
+        existing,
+        previousBalance: walletRes.previousBalance,
+        newBalance: walletRes.newBalance,
+        actualAdded: walletRes.actualDelta ?? Math.max(0, Math.round(Number(finalizedRow.amount) || 0)),
+      };
     }
 
     // Non-service-role RPC path: snapshot wallet balance first so we never double-credit
@@ -3227,6 +3308,9 @@ async function approveRechargeInDb(
     if (rpcRow) {
       const expectedAmount = Math.round(Number(rpcRow.amount) || 0);
       let walletAlreadyIncreased = false;
+      let finalNewBal: number | undefined;
+      let finalPrevBal: number | undefined = preWalletBalance ?? undefined;
+      let finalAdded = 0;
       if (preWalletBalance !== null && expectedAmount > 0) {
         const postLookup = await findCustomerActivityRow({
           userId: rpcRow.user_id,
@@ -3235,7 +3319,9 @@ async function approveRechargeInDb(
         }).catch(() => ({ row: null }));
         if (postLookup?.row) {
           const postBal = Math.max(0, Math.round(Number(postLookup.row.wallet_balance) || 0));
+          finalNewBal = postBal;
           walletAlreadyIncreased = postBal >= preWalletBalance + expectedAmount;
+          if (walletAlreadyIncreased) finalAdded = postBal - preWalletBalance;
         }
       }
       if (!walletAlreadyIncreased && !(await hasRechargeWalletBeenCredited(rpcRow))) {
@@ -3248,6 +3334,11 @@ async function approveRechargeInDb(
             error: walletRes.error || 'Wallet balance sync failed after RPC approval',
           };
         }
+        finalPrevBal = walletRes.previousBalance;
+        finalNewBal = walletRes.newBalance;
+        finalAdded = walletRes.actualDelta ?? expectedAmount;
+      } else if (finalNewBal === undefined) {
+        finalNewBal = await readCurrentBalanceFor(rpcRow);
       }
       creditedRechargeIds.add(rpcRow.id);
       await recordRechargeWalletHistory(rpcRow, nowIso);
@@ -3260,7 +3351,13 @@ async function approveRechargeInDb(
         qualifyingRef: rpcRow.recharge_code || rpcRow.id,
         amountMmk: Number(rpcRow.amount) || 0,
       }).catch(() => {});
-      return { row: rpcRow, existing };
+      return {
+        row: rpcRow,
+        existing,
+        previousBalance: finalPrevBal,
+        newBalance: finalNewBal,
+        actualAdded: finalAdded,
+      };
     }
 
     if (rpcRes.error) {
@@ -3268,6 +3365,11 @@ async function approveRechargeInDb(
     }
 
     const fallbackAmount = existing ? Math.round(Number(existing.amount) || 0) : 0;
+    let fallbackCreditRes: {
+      previousBalance?: number;
+      newBalance?: number;
+      actualDelta?: number;
+    } = {};
     if (existing && fallbackAmount > 0) {
       const preCredit = await creditUserWalletOnServer(existing);
       if (!preCredit.ok) {
@@ -3277,6 +3379,7 @@ async function approveRechargeInDb(
           error: preCredit.error || 'Wallet credit failed',
         };
       }
+      fallbackCreditRes = preCredit;
     }
 
     const fallbackRes = await updateRechargeApprovedRowWithFallback({
@@ -3303,6 +3406,7 @@ async function approveRechargeInDb(
             error: postCredit.error || 'Wallet credit failed',
           };
         }
+        fallbackCreditRes = postCredit;
       }
       creditedRechargeIds.add(row.id);
       await recordRechargeWalletHistory(row, nowIso);
@@ -3315,7 +3419,13 @@ async function approveRechargeInDb(
         qualifyingRef: row.recharge_code || row.id,
         amountMmk: Number(row.amount) || 0,
       }).catch(() => {});
-      return { row, existing };
+      return {
+        row,
+        existing,
+        previousBalance: fallbackCreditRes.previousBalance,
+        newBalance: fallbackCreditRes.newBalance,
+        actualAdded: fallbackCreditRes.actualDelta ?? Math.max(0, Math.round(Number(row.amount) || 0)),
+      };
     }
 
     if (existing && fallbackAmount > 0) {
@@ -3334,7 +3444,17 @@ async function approveRechargeInDb(
       (isRechargeApprovedStatus(refreshed.row.status) ||
         isRechargeRejectedStatus(refreshed.row.status))
     ) {
-      return { row: null, existing: refreshed.row, alreadyProcessed: true };
+      const currentBal = await readCurrentBalanceFor(refreshed.row);
+      return {
+        row: null,
+        existing: refreshed.row,
+        alreadyProcessed: true,
+        duplicate: true,
+        previousBalance: currentBal,
+        newBalance: currentBal,
+        actualAdded: 0,
+        error: `Duplicate blocked: Recharge ${refreshed.row.recharge_code || refreshed.row.id} သည် ${refreshed.row.status} ဖြစ်ပြီးသား ဖြစ်ပါသည်။`,
+      };
     }
 
     return {
@@ -5210,16 +5330,27 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
 
           if (result.row) {
             await editRechargeTelegramMessage(chatId, msg.message_id, result.row, hasPhoto);
-            return { toast: `✅ ${result.row.recharge_code} အတည်ပြုပြီးပါပြီ` };
+            const balNote =
+              typeof result.newBalance === 'number'
+                ? ` · Balance: ${formatMmkAmount(result.newBalance)}`
+                : '';
+            return { toast: `✅ ${result.row.recharge_code} အတည်ပြုပြီးပါပြီ${balNote}` };
           }
 
-          if (result.alreadyProcessed && result.existing && !result.error) {
+          if (result.alreadyProcessed && result.existing) {
             await editRechargeTelegramMessage(chatId, msg.message_id, result.existing, hasPhoto);
             await clearTelegramInlineKeyboard(chatId, msg.message_id);
             const alreadyApproved = isRechargeApprovedStatus(result.existing.status);
+            const balNote =
+              typeof result.newBalance === 'number'
+                ? `\n💰 <b>Current Balance:</b> ${escapeHtml(formatMmkAmount(result.newBalance))}`
+                : '';
+            const reasonNote = result.error
+              ? `\nℹ️ ${escapeHtml(result.error)}`
+              : '';
             const alreadyNotice = alreadyApproved
-              ? `✅ ဒီ Recharge (<code>${escapeHtml(result.existing.recharge_code)}</code>) ကို အတည်ပြုပြီးသား ဖြစ်ပါသည်`
-              : `❌ ဒီ Recharge (<code>${escapeHtml(result.existing.recharge_code)}</code>) ကို ပယ်ဖျက်ပြီးသား ဖြစ်ပါသည်`;
+              ? `✅ ဒီ Recharge (<code>${escapeHtml(result.existing.recharge_code)}</code>) ကို အတည်ပြုပြီးသား ဖြစ်ပါသည်${balNote}${reasonNote}`
+              : `❌ ဒီ Recharge (<code>${escapeHtml(result.existing.recharge_code)}</code>) ကို ပယ်ဖျက်ပြီးသား ဖြစ်ပါသည်${balNote}${reasonNote}`;
             await telegramApi('sendMessage', {
               chat_id: chatId,
               reply_to_message_id: msg.message_id,
@@ -5227,9 +5358,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
               parse_mode: 'HTML',
             }).catch(() => {});
             return {
-              alertError: alreadyApproved
-                ? `✅ ${result.existing.recharge_code} ကို အတည်ပြုပြီးသား ဖြစ်ပါသည်`
-                : `❌ ${result.existing.recharge_code} ကို ပယ်ဖျက်ပြီးသား ဖြစ်ပါသည်`,
+              alertError:
+                result.error ||
+                (alreadyApproved
+                  ? `✅ ${result.existing.recharge_code} ကို အတည်ပြုပြီးသား ဖြစ်ပါသည်`
+                  : `❌ ${result.existing.recharge_code} ကို ပယ်ဖျက်ပြီးသား ဖြစ်ပါသည်`),
             };
           }
 
@@ -6106,15 +6239,23 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
             originalHadPhoto,
           ).catch(() => {});
         }
+        const balLine =
+          typeof res.newBalance === 'number'
+            ? `\n💰 <b>New Balance:</b> ${
+                typeof res.previousBalance === 'number'
+                  ? `${escapeHtml(formatMmkAmount(res.previousBalance))} → `
+                  : ''
+              }<b>${escapeHtml(formatMmkAmount(res.newBalance))}</b>`
+            : '';
         await telegramApi('sendMessage', {
           chat_id: chatId,
           reply_to_message_id: msg.message_id,
-          text: `✅ Recharge <b>${escapeHtml(res.row.recharge_code)}</b> ကို Reply command ဖြင့် အတည်ပြုပြီး Customer Wallet ထဲသို့ ငွေထည့်သွင်းပြီးပါပြီ။`,
+          text: `✅ Recharge <b>${escapeHtml(res.row.recharge_code)}</b> ကို Reply command ဖြင့် အတည်ပြုပြီး Customer Wallet ထဲသို့ ငွေထည့်သွင်းပြီးပါပြီ။${balLine}`,
           parse_mode: 'HTML',
         });
         return;
       }
-      if (res.alreadyProcessed && res.existing && !res.error) {
+      if (res.alreadyProcessed && res.existing) {
         const cardMsgId = res.existing.telegram_message_id || replyTo.message_id;
         await editRechargeTelegramMessage(
           chatId,
@@ -6122,10 +6263,15 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           res.existing,
           isSafeReceiptUrl(res.existing.receipt_url),
         );
+        const balLine =
+          typeof res.newBalance === 'number'
+            ? `\n💰 <b>Current Balance:</b> ${escapeHtml(formatMmkAmount(res.newBalance))}`
+            : '';
+        const reasonLine = res.error ? `\nℹ️ ${escapeHtml(res.error)}` : '';
         await telegramApi('sendMessage', {
           chat_id: chatId,
           reply_to_message_id: msg.message_id,
-          text: `ℹ️ Recharge <b>${escapeHtml(res.existing.recharge_code)}</b> သည် ပြီးစီးပြီးသား (${escapeHtml(res.existing.status)}) ဖြစ်ပါသည်။`,
+          text: `ℹ️ Recharge <b>${escapeHtml(res.existing.recharge_code)}</b> သည် ပြီးစီးပြီးသား (${escapeHtml(res.existing.status)}) ဖြစ်ပါသည်။${balLine}${reasonLine}`,
           parse_mode: 'HTML',
         });
         return;
@@ -7279,8 +7425,16 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       const res = await approveRechargeInDb(targetId, 'admin_panel', null, null);
       if (!res.row) {
         return {
-          statusCode: 400,
-          payload: { ok: false, error: res.error || 'Recharge cannot be approved' },
+          statusCode: res.duplicate ? 409 : 400,
+          payload: {
+            ok: false,
+            duplicate: Boolean(res.duplicate),
+            alreadyProcessed: Boolean(res.alreadyProcessed),
+            previousBalance: res.previousBalance,
+            newBalance: res.newBalance,
+            actualAdded: res.actualAdded ?? 0,
+            error: res.error || 'Recharge cannot be approved',
+          },
         };
       }
       if (res.row.telegram_chat_id && res.row.telegram_message_id) {
@@ -7291,7 +7445,16 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
           Boolean(isSafeReceiptUrl(res.row.receipt_url)),
         ).catch(() => {});
       }
-      return { statusCode: 200, payload: { ok: true, row: res.row } };
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          row: res.row,
+          previousBalance: res.previousBalance,
+          newBalance: res.newBalance,
+          actualAdded: res.actualAdded,
+        },
+      };
     }
 
     if (action === 'reject_recharge') {
@@ -7749,6 +7912,9 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
           ok: true,
           adjustmentId: addRes.adjustmentId,
           duplicate: Boolean(addRes.duplicate),
+          message: addRes.duplicate
+            ? `Duplicate blocked: adjustment ID (${addRes.adjustmentId}) ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည်။`
+            : undefined,
           previousBalance: addRes.previousBalance ?? 0,
           newBalance: addRes.newBalance ?? 0,
           actualAdded: addRes.actualAdded ?? (addRes.duplicate ? 0 : rawAmount),
@@ -8885,18 +9051,33 @@ async function loadAllReferralsServer(): Promise<ReferralRecord[]> {
   );
 }
 
-async function saveFallbackReferralRecordServer(record: ReferralRecord): Promise<void> {
+async function saveFallbackReferralRecordServer(record: ReferralRecord): Promise<{ ok: boolean; duplicate?: boolean }> {
   try {
     const { supportContact } = await readShopSettingsJsonServer();
     const existing = Array.isArray(supportContact.referralsFallback)
       ? supportContact.referralsFallback
       : [];
+    const targetPhone = record.referredUserPhone ? normalizePhone(record.referredUserPhone) : '';
+    const hasExistingForUser = existing.some((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const row = item as Record<string, unknown>;
+      if (row.id === record.id) return false; // allow status update of same record
+      const rUid = typeof row.referredUserId === 'string' ? row.referredUserId.trim() : '';
+      const rPhone = typeof row.referredUserPhone === 'string' ? normalizePhone(row.referredUserPhone) : '';
+      return (
+        (rUid && rUid === record.referredUserId) ||
+        (Boolean(targetPhone) && Boolean(rPhone) && rPhone === targetPhone)
+      );
+    });
+    if (hasExistingForUser && record.status === 'pending') {
+      return { ok: false, duplicate: true };
+    }
     const nextList = [
       record,
       ...existing.filter((item) => {
         if (!item || typeof item !== 'object') return false;
         const row = item as Record<string, unknown>;
-        return row.id !== record.id && row.referredUserId !== record.referredUserId;
+        return row.id !== record.id;
       }),
     ].slice(0, 500);
     await supabaseAdmin
@@ -8908,8 +9089,9 @@ async function saveFallbackReferralRecordServer(record: ReferralRecord): Promise
         },
       })
       .eq('id', 'default');
+    return { ok: true };
   } catch {
-    // non-fatal
+    return { ok: false };
   }
 }
 
@@ -9124,143 +9306,234 @@ async function applyReferralCodeServer(params: {
   phone: string;
   email: string;
   ownReferralCode: string;
-}): Promise<{ ok: boolean; error?: string; referral?: ReferralRecord }> {
+  existingReferredBy?: string;
+}): Promise<{ ok: boolean; duplicate?: boolean; error?: string; referral?: ReferralRecord }> {
   const code = normalizeReferralCode(params.rawCode);
   if (!code) {
     return { ok: false, error: 'မိတ်ဆက်ကုတ် (Referral Code) ပုံစံ မမှန်ကန်ပါ။ (ဥပမာ: YY-AB12)' };
   }
-  if (code === params.ownReferralCode) {
+  const cleanOwnCode = normalizeReferralCode(params.ownReferralCode);
+  if (cleanOwnCode && code === cleanOwnCode) {
     return { ok: false, error: 'ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။' };
   }
 
-  const allReferrals = await loadAllReferralsServer();
-  const alreadyClaimed = allReferrals.find(
-    (r) =>
-      r.referredUserId === params.userId ||
-      r.referredUserId === params.authUid ||
-      (params.phone && r.referredUserPhone === params.phone),
-  );
-  if (alreadyClaimed) {
-    return { ok: false, error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။' };
+  const cleanPhone = normalizePhone(params.phone);
+  const cleanEmail = params.email.trim().toLowerCase();
+  const canonicalLockKey = params.userId || params.authUid || cleanPhone || cleanEmail;
+  if (!canonicalLockKey) {
+    return { ok: false, error: 'အကောင့်အချက်အလက် မပြည့်စုံပါ။' };
+  }
+  if (inFlightReferralApplyKeys.has(canonicalLockKey)) {
+    return {
+      ok: false,
+      duplicate: true,
+      error: 'မိတ်ဆက်ကုတ်ကို အတည်ပြုနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+    };
   }
 
-  const directory = await resolveReferralCodeDirectoryServer();
-  let referrer = directory.find((entry) => entry.referralCode === code);
+  inFlightReferralApplyKeys.add(canonicalLockKey);
+  try {
+    // Check persistent referred_by flag first so even if referrals row is archived/missing it cannot be claimed twice
+    if (params.existingReferredBy && params.existingReferredBy.trim()) {
+      return {
+        ok: false,
+        duplicate: true,
+        error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
+      };
+    }
 
-  // Also check Supabase Auth users metadata if directory didn't match (covers unmigrated schemas)
-  if (!referrer && HAS_SERVICE_ROLE_KEY) {
+    const candidateUserIds = new Set(
+      [
+        params.userId,
+        params.authUid,
+        cleanPhone ? deriveUserIdFromPhone(cleanPhone) : '',
+        cleanPhone ? `usr-${cleanPhone}` : '',
+      ].filter(Boolean),
+    );
+
+    const allReferrals = await loadAllReferralsServer();
+    const alreadyClaimed = allReferrals.find((r) => {
+      const rPhone = r.referredUserPhone ? normalizePhone(r.referredUserPhone) : '';
+      return (
+        candidateUserIds.has(r.referredUserId) ||
+        (Boolean(cleanPhone) && Boolean(rPhone) && rPhone === cleanPhone)
+      );
+    });
+    if (alreadyClaimed) {
+      return {
+        ok: false,
+        duplicate: true,
+        error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
+      };
+    }
+
+    // Check immutable wallet_history claim ledger (one-time-per-user)
+    const claimLedgerId = `wh-ref-claim-${canonicalLockKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
     try {
-      const { data: usersList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 200 });
-      for (const u of usersList?.users || []) {
-        const meta = (u.user_metadata || {}) as Record<string, unknown>;
-        const candidateCode =
-          normalizeReferralCode(meta.referral_code) ||
-          generateReferralCode(
-            normalizePhone(meta.normalized_phone ?? meta.phone_number ?? '')
-              ? deriveUserIdFromPhone(normalizePhone(meta.normalized_phone ?? meta.phone_number ?? ''))
-              : u.id,
-          );
-        if (candidateCode === code) {
-          const phone = normalizePhone(meta.normalized_phone ?? meta.phone_number ?? u.phone ?? '');
-          referrer = {
-            userId: phone ? deriveUserIdFromPhone(phone) : u.id,
-            authId: u.id,
-            name: String(meta.name ?? meta.full_name ?? 'Customer'),
-            phone,
-            email: String(u.email ?? meta.email ?? '').trim().toLowerCase(),
-            referralCode: code,
-          };
-          break;
-        }
+      const { data: existingClaimLedger } = await supabaseAdmin
+        .from('wallet_history')
+        .select('id')
+        .eq('id', claimLedgerId)
+        .maybeSingle();
+      if (existingClaimLedger) {
+        return {
+          ok: false,
+          duplicate: true,
+          error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
+        };
       }
     } catch {
-      // ignore
+      // ignore if wallet_history table is not migrated yet
     }
-  }
 
-  if (!referrer) {
-    return { ok: false, error: 'ဤမိတ်ဆက်ကုတ် (Referral Code) ကို ရှာမတွေ့ပါ။' };
-  }
+    const directory = await resolveReferralCodeDirectoryServer();
+    let referrer = directory.find((entry) => entry.referralCode === code);
 
-  const sameUser =
-    (referrer.userId && referrer.userId === params.userId) ||
-    (referrer.authId && referrer.authId === params.authUid) ||
-    (referrer.phone && params.phone && referrer.phone === params.phone) ||
-    (referrer.email && params.email && referrer.email === params.email);
-  if (sameUser) {
-    return { ok: false, error: 'ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။' };
-  }
+    // Also check Supabase Auth users metadata if directory didn't match (covers unmigrated schemas)
+    if (!referrer && HAS_SERVICE_ROLE_KEY) {
+      try {
+        const { data: usersList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 200 });
+        for (const u of usersList?.users || []) {
+          const meta = (u.user_metadata || {}) as Record<string, unknown>;
+          const candidateCode =
+            normalizeReferralCode(meta.referral_code) ||
+            generateReferralCode(
+              normalizePhone(meta.normalized_phone ?? meta.phone_number ?? '')
+                ? deriveUserIdFromPhone(normalizePhone(meta.normalized_phone ?? meta.phone_number ?? ''))
+                : u.id,
+            );
+          if (candidateCode === code) {
+            const phone = normalizePhone(meta.normalized_phone ?? meta.phone_number ?? u.phone ?? '');
+            referrer = {
+              userId: phone ? deriveUserIdFromPhone(phone) : u.id,
+              authId: u.id,
+              name: String(meta.name ?? meta.full_name ?? 'Customer'),
+              phone,
+              email: String(u.email ?? meta.email ?? '').trim().toLowerCase(),
+              referralCode: code,
+            };
+            break;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
 
-  const settings = await loadReferralSettingsServer();
-  const referrerCreditedCount = allReferrals.filter(
-    (r) =>
-      r.status === 'credited' &&
-      (r.referrerId === (referrer.userId || referrer.authId || '') ||
-        (r.referrerCode && r.referrerCode === referrer.referralCode)),
-  ).length;
-  const projectedReward = getTierRewardForFriendCount(
-    settings,
-    referrerCreditedCount + 1,
-  ).rewardAmountMmk;
-  const nowIso = new Date().toISOString();
-  const record: ReferralRecord = {
-    id: `ref-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-    referrerId: referrer.userId || referrer.authId || '',
-    referrerName: referrer.name || 'Customer',
-    referrerCode: referrer.referralCode,
-    referredUserId: params.userId || params.authUid,
-    referredUserName: params.name || 'Customer',
-    referredUserPhone: params.phone || undefined,
-    rewardAmount: Math.max(0, projectedReward),
-    status: 'pending',
-    createdAt: nowIso,
-  };
+    if (!referrer) {
+      return { ok: false, error: 'ဤမိတ်ဆက်ကုတ် (Referral Code) ကို ရှာမတွေ့ပါ။' };
+    }
 
-  let insertedInTable = false;
-  try {
-    const { error } = await supabaseAdmin.from('referrals').insert({
-      id: record.id,
-      referrer_id: record.referrerId,
-      referrer_name: record.referrerName,
-      referrer_code: record.referrerCode,
-      referred_user_id: record.referredUserId,
-      referred_user_name: record.referredUserName,
-      referred_user_phone: record.referredUserPhone || null,
-      reward_amount: record.rewardAmount,
+    const referrerPhone = referrer.phone ? normalizePhone(referrer.phone) : '';
+    const referrerEmail = referrer.email ? referrer.email.trim().toLowerCase() : '';
+    const sameUser =
+      (referrer.userId && candidateUserIds.has(referrer.userId)) ||
+      (referrer.authId && params.authUid && referrer.authId === params.authUid) ||
+      (referrerPhone && cleanPhone && referrerPhone === cleanPhone) ||
+      (referrerEmail && cleanEmail && referrerEmail === cleanEmail);
+    if (sameUser) {
+      return { ok: false, error: 'ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။' };
+    }
+
+    const settings = await loadReferralSettingsServer();
+    const referrerCreditedCount = allReferrals.filter(
+      (r) =>
+        r.status === 'credited' &&
+        (r.referrerId === (referrer.userId || referrer.authId || '') ||
+          (r.referrerCode && r.referrerCode === referrer.referralCode)),
+    ).length;
+    const projectedReward = getTierRewardForFriendCount(
+      settings,
+      referrerCreditedCount + 1,
+    ).rewardAmountMmk;
+    const nowIso = new Date().toISOString();
+    const record: ReferralRecord = {
+      id: `ref-u-${canonicalLockKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`,
+      referrerId: referrer.userId || referrer.authId || '',
+      referrerName: referrer.name || 'Customer',
+      referrerCode: referrer.referralCode,
+      referredUserId: params.userId || params.authUid,
+      referredUserName: params.name || 'Customer',
+      referredUserPhone: cleanPhone || undefined,
+      rewardAmount: Math.max(0, projectedReward),
       status: 'pending',
-      created_at: nowIso,
-    });
-    if (!error) {
-      insertedInTable = true;
-    } else if (error.code === '23505') {
-      return { ok: false, error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။' };
+      createdAt: nowIso,
+    };
+
+    let insertedInTable = false;
+    try {
+      const { error } = await supabaseAdmin.from('referrals').insert({
+        id: record.id,
+        referrer_id: record.referrerId,
+        referrer_name: record.referrerName,
+        referrer_code: record.referrerCode,
+        referred_user_id: record.referredUserId,
+        referred_user_name: record.referredUserName,
+        referred_user_phone: record.referredUserPhone || null,
+        reward_amount: record.rewardAmount,
+        status: 'pending',
+        created_at: nowIso,
+      });
+      if (!error) {
+        insertedInTable = true;
+      } else if (error.code === '23505') {
+        return {
+          ok: false,
+          duplicate: true,
+          error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
+        };
+      }
+    } catch {
+      // fallback below
     }
-  } catch {
-    // fallback below
-  }
 
-  if (!insertedInTable) {
-    await saveFallbackReferralRecordServer(record);
-  }
+    if (!insertedInTable) {
+      const fbRes = await saveFallbackReferralRecordServer(record);
+      if (fbRes.duplicate) {
+        return {
+          ok: false,
+          duplicate: true,
+          error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
+        };
+      }
+    }
 
-  if (params.authUid) {
-    void Promise.resolve(
-      supabaseAdmin
-        .from('profiles')
-        .update({ referred_by: referrer.referralCode })
-        .eq('id', params.authUid),
-    ).catch(() => {});
-  }
-  if (params.userId) {
-    void Promise.resolve(
-      supabaseAdmin
-        .from('users_activity')
-        .update({ referred_by: referrer.referralCode })
-        .eq('user_id', params.userId),
-    ).catch(() => {});
-  }
+    // Record persistent one-time claim marker in wallet_history (0 MMK audit marker)
+    try {
+      await supabaseAdmin.from('wallet_history').insert({
+        id: claimLedgerId,
+        user_id: record.referredUserId,
+        amount_mmk: 0,
+        entry_type: 'referral_claim',
+        description: `Referral Code Applied (${referrer.referralCode})`,
+        reference_id: record.id,
+        created_at: nowIso,
+      });
+    } catch {
+      // non-fatal if wallet_history table not migrated yet
+    }
 
-  return { ok: true, referral: record };
+    if (params.authUid) {
+      void Promise.resolve(
+        supabaseAdmin
+          .from('profiles')
+          .update({ referred_by: referrer.referralCode })
+          .eq('id', params.authUid),
+      ).catch(() => {});
+    }
+    if (params.userId) {
+      void Promise.resolve(
+        supabaseAdmin
+          .from('users_activity')
+          .update({ referred_by: referrer.referralCode })
+          .eq('user_id', params.userId),
+      ).catch(() => {});
+    }
+
+    return { ok: true, referral: record };
+  } finally {
+    inFlightReferralApplyKeys.delete(canonicalLockKey);
+  }
 }
 
 async function tryCreditReferralBonusOnQualifyingActivity(params: {
@@ -9288,106 +9561,145 @@ async function tryCreditReferralBonusOnQualifyingActivity(params: {
   );
   if (candidateIds.length === 0 && !cleanPhone) return;
 
-  const allReferrals = await loadAllReferralsServer();
-  const pending = allReferrals.find(
-    (r) =>
-      r.status === 'pending' &&
-      (candidateIds.includes(r.referredUserId) ||
-        (cleanPhone && r.referredUserPhone === cleanPhone)),
-  );
-  if (!pending) return;
+  const lockKey = cleanPhone || candidateIds[0];
+  if (inFlightReferralCreditKeys.has(lockKey)) return;
+  inFlightReferralCreditKeys.add(lockKey);
 
-  const existingCreditedCount = allReferrals.filter(
-    (r) =>
-      r.status === 'credited' &&
-      (r.referrerId === pending.referrerId ||
-        (pending.referrerCode && r.referrerCode === pending.referrerCode)),
-  ).length;
-  const { rewardAmountMmk: tierReward } = getTierRewardForFriendCount(
-    settings,
-    existingCreditedCount + 1,
-  );
-  if (tierReward <= 0) return;
-
-  const nowIso = new Date().toISOString();
-  const rewardAmount = Math.max(0, tierReward);
-
-  // Atomically flip status 'pending' -> 'credited' first to prevent double-crediting
-  let flippedInTable = false;
-  let tableUnavailable = false;
   try {
-    const { data, error } = await supabaseAdmin
-      .from('referrals')
-      .update({
-        status: 'credited',
-        reward_amount: rewardAmount,
-        qualifying_type: params.qualifyingType,
-        qualifying_ref: params.qualifyingRef,
-        qualifying_amount: Math.round(params.amountMmk),
-        credited_at: nowIso,
-      })
-      .eq('id', pending.id)
-      .eq('status', 'pending')
-      .select()
-      .maybeSingle();
-    if (error && isMissingReferralSchemaError(error)) {
-      tableUnavailable = true;
-    } else if (!error && data) {
-      flippedInTable = true;
-    } else if (!error && !data) {
-      // Another concurrent process already credited it
+    const allReferrals = await loadAllReferralsServer();
+    // Enforce strictly one-time-per-referred-user: if ANY referral record for this user is already credited, stop immediately.
+    const alreadyCreditedForUser = allReferrals.some((r) => {
+      if (r.status !== 'credited') return false;
+      const rPhone = r.referredUserPhone ? normalizePhone(r.referredUserPhone) : '';
+      return (
+        candidateIds.includes(r.referredUserId) ||
+        (Boolean(cleanPhone) && Boolean(rPhone) && rPhone === cleanPhone)
+      );
+    });
+    if (alreadyCreditedForUser) return;
+
+    const pending = allReferrals.find((r) => {
+      if (r.status !== 'pending') return false;
+      const rPhone = r.referredUserPhone ? normalizePhone(r.referredUserPhone) : '';
+      return (
+        candidateIds.includes(r.referredUserId) ||
+        (Boolean(cleanPhone) && Boolean(rPhone) && rPhone === cleanPhone)
+      );
+    });
+    if (!pending) return;
+
+    // Never allow self-referral bonus credit even if a corrupt row existed
+    if (pending.referrerId === pending.referredUserId || candidateIds.includes(pending.referrerId)) {
       return;
     }
-  } catch {
-    tableUnavailable = true;
-  }
 
-  if (!flippedInTable && !tableUnavailable) {
-    return;
-  }
-
-  if (tableUnavailable) {
-    await saveFallbackReferralRecordServer({
-      ...pending,
-      status: 'credited',
-      rewardAmount,
-      qualifyingType: params.qualifyingType,
-      qualifyingRef: params.qualifyingRef,
-      qualifyingAmount: Math.round(params.amountMmk),
-      creditedAt: nowIso,
-    });
-  }
-
-  // Credit referrer's wallet atomically
-  const creditRes = await adjustUserWalletOnServer({
-    userId: pending.referrerId,
-    deltaMmk: rewardAmount,
-  });
-
-  if (!creditRes.ok) {
-    console.error('[referral] Failed to credit referrer wallet:', pending.id, creditRes.error);
-    if (flippedInTable) {
-      await supabaseAdmin
-        .from('referrals')
-        .update({ status: 'pending', credited_at: null })
-        .eq('id', pending.id);
+    const userBonusLedgerId = `wh-ref-user-${(pending.referredUserId || lockKey).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+    try {
+      const { data: existingBonus } = await supabaseAdmin
+        .from('wallet_history')
+        .select('id')
+        .eq('id', userBonusLedgerId)
+        .maybeSingle();
+      if (existingBonus) return;
+    } catch {
+      // non-fatal if wallet_history table not migrated yet
     }
-    return;
-  }
 
-  // Record wallet history entry (best-effort if table exists)
-  try {
-    await supabaseAdmin.from('wallet_history').insert({
-      id: `wh-ref-${pending.id}`,
-      user_id: pending.referrerId,
-      amount_mmk: rewardAmount,
-      entry_type: 'referral_bonus',
-      description: `Referral Bonus (${pending.referredUserName || 'Friend'})`,
-      reference_id: pending.id,
-      created_at: nowIso,
+    const existingCreditedCount = allReferrals.filter(
+      (r) =>
+        r.status === 'credited' &&
+        (r.referrerId === pending.referrerId ||
+          (pending.referrerCode && r.referrerCode === pending.referrerCode)),
+    ).length;
+    const { rewardAmountMmk: tierReward } = getTierRewardForFriendCount(
+      settings,
+      existingCreditedCount + 1,
+    );
+    if (tierReward <= 0) return;
+
+    const nowIso = new Date().toISOString();
+    const rewardAmount = Math.max(0, tierReward);
+
+    // Atomically flip status 'pending' -> 'credited' first to prevent double-crediting
+    let flippedInTable = false;
+    let tableUnavailable = false;
+    try {
+      const { data, error } = await supabaseAdmin
+        .from('referrals')
+        .update({
+          status: 'credited',
+          reward_amount: rewardAmount,
+          qualifying_type: params.qualifyingType,
+          qualifying_ref: params.qualifyingRef,
+          qualifying_amount: Math.round(params.amountMmk),
+          credited_at: nowIso,
+        })
+        .eq('id', pending.id)
+        .eq('status', 'pending')
+        .select()
+        .maybeSingle();
+      if (error && isMissingReferralSchemaError(error)) {
+        tableUnavailable = true;
+      } else if (!error && data) {
+        flippedInTable = true;
+      } else if (!error && !data) {
+        // Another concurrent process already credited it
+        return;
+      }
+    } catch {
+      tableUnavailable = true;
+    }
+
+    if (!flippedInTable && !tableUnavailable) {
+      return;
+    }
+
+    if (tableUnavailable) {
+      const fbSave = await saveFallbackReferralRecordServer({
+        ...pending,
+        status: 'credited',
+        rewardAmount,
+        qualifyingType: params.qualifyingType,
+        qualifyingRef: params.qualifyingRef,
+        qualifyingAmount: Math.round(params.amountMmk),
+        creditedAt: nowIso,
+      });
+      if (!fbSave.ok) return;
+    }
+
+    // Credit referrer's wallet atomically
+    const creditRes = await adjustUserWalletOnServer({
+      userId: pending.referrerId,
+      deltaMmk: rewardAmount,
     });
-  } catch {
-    // non-fatal if wallet_history table not migrated yet
+
+    if (!creditRes.ok) {
+      console.error('[referral] Failed to credit referrer wallet:', pending.id, creditRes.error);
+      if (flippedInTable) {
+        await supabaseAdmin
+          .from('referrals')
+          .update({ status: 'pending', credited_at: null })
+          .eq('id', pending.id);
+      }
+      return;
+    }
+
+    // Record persistent one-time wallet history entry keyed by referred user
+    try {
+      await supabaseAdmin.from('wallet_history').insert({
+        id: userBonusLedgerId,
+        user_id: pending.referrerId,
+        amount_mmk: rewardAmount,
+        entry_type: 'referral_bonus',
+        description: `Referral Bonus (${pending.referredUserName || 'Friend'})`,
+        reference_id: pending.id,
+        created_at: nowIso,
+      });
+    } catch {
+      // non-fatal if wallet_history table not migrated yet
+    }
+  } finally {
+    inFlightReferralCreditKeys.delete(lockKey);
   }
 }
 
@@ -9466,11 +9778,16 @@ export async function handleCustomerReferral(
           phone,
           email,
           ownReferralCode: ensured.referralCode,
+          existingReferredBy: ensured.referredBy,
         });
         if (!applyRes.ok) {
           return {
-            statusCode: 400,
-            payload: { ok: false, error: applyRes.error || 'Referral code invalid.' },
+            statusCode: applyRes.duplicate ? 409 : 400,
+            payload: {
+              ok: false,
+              duplicate: Boolean(applyRes.duplicate),
+              error: applyRes.error || 'Referral code invalid.',
+            },
           };
         }
         return {

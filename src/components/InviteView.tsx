@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -68,6 +68,7 @@ export function InviteView({
   const [copiedLink, setCopiedLink] = useState(false);
   const [applyInput, setApplyInput] = useState('');
   const [applying, setApplying] = useState(false);
+  const applyLockRef = useRef(false);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
 
   const safeBannerUrl = sanitizeMediaUrl(settings.bannerImageUrl);
@@ -139,11 +140,21 @@ export function InviteView({
   };
 
   const handleApplyCode = async () => {
+    if (applyLockRef.current || applying) return;
+    if (referredBy) {
+      onNotify('ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။', 'warn');
+      return;
+    }
     const clean = normalizeReferralCode(applyInput);
     if (!clean) {
       onNotify('မိတ်ဆက်ကုတ် ပုံစံ မမှန်ကန်ပါ။ (ဥပမာ: YY-AB12)', 'warn');
       return;
     }
+    if (effectiveCode && clean === effectiveCode) {
+      onNotify('ကိုယ်တိုင်၏ မိတ်ဆက်ကုတ်ကို ပြန်လည်အသုံးပြု၍ မရပါ။', 'warn');
+      return;
+    }
+    applyLockRef.current = true;
     setApplying(true);
     try {
       const res = await onApplyReferralCode(clean);
@@ -154,6 +165,7 @@ export function InviteView({
         onNotify(res.error || 'မိတ်ဆက်ကုတ် အသုံးပြု၍မရပါ။', 'error');
       }
     } finally {
+      applyLockRef.current = false;
       setApplying(false);
     }
   };
@@ -309,7 +321,7 @@ export function InviteView({
                 href={telegramShareUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1d89c0] px-3 text-xs font-bold text-white shadow-sm transition-all hover:brightness-110 active:scale-[0.98]"
+                className="relative z-10 pointer-events-auto cursor-pointer inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1d89c0] px-3 text-xs font-bold text-white shadow-sm transition-all hover:brightness-110 active:scale-[0.98]"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span className="whitespace-nowrap">Share to Telegram</span>

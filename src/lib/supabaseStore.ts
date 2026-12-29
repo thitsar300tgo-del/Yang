@@ -1789,6 +1789,22 @@ export async function signInWithPhonePassword(params: {
     // Non-fatal if users_activity is restricted by RLS
   }
 
+  // Always fall back to the server-side authoritative wallet read if RLS blocked direct query
+  if (walletBalance === undefined && data.session?.access_token) {
+    try {
+      const serverHist = await fetchCustomerHistoryFromServer(data.session.access_token);
+      if (
+        serverHist.ok &&
+        typeof serverHist.userWalletBalance === 'number' &&
+        Number.isFinite(serverHist.userWalletBalance)
+      ) {
+        walletBalance = Math.max(0, Math.round(serverHist.userWalletBalance));
+      }
+    } catch {
+      // Non-fatal; useStoreState will immediately trigger a forced refresh right after login
+    }
+  }
+
   saveLocalDirectoryEntry({
     phone: normalizedPhone,
     email: resolved.email,
@@ -3983,6 +3999,8 @@ export async function performAdminCloudAction(params: {
 }): Promise<{
   ok: boolean;
   duplicate?: boolean;
+  alreadyProcessed?: boolean;
+  message?: string;
   adjustmentId?: string;
   serviceRoleConfigured?: boolean;
   order?: OrderRecord;
@@ -4029,6 +4047,8 @@ export async function performAdminCloudAction(params: {
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       duplicate?: boolean;
+      alreadyProcessed?: boolean;
+      message?: string;
       adjustmentId?: string;
       serviceRoleConfigured?: boolean;
       row?: Record<string, unknown>;
@@ -4044,7 +4064,7 @@ export async function performAdminCloudAction(params: {
 
     if (!res.ok || !data.ok) {
       const errMsg = data.error || `Admin action error (HTTP ${res.status})`;
-      if (res.status !== 401) {
+      if (res.status !== 401 && !data.duplicate) {
         captureAppError({
           source: 'admin',
           action: `Admin Action (${params.action})`,
@@ -4055,7 +4075,15 @@ export async function performAdminCloudAction(params: {
       }
       return {
         ok: false,
+        duplicate: Boolean(data.duplicate),
+        alreadyProcessed: Boolean(data.alreadyProcessed),
         serviceRoleConfigured: data.serviceRoleConfigured,
+        previousBalance:
+          typeof data.previousBalance === 'number' ? data.previousBalance : undefined,
+        newBalance:
+          typeof data.newBalance === 'number' ? data.newBalance : undefined,
+        actualAdded:
+          typeof data.actualAdded === 'number' ? data.actualAdded : undefined,
         error: errMsg,
       };
     }
@@ -4077,6 +4105,8 @@ export async function performAdminCloudAction(params: {
     return {
       ok: true,
       duplicate: Boolean(data.duplicate),
+      alreadyProcessed: Boolean(data.alreadyProcessed),
+      message: data.message,
       adjustmentId: data.adjustmentId,
       recharge: isRecharge && row ? mapRechargeRowToRecord(row as unknown as DbRechargeRow) : undefined,
       order: isOrder && row ? mapOrderRowToRecord(row as unknown as DbOrderRow) : undefined,
@@ -4190,6 +4220,7 @@ export async function applyCustomerReferralCode(
   rawCode: string,
 ): Promise<{
   ok: boolean;
+  duplicate?: boolean;
   referral?: ReferralRecord;
   referralCode?: string;
   referredBy?: string;
@@ -4221,6 +4252,7 @@ export async function applyCustomerReferralCode(
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      duplicate?: boolean;
       referral?: ReferralRecord;
       referralCode?: string;
       referredBy?: string;
@@ -4229,6 +4261,7 @@ export async function applyCustomerReferralCode(
     if (!res.ok || !data.ok) {
       return {
         ok: false,
+        duplicate: Boolean(data.duplicate || res.status === 409),
         error: data.error || `Referral apply failed (HTTP ${res.status})`,
       };
     }

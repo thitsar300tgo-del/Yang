@@ -49,8 +49,9 @@ import {
 import {
   buildTelHref,
   buildViberHref,
+  isTelegramChannel,
+  resolveChannelHref,
   resolveSupportContact,
-  sanitizeExternalUrl,
 } from '../utils/supportContact';
 import { getVipColorPreset, type CustomerVipSummary } from '../utils/vip';
 import { resolveCustomerAvatar } from '../utils/avatars';
@@ -1035,7 +1036,8 @@ export function AccountView({
         )}
 
         {enabledExtraChannels.map((ch) => {
-          const safeHref = sanitizeExternalUrl(ch.url);
+          const safeHref = resolveChannelHref(ch);
+          const isTg = isTelegramChannel(ch);
           if (safeHref) {
             return (
               <a
@@ -1043,11 +1045,17 @@ export function AccountView({
                 href={safeHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--bg-subtle)] transition-colors"
+                className="relative z-10 pointer-events-auto cursor-pointer px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--bg-subtle)] transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#15803d] font-extrabold text-xs flex items-center justify-center shrink-0">
-                    {(ch.label || 'SP').slice(0, 2).toUpperCase()}
+                  <div
+                    className={`w-9 h-9 rounded-xl font-extrabold text-xs flex items-center justify-center shrink-0 ${
+                      isTg
+                        ? 'bg-[#229ED9]/15 text-[#229ED9]'
+                        : 'bg-emerald-50 text-[#15803d]'
+                    }`}
+                  >
+                    {isTg ? 'TG' : (ch.label || 'SP').slice(0, 2).toUpperCase()}
                   </div>
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[var(--ink-main)] truncate">

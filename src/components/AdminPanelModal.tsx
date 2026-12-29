@@ -128,7 +128,7 @@ import {
   getStoreThemeOption,
   normalizeStoreThemeHex,
 } from '../utils/storeTheme';
-import { resolveSupportContact, sanitizeExternalUrl } from '../utils/supportContact';
+import { resolveChannelHref, resolveSupportContact, sanitizeExternalUrl } from '../utils/supportContact';
 import {
   PRESET_SECTION_HEADINGS,
   collectGameSectionHeadings,
@@ -1691,7 +1691,10 @@ export function AdminPanelModal({
         return;
       }
       if (res.duplicate) {
-        onNotify('ဤ adjustment ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည် (Duplicate blocked)။', 'info');
+        onNotify(
+          `Duplicate blocked: adjustment ID (${res.adjustmentId || adjustmentId}) ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည်။`,
+          'info',
+        );
         return;
       }
       const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
@@ -1736,7 +1739,10 @@ export function AdminPanelModal({
       }
       if (res.duplicate) {
         setAddModalTarget(null);
-        onNotify('ဤ adjustment ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည် (Duplicate blocked)။', 'info');
+        onNotify(
+          `Duplicate blocked: adjustment ID (${res.adjustmentId || adjustmentId}) ကို ထည့်သွင်းပြီးသား ဖြစ်ပါသည်။`,
+          'info',
+        );
         return;
       }
       const prevBal = typeof res.previousBalance === 'number' ? res.previousBalance : 0;
@@ -2018,6 +2024,11 @@ export function AdminPanelModal({
       return;
     }
 
+    const normalizedExtraChannels = extraChannels.map((ch) => ({
+      ...ch,
+      url: resolveChannelHref(ch) || ch.url,
+    }));
+    setExtraChannels(normalizedExtraChannels);
     onUpdateShopSettings({
       supportContact: {
         phone: cleanPhone || SHOP_CONTACT.phone,
@@ -2028,7 +2039,7 @@ export function AdminPanelModal({
         facebookUrl: safeFbUrl || SHOP_CONTACT.facebookUrl,
         facebookEnabled: supportFbEnabled,
         hours: supportHoursInput.trim() || SHOP_CONTACT.hours,
-        extraChannels,
+        extraChannels: normalizedExtraChannels,
       },
     });
     onNotify(
@@ -2046,9 +2057,15 @@ export function AdminPanelModal({
       return;
     }
     if (rawUrl && !sanitizeExternalUrl(rawUrl)) {
-      onNotify('URL Link ပုံစံ မမှန်ကန်ပါ (https://... ဖြင့်ထည့်ပါ)။', 'warn');
+      onNotify('URL Link ပုံစံ မမှန်ကန်ပါ (https://t.me/... သို့မဟုတ် https://... ဖြင့်ထည့်ပါ)။', 'warn');
       return;
     }
+
+    const resolvedUrl = resolveChannelHref({
+      label,
+      value,
+      url: rawUrl || undefined,
+    });
 
     const nextChannels: CustomSupportChannel[] = [
       ...extraChannels,
@@ -2056,7 +2073,7 @@ export function AdminPanelModal({
         id: `sup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         label,
         value,
-        url: rawUrl ? sanitizeExternalUrl(rawUrl) : undefined,
+        url: resolvedUrl,
         enabled: true,
       },
     ];

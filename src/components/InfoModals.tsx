@@ -19,8 +19,9 @@ import { resolveNewsEvents } from '../utils/newsAndBanner';
 import {
   buildTelHref,
   buildViberHref,
+  isTelegramChannel,
+  resolveChannelHref,
   resolveSupportContact,
-  sanitizeExternalUrl,
 } from '../utils/supportContact';
 
 function ModalFrame({
@@ -40,7 +41,7 @@ function ModalFrame({
       aria-modal="true"
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-[2px] p-0 sm:p-4"
     >
-      <div className="w-full max-w-[430px] sm:max-w-lg bg-[var(--bg-page)] rounded-t-3xl sm:rounded-2xl border border-[var(--border-strong)] shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
+      <div className="relative z-10 pointer-events-auto w-full max-w-[430px] sm:max-w-lg bg-[var(--bg-page)] rounded-t-3xl sm:rounded-2xl border border-[var(--border-strong)] shadow-2xl overflow-hidden max-h-[88vh] flex flex-col">
         <div className="sm:hidden w-10 h-1.5 bg-[var(--border-strong)] rounded-full mx-auto mt-2.5" />
         <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-soft)] bg-[var(--bg-surface)]">
           <div className="min-w-0">
@@ -218,7 +219,8 @@ export function SupportModal({
         )}
 
         {enabledExtraChannels.map((ch) => {
-          const safeHref = sanitizeExternalUrl(ch.url);
+          const safeHref = resolveChannelHref(ch);
+          const isTg = isTelegramChannel(ch);
           if (safeHref) {
             return (
               <a
@@ -226,11 +228,17 @@ export function SupportModal({
                 href={safeHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 flex items-center justify-between hover:bg-[var(--bg-subtle)]"
+                className="relative z-10 pointer-events-auto cursor-pointer bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-xl p-3 flex items-center justify-between hover:bg-[var(--bg-subtle)] transition-colors"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-5 h-5 rounded bg-emerald-50 text-[#15803d] text-[10px] font-extrabold flex items-center justify-center shrink-0">
-                    {(ch.label || 'SP').slice(0, 2).toUpperCase()}
+                  <span
+                    className={`w-5 h-5 rounded text-[10px] font-extrabold flex items-center justify-center shrink-0 ${
+                      isTg
+                        ? 'bg-[#229ED9]/15 text-[#229ED9]'
+                        : 'bg-emerald-50 text-[#15803d]'
+                    }`}
+                  >
+                    {isTg ? 'TG' : (ch.label || 'SP').slice(0, 2).toUpperCase()}
                   </span>
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[var(--ink-main)] truncate">
