@@ -301,9 +301,9 @@ export interface MiniGameConfig {
   enabled: boolean;
   ticketCost: number;
   tierThresholds: {
-    bronze: number; // 15 MMK
-    silver: number; // 40 MMK
-    gold: number;   // 99 MMK (hard cap < 100)
+    bronze: number; // >= 1000 pts => 100 MMK
+    silver: number; // >= 5000 pts => 500 MMK
+    gold: number;   // >= 10000 pts => 1000 MMK (hard cap)
   };
   maxPossibleScore: number;
   minDurationMs: number;

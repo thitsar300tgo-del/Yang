@@ -16,38 +16,52 @@ export const MINI_GAME_ORDER: MiniGameId[] = [
 ];
 
 export const TICKET_COST_PER_PLAY = 1;
-export const MAX_GAME_REWARD_MMK = 99;
+export const TICKET_PRICE_MMK = 350;
+export const MAX_GAME_REWARD_MMK = 1000;
 
+/** Universal score thresholds across all 5 mini-games. */
+export const UNIVERSAL_SCORE_THRESHOLDS = {
+  bronze: 1000,
+  silver: 5000,
+  gold: 10000,
+} as const;
+
+/** Single highest tier earned only (never cumulative). Hard max = 1,000 MMK. */
 export const GAME_REWARD_AMOUNTS: Record<GameRewardTier, number> = {
   none: 0,
-  bronze: 15,
-  silver: 40,
-  gold: 99,
+  bronze: 100,
+  silver: 500,
+  gold: 1000,
 };
 
+/** Difficulty ramp breakpoints shared by client engines and help text. */
+export const GAME_DIFFICULTY_RAMP = {
+  extremeAtScore: 2000,
+  brutalAtScore: 5000,
+} as const;
+
+/** Every pack is strictly tickets * TICKET_PRICE_MMK (350 MMK each). */
 export const GAME_TICKET_PACKS: TicketPackConfig[] = [
   {
     id: 'single',
     tickets: 1,
-    priceMmk: 200,
+    priceMmk: 1 * TICKET_PRICE_MMK,
     label: '1 Ticket',
-    subLabel: '200 MMK / play',
+    subLabel: `${TICKET_PRICE_MMK} MMK / play`,
   },
   {
     id: 'pack5',
     tickets: 5,
-    priceMmk: 950,
+    priceMmk: 5 * TICKET_PRICE_MMK,
     label: '5 Tickets',
-    subLabel: '190 MMK / play',
-    savingsMmk: 50,
+    subLabel: `${TICKET_PRICE_MMK} MMK / play`,
   },
   {
     id: 'pack10',
     tickets: 10,
-    priceMmk: 1800,
+    priceMmk: 10 * TICKET_PRICE_MMK,
     label: '10 Tickets',
-    subLabel: '180 MMK / play',
-    savingsMmk: 200,
+    subLabel: `${TICKET_PRICE_MMK} MMK / play`,
   },
 ];
 
@@ -73,95 +87,75 @@ export const DEFAULT_MINI_GAME_CONFIGS: Record<MiniGameId, MiniGameConfig> = {
     id: 'diamondRainCatch',
     name: 'Diamond Rain Catch',
     myanmarName: 'စိန်မိုးဖမ်းပွဲ',
-    subtitle: 'Fast falling diamonds & more bombs',
+    subtitle: 'Catch gems (60s) · Extreme speed after 2,000 pts',
     howToPlay:
-      'Drag the smaller basket or use arrow keys to catch diamonds (38s). Bombs (-25 pts) fall faster & more often.',
-    durationSec: 38,
+      'Drag basket or use arrow keys (60s). Cyan +65, Gold +150, combo bonus from x5. Past 2,000 pts: sharper speed, narrower basket, swaying bombs (-350 / -600).',
+    durationSec: 60,
     enabled: true,
     ticketCost: 1,
-    tierThresholds: {
-      bronze: 160,
-      silver: 310,
-      gold: 480,
-    },
-    maxPossibleScore: 1400,
-    minDurationMs: 6000,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 18000,
+    minDurationMs: 8000,
     accentHex: '#0284c7',
   },
   lanternSkyRunner: {
     id: 'lanternSkyRunner',
     name: 'Lantern Sky Runner',
     myanmarName: 'မီးပုံးကောင်းကင်ပြေးပွဲ',
-    subtitle: 'Faster pace, 2 lives & taller hazards',
+    subtitle: '2 HP endless run · Brutal sky hazards past 2,000 pts',
     howToPlay:
-      'Tap, click, or press Space to jump (double jump supported). Faster rooftops, taller hazards, and only 2 HP!',
+      'Tap or press Space to jump (double jump). Lanterns +120, Gold +260, distance ticks up fast. Past 2,000 pts: extreme pace, taller barriers & sky hazards!',
     durationSec: 0,
     enabled: true,
     ticketCost: 1,
-    tierThresholds: {
-      bronze: 180,
-      silver: 360,
-      gold: 580,
-    },
-    maxPossibleScore: 3500,
-    minDurationMs: 5000,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 22000,
+    minDurationMs: 6000,
     accentHex: '#d97706',
   },
   lethweiComboClash: {
     id: 'lethweiComboClash',
     name: 'Lethwei Combo Clash',
     myanmarName: 'လက်ဝှေ့ ကွန်ဘိုတိုက်ပွဲ',
-    subtitle: 'Tight strike shot clock & 4–7 hit combos',
+    subtitle: 'Strike combos (65s) · Shuffled pads & shot clock past 2,000 pts',
     howToPlay:
-      'Hit the prompted strikes (1-4 / A-S-D-F) before the shot clock expires (38s). Wrong or late strikes lose 12 pts & reset combo.',
-    durationSec: 38,
+      'Hit prompted strikes (1-4 / A-S-D-F) for 65s. Combos boost up to +220/hit. Past 2,000 pts: 5–8 hit chains, sub-1s clock, shuffling pads & -360/-600 penalties!',
+    durationSec: 65,
     enabled: true,
     ticketCost: 1,
-    tierThresholds: {
-      bronze: 180,
-      silver: 340,
-      gold: 520,
-    },
-    maxPossibleScore: 2200,
-    minDurationMs: 6000,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 28000,
+    minDurationMs: 8000,
     accentHex: '#dc2626',
   },
   thingyanSplashBattle: {
     id: 'thingyanSplashBattle',
     name: 'Thingyan Splash Battle',
     myanmarName: 'သင်္ကြန် ရေပက်ပြိုင်ပွဲ',
-    subtitle: 'Smaller fast targets & miss penalties',
+    subtitle: 'Water targets (55s) · Smaller & faster past 2,000 pts',
     howToPlay:
-      'Tap fast-moving SPLASH (+12) & GOLD (+24) bowls (34s). Avoid SKIP decoys (-22) and missed background taps (-5).',
-    durationSec: 34,
+      'Tap SPLASH (+90) & GOLD (+210) bowls (55s) with streak bonuses. Past 2,000 pts: tiny fast targets, up to 48% SKIP decoys (-360/-600) & steeper miss penalties!',
+    durationSec: 55,
     enabled: true,
     ticketCost: 1,
-    tierThresholds: {
-      bronze: 160,
-      silver: 310,
-      gold: 480,
-    },
-    maxPossibleScore: 1600,
-    minDurationMs: 6000,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 18000,
+    minDurationMs: 8000,
     accentHex: '#0891b2',
   },
   heroMemoryMatch: {
     id: 'heroMemoryMatch',
     name: 'Hero Memory Match',
     myanmarName: 'သူရဲကောင်း မှတ်ဉာဏ်ကတ်',
-    subtitle: 'Match all 10 hero pairs in 42s',
+    subtitle: 'Endless stages · Larger grids & card swaps past 2,000 pts',
     howToPlay:
-      'Match all 10 pairs (20 cards) within 42s. Shorter flip previews & steeper move penalties guard Gold (99 MMK).',
-    durationSec: 42,
+      'Clear escalating stages (6→8→10→12 pairs) to earn bonus time & stage points. Past 2,000 pts: quick flashes, bigger boards, penalties & shuffling misses!',
+    durationSec: 55,
     enabled: true,
     ticketCost: 1,
-    tierThresholds: {
-      bronze: 180,
-      silver: 255,
-      gold: 310,
-    },
-    maxPossibleScore: 420,
-    minDurationMs: 6000,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 20000,
+    minDurationMs: 8000,
     accentHex: '#059669',
   },
 };
@@ -203,9 +197,9 @@ export function sanitizeGamesHubSettings(raw?: unknown): GamesHubSettings {
     games[id] = {
       ...base,
       enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : base.enabled,
-      // Keep pricing, ticket cost, and reward tiers strictly locked to exact spec
+      // Keep pricing, ticket cost, and universal reward tiers strictly locked
       ticketCost: 1,
-      tierThresholds: { ...base.tierThresholds },
+      tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
       maxPossibleScore: base.maxPossibleScore,
       minDurationMs: base.minDurationMs,
     };
@@ -219,9 +213,13 @@ export function sanitizeGamesHubSettings(raw?: unknown): GamesHubSettings {
 }
 
 /**
- * Pure, deterministic reward tier evaluator.
+ * Pure, deterministic universal reward tier evaluator.
  * Server ALWAYS runs this independently on clamped score — never trusts client reward.
- * Hard cap is strictly <100 (99 MMK maximum) per play.
+ * Single highest tier only:
+ *   < 1000   => 0 MMK (none)
+ *   >= 1000  => 100 MMK (bronze)
+ *   >= 5000  => 500 MMK (silver)
+ *   >= 10000 => 1000 MMK (gold, hard max)
  */
 export function evaluateGameReward(
   gameId: MiniGameId,
@@ -237,14 +235,17 @@ export function evaluateGameReward(
     : 0;
 
   let tier: GameRewardTier = 'none';
-  if (clampedScore >= config.tierThresholds.gold) {
+  if (clampedScore >= UNIVERSAL_SCORE_THRESHOLDS.gold) {
     tier = 'gold';
-  } else if (clampedScore >= config.tierThresholds.silver) {
+  } else if (clampedScore >= UNIVERSAL_SCORE_THRESHOLDS.silver) {
     tier = 'silver';
-  } else if (clampedScore >= config.tierThresholds.bronze) {
+  } else if (clampedScore >= UNIVERSAL_SCORE_THRESHOLDS.bronze) {
     tier = 'bronze';
   }
 
-  const rewardMmk = Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, GAME_REWARD_AMOUNTS[tier]));
+  const rewardMmk = Math.min(
+    MAX_GAME_REWARD_MMK,
+    Math.max(0, GAME_REWARD_AMOUNTS[tier]),
+  );
   return { clampedScore, tier, rewardMmk };
 }

@@ -209,7 +209,7 @@ export function GamesHubView({
         </div>
       </div>
 
-      {/* Ticket Store (EXACT packs: 1/200, 5/950, 10/1800) */}
+      {/* Ticket Store (EXACT packs: 1/350, 5/1750, 10/3500) */}
       <div
         ref={ticketStoreRef}
         className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-4 space-y-3"

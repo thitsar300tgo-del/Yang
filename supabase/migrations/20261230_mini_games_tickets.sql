@@ -3,15 +3,15 @@
 -- server-authoritative ticket balances, idempotent ticket purchases, and
 -- one-time-claimable play sessions across the 5 new mini-games.
 --
--- Exact Pricing:
---   1 ticket  = 200 MMK
---   5 tickets = 950 MMK
---   10 tickets = 1,800 MMK
--- Exact Per-Play Reward Tiers (Hard Max: 99 MMK, strictly < 100):
---   none   = 0 MMK
---   bronze = 15 MMK
---   silver = 40 MMK
---   gold   = 99 MMK
+-- Exact Pricing (350 MMK / ticket, exact multiples):
+--   1 ticket  = 350 MMK
+--   5 tickets = 1,750 MMK
+--   10 tickets = 3,500 MMK
+-- Exact Universal Per-Play Reward Tiers (Hard Max: 1,000 MMK, single highest tier):
+--   score < 1000  = 0 MMK (none)
+--   score >= 1000 = 100 MMK (bronze)
+--   score >= 5000 = 500 MMK (silver)
+--   score >= 10000 = 1,000 MMK (gold)
 -- Unlimited plays: no daily play cap, no daily reward cap, no per-game cap.
 
 create table if not exists public.user_game_tickets (
@@ -50,7 +50,7 @@ create table if not exists public.game_play_sessions (
   status text not null default 'active' check (status in ('active', 'completed')),
   score integer check (score is null or score >= 0),
   reward_tier text check (reward_tier is null or reward_tier in ('none', 'bronze', 'silver', 'gold')),
-  reward_mmk integer not null default 0 check (reward_mmk >= 0 and reward_mmk <= 99),
+  reward_mmk integer not null default 0 check (reward_mmk >= 0 and reward_mmk <= 1000),
   started_at timestamptz not null default now(),
   completed_at timestamptz,
   created_at timestamptz not null default now()
@@ -112,9 +112,9 @@ declare
 begin
   -- Verify pack pricing strictly inside SQL as well
   if not (
-    (p_pack_id = 'single' and p_tickets_added = 1 and p_cost_mmk = 200) or
-    (p_pack_id = 'pack5' and p_tickets_added = 5 and p_cost_mmk = 950) or
-    (p_pack_id = 'pack10' and p_tickets_added = 10 and p_cost_mmk = 1800)
+    (p_pack_id = 'single' and p_tickets_added = 1 and p_cost_mmk = 350) or
+    (p_pack_id = 'pack5' and p_tickets_added = 5 and p_cost_mmk = 1750) or
+    (p_pack_id = 'pack10' and p_tickets_added = 10 and p_cost_mmk = 3500)
   ) then
     return jsonb_build_object('ok', false, 'error', 'Invalid ticket pack');
   end if;

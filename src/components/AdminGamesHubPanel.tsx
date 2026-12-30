@@ -166,7 +166,7 @@ export function AdminGamesHubPanel({
                   {g.name} — {g.myanmarName}
                 </div>
                 <div className="text-[11px] text-[var(--ink-muted)] font-mono-num">
-                  Bronze {g.tierThresholds.bronze}+ ({GAME_REWARD_AMOUNTS.bronze}) · Silver {g.tierThresholds.silver}+ ({GAME_REWARD_AMOUNTS.silver}) · Gold {g.tierThresholds.gold}+ ({GAME_REWARD_AMOUNTS.gold} MMK)
+                  Bronze {g.tierThresholds.bronze.toLocaleString()}+ ({GAME_REWARD_AMOUNTS.bronze.toLocaleString()}) · Silver {g.tierThresholds.silver.toLocaleString()}+ ({GAME_REWARD_AMOUNTS.silver.toLocaleString()}) · Gold {g.tierThresholds.gold.toLocaleString()}+ ({GAME_REWARD_AMOUNTS.gold.toLocaleString()} MMK)
                 </div>
               </div>
               <button

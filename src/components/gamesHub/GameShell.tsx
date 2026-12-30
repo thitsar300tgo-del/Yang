@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { formatMmk } from '../../data/catalog';
 import type { GameRewardTier, MiniGameConfig } from '../../types/store';
-import { GAME_REWARD_AMOUNTS, MAX_GAME_REWARD_MMK } from '../../utils/gamesHub';
+import { GAME_REWARD_AMOUNTS, MAX_GAME_REWARD_MMK, TICKET_PRICE_MMK } from '../../utils/gamesHub';
 import type { ArcadeGamePhase, ArcadeSessionResult } from './gameTypes';
 
 interface GameShellProps {
@@ -194,32 +194,32 @@ export function GameShell({
                       {GAME_REWARD_AMOUNTS.bronze} MMK
                     </div>
                     <div className="text-[10px] font-mono-num text-white/65">
-                      {config.tierThresholds.bronze}+ pts
+                      {config.tierThresholds.bronze.toLocaleString()}+ pts
                     </div>
                   </div>
                   <div className="rounded-xl bg-slate-400/10 border border-slate-300/30 p-2">
                     <div className="text-[10px] font-bold text-slate-200">SILVER</div>
                     <div className="text-sm font-mono-num font-black text-white">
-                      {GAME_REWARD_AMOUNTS.silver} MMK
+                      {GAME_REWARD_AMOUNTS.silver.toLocaleString()} MMK
                     </div>
                     <div className="text-[10px] font-mono-num text-white/65">
-                      {config.tierThresholds.silver}+ pts
+                      {config.tierThresholds.silver.toLocaleString()}+ pts
                     </div>
                   </div>
                   <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 p-2">
                     <div className="text-[10px] font-bold text-amber-300">GOLD (MAX)</div>
                     <div className="text-sm font-mono-num font-black text-amber-200">
-                      {GAME_REWARD_AMOUNTS.gold} MMK
+                      {GAME_REWARD_AMOUNTS.gold.toLocaleString()} MMK
                     </div>
                     <div className="text-[10px] font-mono-num text-white/65">
-                      {config.tierThresholds.gold}+ pts
+                      {config.tierThresholds.gold.toLocaleString()}+ pts
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between text-[11px] text-white/70 px-1 gap-2 flex-wrap">
-                  <span>Cost: 1 Ticket / Play</span>
-                  <span>Unlimited plays · Max {MAX_GAME_REWARD_MMK} MMK (&lt;100)</span>
+                  <span>Cost: 1 Ticket ({TICKET_PRICE_MMK.toLocaleString()} MMK) / Play</span>
+                  <span>Unlimited plays · Max {MAX_GAME_REWARD_MMK.toLocaleString()} MMK</span>
                 </div>
 
                 {startError && (
@@ -244,7 +244,7 @@ export function GameShell({
                       className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-sm inline-flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
                     >
                       <Ticket className="w-4 h-4" />
-                      <span>Buy Tickets (from 200 MMK)</span>
+                      <span>Buy Tickets (from {TICKET_PRICE_MMK.toLocaleString()} MMK)</span>
                     </button>
                     <p className="text-center text-[11px] text-white/60 leading-relaxed">
                       Opening this screen is free. 1 ticket is used only when you press Play.
