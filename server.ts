@@ -7,14 +7,18 @@ import { handlePlayerLookup } from './api/_lib/playerLookup.js';
 import {
   handleAdminAction,
   handleAdminSnapshot,
+  handleCompleteGameSession,
   handleCustomerHistory,
   handleCustomerPasswordAction,
   handleCustomerReferral,
   handleGameRoundSettle,
+  handleGamesStatus,
   handleHealth,
   handleNotifyOrder,
   handleNotifyRecharge,
+  handlePurchaseGameTickets,
   handleSpinWheelPlay,
+  handleStartGameSession,
   handleTelegramWebhook,
   startTelegramPolling,
   stopTelegramPolling,
@@ -184,6 +188,62 @@ async function bootstrapServer() {
       res.status(result.statusCode).json(result.payload);
     } catch (err) {
       console.error('[server:POST /api/customer/referral] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.get('/api/games/status', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleGamesStatus(authHeader);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:GET /api/games/status] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.post('/api/games/tickets/purchase', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handlePurchaseGameTickets(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/games/tickets/purchase] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.post('/api/games/session/start', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleStartGameSession(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/games/session/start] Unexpected error:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
+  app.post('/api/games/session/complete', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const result = await handleCompleteGameSession(authHeader, req.body);
+      res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      console.error('[server:POST /api/games/session/complete] Unexpected error:', err);
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Internal server error',

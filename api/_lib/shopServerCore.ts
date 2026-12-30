@@ -32,6 +32,24 @@ import {
   normalizeReferralCode,
   sanitizeReferralSettings,
 } from '../../src/utils/referral.js';
+import type {
+  GameRewardTier,
+  GameSessionSummary,
+  MiniGameId,
+  TicketPackId,
+} from '../../src/types/store.js';
+import {
+  DEFAULT_MINI_GAME_CONFIGS,
+  GAME_TICKET_PACKS,
+  GAME_TICKET_PACK_MAP,
+  MAX_GAME_REWARD_MMK,
+  MINI_GAME_ORDER,
+  TICKET_COST_PER_PLAY,
+  evaluateGameReward,
+  isValidMiniGameId,
+  isValidTicketPackId,
+  sanitizeGamesHubSettings,
+} from '../../src/utils/gamesHub.js';
 
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
@@ -246,16 +264,10 @@ const completedAdjustmentIds = new Set<string>();
 const inFlightAdjustmentIds = new Set<string>();
 const inFlightReferralApplyKeys = new Set<string>();
 const inFlightReferralCreditKeys = new Set<string>();
-const settledGameBetRoundIds = new Set<string>();
-const settledGameWinRoundIds = new Set<string>();
-const inFlightGameRoundIds = new Set<string>();
-const ALLOWED_MINI_GAME_IDS = new Set([
-  'golden777',
-  'aviator',
-  'plinko',
-  'mines25',
-  'luckyWheel',
-]);
+const inFlightGamePurchaseIds = new Set<string>();
+const inFlightGameSessionIds = new Set<string>();
+const inFlightGameCompleteIds = new Set<string>();
+const ALLOWED_MINI_GAME_IDS = new Set<string>(MINI_GAME_ORDER);
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const spinPlayLocks = new Set<string>();
 const spinUsageTodayCache = new Map<
@@ -6763,6 +6775,20 @@ export async function handleTelegramWebhook(
 }
 
 export async function handleSpinWheelPlay(
+  _authHeader: string,
+  _rawBody: unknown,
+): Promise<HandlerResult> {
+  return {
+    statusCode: 410,
+    payload: {
+      ok: false,
+      error: 'Old Spin Wheel has been retired. Please play the 5 new games in Games Hub.',
+    },
+  };
+}
+
+// Legacy handler retained below as dead-path unreachable helper is removed cleanly
+async function _deprecatedSpinWheelUnused(
   authHeader: string,
   rawBody: unknown,
 ): Promise<HandlerResult> {
@@ -9870,18 +9896,88 @@ export async function handleCustomerReferral(
   }
 }
 
-export async function handleGameRoundSettle(
-  authHeader: string,
-  rawBody: unknown,
-): Promise<HandlerResult> {
+// ---------------------------------------------------------------------------
+// Server-Authoritative Mini-Games Ticket & Session Arcade API
+// Exact pricing: 1 = 200 MMK, 5 = 950 MMK, 10 = 1,800 MMK
+// Exact reward tiers: 0 / 25 / 50 / 100 MMK (HARD MAX = 100 MMK per play)
+// Unlimited plays: no daily play cap, no daily reward cap, no per-game cap
+// ---------------------------------------------------------------------------
+
+interface FallbackPurchaseRecord {
+  id: string;
+  userId: string;
+  packId: TicketPackId;
+  ticketsAdded: number;
+  costMmk: number;
+  previousWallet: number;
+  newWallet: number;
+  previousTickets: number;
+  newTickets: number;
+  createdAt: string;
+}
+
+interface FallbackGameSessionRecord {
+  id: string;
+  userId: string;
+  gameId: MiniGameId;
+  ticketCost: number;
+  status: 'active' | 'completed';
+  score: number | null;
+  rewardTier: GameRewardTier | null;
+  rewardMmk: number;
+  startedAt: string;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+interface FallbackArcadeState {
+  tickets: Record<string, number>;
+  purchases: Record<string, FallbackPurchaseRecord>;
+  sessions: Record<string, FallbackGameSessionRecord>;
+}
+
+let arcadeFallbackQueue: Promise<unknown> = Promise.resolve();
+
+function withArcadeFallbackLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = arcadeFallbackQueue.then(fn, fn);
+  arcadeFallbackQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function isMissingArcadeRelationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const code = String(e.code || '').toUpperCase();
+  const msg = `${e.message || ''} ${e.details || ''}`.toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
+  | {
+      ok: true;
+      authUid: string;
+      resolvedUserId: string;
+      resolvedPhone: string;
+      resolvedEmail: string;
+      walletBalance: number;
+    }
+  | { ok: false; statusCode: number; error: string }
+> {
   const bearerMatch = (authHeader || '').match(/^Bearer\s+(.+)$/i);
   if (!bearerMatch) {
     return {
+      ok: false,
       statusCode: 401,
-      payload: {
-        ok: false,
-        error: 'Live Wallet ဖြင့် ကစားရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
-      },
+      error: 'Games Hub တွင် ကစားရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
     };
   }
 
@@ -9889,264 +9985,344 @@ export async function handleGameRoundSettle(
   const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
   if (authErr || !authData?.user) {
     return {
+      ok: false,
       statusCode: 401,
-      payload: {
-        ok: false,
-        error: 'Session သက်တမ်းကုန်ဆုံးနေပါသည်။ အကောင့်ပြန်ဝင်ပေးပါ။',
-      },
+      error: 'Session သက်တမ်းကုန်ဆုံးနေပါသည်။ အကောင့်ပြန်ဝင်ပေးပါ။',
     };
   }
 
   const authUid = authData.user.id;
   const verifiedEmail = (authData.user.email || '').trim().toLowerCase();
-  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
-  const action = (normalizeTextField(body.action, 20) || '').toLowerCase();
-  const roundId = normalizeTextField(body.roundId, 96) || '';
-  const gameId = normalizeTextField(body.gameId, 32) || '';
-  const summary = normalizeTextField(body.summary, 140) || `${gameId} round`;
-  const stakeMmk = Math.round(Number(body.stakeMmk) || 0);
-  const payoutMmk = Math.round(Number(body.payoutMmk) || 0);
 
-  if (action !== 'reserve' && action !== 'settle' && action !== 'refund') {
-    return { statusCode: 400, payload: { ok: false, error: 'Invalid game settlement action' } };
-  }
-  if (!roundId || !/^[a-zA-Z0-9_-]{6,96}$/.test(roundId)) {
-    return { statusCode: 400, payload: { ok: false, error: 'Invalid roundId' } };
-  }
-  if (!ALLOWED_MINI_GAME_IDS.has(gameId)) {
-    return { statusCode: 400, payload: { ok: false, error: 'Unsupported game ID' } };
-  }
-  if (!Number.isFinite(stakeMmk) || stakeMmk <= 0 || stakeMmk > 10_000_000) {
-    return { statusCode: 400, payload: { ok: false, error: 'Invalid stake amount' } };
-  }
+  const profileRes = await supabaseAdmin
+    .from('user_profiles')
+    .select('user_id, phone, email')
+    .eq('id', authUid)
+    .maybeSingle();
+  const profileRow = (profileRes.data || null) as {
+    user_id?: string | null;
+    phone?: string | null;
+    email?: string | null;
+  } | null;
 
-  const maxAllowedPayout = Math.max(5_000_000, stakeMmk * 250);
-  if (action === 'settle' && (!Number.isFinite(payoutMmk) || payoutMmk < 0 || payoutMmk > maxAllowedPayout)) {
-    return { statusCode: 400, payload: { ok: false, error: 'Invalid payout amount' } };
-  }
+  const resolvedUserId = profileRow?.user_id || authUid;
+  const resolvedPhone = profileRow?.phone ? normalizePhone(profileRow.phone) : '';
+  const resolvedEmail = (profileRow?.email || verifiedEmail || '').trim().toLowerCase();
 
-  const lockKey = `${action}:${roundId}`;
-  if (inFlightGameRoundIds.has(lockKey)) {
-    return {
-      statusCode: 409,
-      payload: { ok: false, error: 'Round is already being processed.' },
-    };
-  }
+  const actLookup = await findCustomerActivityRow({
+    userId: resolvedUserId,
+    userPhone: resolvedPhone,
+    userEmail: resolvedEmail,
+  });
 
-  inFlightGameRoundIds.add(lockKey);
+  const canonicalUserId = actLookup.row?.user_id || resolvedUserId;
+  const walletBalance = actLookup.row
+    ? Math.max(0, Math.round(Number(actLookup.row.wallet_balance) || 0))
+    : 0;
+
+  return {
+    ok: true,
+    authUid,
+    resolvedUserId: canonicalUserId,
+    resolvedPhone,
+    resolvedEmail,
+    walletBalance,
+  };
+}
+
+async function readShopGamesHubSettingsFromDb() {
   try {
-    const profileRes = await supabaseAdmin
-      .from('user_profiles')
-      .select('user_id, phone, email')
-      .eq('id', authUid)
+    const { data } = await supabaseAdmin
+      .from('shop_settings')
+      .select('support_contact')
+      .eq('id', 'default')
       .maybeSingle();
-    const profileRow = (profileRes.data || null) as {
-      user_id?: string | null;
-      phone?: string | null;
-      email?: string | null;
-    } | null;
-    const resolvedUserId = profileRow?.user_id || authUid;
-    const resolvedPhone = profileRow?.phone ? normalizePhone(profileRow.phone) : '';
-    const resolvedEmail = (profileRow?.email || verifiedEmail || '').trim().toLowerCase();
+    const sc =
+      data?.support_contact && typeof data.support_contact === 'object'
+        ? (data.support_contact as Record<string, unknown>)
+        : {};
+    return sanitizeGamesHubSettings(sc.gamesHubFallback);
+  } catch {
+    return sanitizeGamesHubSettings();
+  }
+}
 
-    const actLookup = await findCustomerActivityRow({
-      userId: resolvedUserId,
-      userPhone: resolvedPhone,
-      userEmail: resolvedEmail,
-    });
-    const currentBal = actLookup.row
-      ? Math.max(0, Math.round(Number(actLookup.row.wallet_balance) || 0))
-      : 0;
+async function readFallbackArcadeState(): Promise<{
+  supportContact: Record<string, unknown>;
+  state: FallbackArcadeState;
+}> {
+  const { data, error } = await supabaseAdmin
+    .from('shop_settings')
+    .select('support_contact')
+    .eq('id', 'default')
+    .maybeSingle();
+  if (error) {
+    throw new Error(error.message || 'Could not load server arcade state');
+  }
+  const supportContact =
+    data?.support_contact && typeof data.support_contact === 'object'
+      ? { ...(data.support_contact as Record<string, unknown>) }
+      : {};
+  const raw =
+    supportContact.arcadeStateFallback &&
+    typeof supportContact.arcadeStateFallback === 'object'
+      ? (supportContact.arcadeStateFallback as Partial<FallbackArcadeState>)
+      : {};
+  return {
+    supportContact,
+    state: {
+      tickets: raw.tickets && typeof raw.tickets === 'object' ? { ...raw.tickets } : {},
+      purchases: raw.purchases && typeof raw.purchases === 'object' ? { ...raw.purchases } : {},
+      sessions: raw.sessions && typeof raw.sessions === 'object' ? { ...raw.sessions } : {},
+    },
+  };
+}
 
-    const historyId =
-      action === 'reserve'
-        ? `wh-game-bet-${roundId}`
-        : action === 'refund'
-          ? `wh-game-ref-${roundId}`
-          : `wh-game-win-${roundId}`;
+async function writeFallbackArcadeState(
+  supportContact: Record<string, unknown>,
+  state: FallbackArcadeState,
+): Promise<void> {
+  // Keep recent 150 sessions and 150 purchases per server fallback snapshot to prevent bloat
+  const sessionEntries = Object.entries(state.sessions)
+    .sort((a, b) => (b[1].createdAt || '').localeCompare(a[1].createdAt || ''))
+    .slice(0, 200);
+  const purchaseEntries = Object.entries(state.purchases)
+    .sort((a, b) => (b[1].createdAt || '').localeCompare(a[1].createdAt || ''))
+    .slice(0, 200);
 
-    // Idempotency check in memory + persistent wallet_history table
-    const memSet = action === 'reserve' ? settledGameBetRoundIds : settledGameWinRoundIds;
-    if (action !== 'refund' && memSet.has(roundId)) {
+  const trimmedState: FallbackArcadeState = {
+    tickets: state.tickets,
+    purchases: Object.fromEntries(purchaseEntries),
+    sessions: Object.fromEntries(sessionEntries),
+  };
+
+  const nextSupport = {
+    ...supportContact,
+    arcadeStateFallback: trimmedState,
+  };
+
+  const { error } = await supabaseAdmin
+    .from('shop_settings')
+    .update({ support_contact: nextSupport })
+    .eq('id', 'default');
+  if (error) {
+    throw new Error(error.message || 'Could not persist server arcade state');
+  }
+}
+
+function mapSessionRow(row: {
+  id: string;
+  game_id: string;
+  status: string;
+  score: number | null;
+  reward_tier: string | null;
+  reward_mmk: number;
+  started_at: string;
+  completed_at: string | null;
+}): GameSessionSummary {
+  return {
+    id: row.id,
+    gameId: row.game_id as MiniGameId,
+    status: row.status === 'completed' ? 'completed' : 'active',
+    score: row.score === null || row.score === undefined ? null : Number(row.score),
+    rewardTier: (row.reward_tier as GameRewardTier | null) || null,
+    rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Math.round(Number(row.reward_mmk) || 0))),
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+  };
+}
+
+async function getTicketBalanceForUser(userId: string): Promise<{
+  ticketBalance: number;
+  schemaNeedsMigration: boolean;
+}> {
+  const { data, error } = await supabaseAdmin
+    .from('user_game_tickets')
+    .select('ticket_balance')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingArcadeRelationError(error)) {
+      const { state } = await readFallbackArcadeState();
       return {
-        statusCode: 200,
-        payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
+        ticketBalance: Math.max(0, Math.floor(Number(state.tickets[userId]) || 0)),
+        schemaNeedsMigration: true,
       };
     }
+    throw new Error(error.message || 'Could not read ticket balance');
+  }
 
-    try {
-      const { data: existingWh } = await supabaseAdmin
-        .from('wallet_history')
-        .select('id')
-        .eq('id', historyId)
-        .maybeSingle();
-      if (existingWh) {
-        if (action !== 'refund') memSet.add(roundId);
+  return {
+    ticketBalance: Math.max(0, Math.floor(Number(data?.ticket_balance) || 0)),
+    schemaNeedsMigration: false,
+  };
+}
+
+async function adjustUserTicketBalanceAtomic(
+  userId: string,
+  delta: number,
+): Promise<{
+  ok: true;
+  previousTickets: number;
+  newTickets: number;
+  schemaNeedsMigration: false;
+} | {
+  ok: false;
+  error: string;
+  ticketBalance: number;
+  schemaNeedsMigration?: boolean;
+}> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const readRes = await supabaseAdmin
+      .from('user_game_tickets')
+      .select('ticket_balance')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (readRes.error) {
+      if (isMissingArcadeRelationError(readRes.error)) {
         return {
-          statusCode: 200,
-          payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
-        };
-      }
-    } catch {
-      // Non-fatal if wallet_history table is not migrated yet
-    }
-
-    if (action === 'reserve') {
-      if (currentBal < stakeMmk) {
-        return {
-          statusCode: 400,
-          payload: {
-            ok: false,
-            walletBalance: currentBal,
-            error: 'MMK Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။',
-          },
-        };
-      }
-      const res = await adjustUserWalletOnServer({
-        userId: resolvedUserId,
-        userPhone: resolvedPhone,
-        userEmail: resolvedEmail,
-        deltaMmk: -stakeMmk,
-      });
-      if (!res.ok) {
-        return {
-          statusCode: 400,
-          payload: {
-            ok: false,
-            walletBalance: currentBal,
-            error: res.error || 'Could not reserve game stake.',
-          },
-        };
-      }
-      settledGameBetRoundIds.add(roundId);
-      try {
-        await supabaseAdmin.from('wallet_history').insert({
-          id: historyId,
-          user_id: res.matchedRow?.user_id || resolvedUserId,
-          amount_mmk: -stakeMmk,
-          entry_type: 'game_bet',
-          description: summary,
-          reference_id: roundId,
-          created_at: new Date().toISOString(),
-        });
-      } catch {
-        // Non-fatal if wallet_history table is not migrated yet
-      }
-      return {
-        statusCode: 200,
-        payload: {
-          ok: true,
-          roundId,
-          walletBalance: res.newBalance ?? Math.max(0, currentBal - stakeMmk),
-        },
-      };
-    }
-
-    if (action === 'refund') {
-      if (!settledGameBetRoundIds.has(roundId) || settledGameWinRoundIds.has(roundId)) {
-        return {
-          statusCode: 200,
-          payload: { ok: true, duplicate: true, roundId, walletBalance: currentBal },
-        };
-      }
-      const res = await adjustUserWalletOnServer({
-        userId: resolvedUserId,
-        userPhone: resolvedPhone,
-        userEmail: resolvedEmail,
-        deltaMmk: stakeMmk,
-      });
-      if (!res.ok) {
-        return { statusCode: 400, payload: { ok: false, error: res.error || 'Refund failed.' } };
-      }
-      settledGameWinRoundIds.add(roundId);
-      try {
-        await supabaseAdmin.from('wallet_history').insert({
-          id: historyId,
-          user_id: res.matchedRow?.user_id || resolvedUserId,
-          amount_mmk: stakeMmk,
-          entry_type: 'game_refund',
-          description: `Refund: ${summary}`,
-          reference_id: roundId,
-          created_at: new Date().toISOString(),
-        });
-      } catch {
-        // Non-fatal
-      }
-      return {
-        statusCode: 200,
-        payload: { ok: true, roundId, walletBalance: res.newBalance ?? currentBal },
-      };
-    }
-
-    // settle
-    if (payoutMmk === 0) {
-      settledGameWinRoundIds.add(roundId);
-      return {
-        statusCode: 200,
-        payload: { ok: true, roundId, walletBalance: currentBal },
-      };
-    }
-
-    // Ensure this roundId has a matching reserved bet before crediting any payout
-    let hasReservedBet = settledGameBetRoundIds.has(roundId);
-    if (!hasReservedBet) {
-      try {
-        const { data: betRow } = await supabaseAdmin
-          .from('wallet_history')
-          .select('id')
-          .eq('id', `wh-game-bet-${roundId}`)
-          .maybeSingle();
-        if (betRow) {
-          hasReservedBet = true;
-          settledGameBetRoundIds.add(roundId);
-        }
-      } catch {
-        // Ignore if wallet_history table not migrated
-      }
-    }
-    if (!hasReservedBet) {
-      return {
-        statusCode: 400,
-        payload: {
           ok: false,
-          walletBalance: currentBal,
-          error: 'No reserved bet found for this roundId.',
-        },
+          error: 'SCHEMA_MISSING',
+          ticketBalance: 0,
+          schemaNeedsMigration: true,
+        };
+      }
+      return {
+        ok: false,
+        error: readRes.error.message || 'Could not load ticket balance',
+        ticketBalance: 0,
       };
     }
 
-    const res = await adjustUserWalletOnServer({
-      userId: resolvedUserId,
-      userPhone: resolvedPhone,
-      userEmail: resolvedEmail,
-      deltaMmk: payoutMmk,
-    });
-    if (!res.ok) {
+    if (!readRes.data) {
+      if (delta < 0) {
+        return {
+          ok: false,
+          error: 'Ticket လက်ကျန် မရှိသေးပါ။ Ticket အရင်ဝယ်ယူပေးပါ။',
+          ticketBalance: 0,
+        };
+      }
+      const insertRes = await supabaseAdmin
+        .from('user_game_tickets')
+        .insert({
+          user_id: userId,
+          ticket_balance: delta,
+          updated_at: new Date().toISOString(),
+        })
+        .select('ticket_balance')
+        .maybeSingle();
+
+      if (!insertRes.error && insertRes.data) {
+        return {
+          ok: true,
+          previousTickets: 0,
+          newTickets: Math.max(0, Math.floor(Number(insertRes.data.ticket_balance) || delta)),
+          schemaNeedsMigration: false,
+        };
+      }
+      // Race on initial insert — retry loop
+      continue;
+    }
+
+    const prev = Math.max(0, Math.floor(Number(readRes.data.ticket_balance) || 0));
+    const next = prev + delta;
+    if (next < 0) {
       return {
-        statusCode: 400,
-        payload: { ok: false, walletBalance: currentBal, error: res.error || 'Settlement failed.' },
+        ok: false,
+        error: 'Ticket လက်ကျန် မလုံလောက်ပါ။ Ticket အရင်ဝယ်ယူပေးပါ။',
+        ticketBalance: prev,
       };
     }
-    settledGameWinRoundIds.add(roundId);
-    try {
-      await supabaseAdmin.from('wallet_history').insert({
-        id: historyId,
-        user_id: res.matchedRow?.user_id || resolvedUserId,
-        amount_mmk: payoutMmk,
-        entry_type: 'game_payout',
-        description: summary,
-        reference_id: roundId,
-        created_at: new Date().toISOString(),
-      });
-    } catch {
-      // Non-fatal if wallet_history table is not migrated yet
+
+    const updRes = await supabaseAdmin
+      .from('user_game_tickets')
+      .update({
+        ticket_balance: next,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('user_id', userId)
+      .eq('ticket_balance', prev)
+      .select('ticket_balance')
+      .maybeSingle();
+
+    if (updRes.error) {
+      return {
+        ok: false,
+        error: updRes.error.message || 'Ticket update failed',
+        ticketBalance: prev,
+      };
     }
+
+    if (updRes.data) {
+      return {
+        ok: true,
+        previousTickets: prev,
+        newTickets: Math.max(0, Math.floor(Number(updRes.data.ticket_balance) || next)),
+        schemaNeedsMigration: false,
+      };
+    }
+    // CAS conflict — retry
+  }
+
+  return {
+    ok: false,
+    error: 'Concurrent ticket update conflict. Please try again.',
+    ticketBalance: 0,
+  };
+}
+
+export async function handleGamesStatus(authHeader: string): Promise<HandlerResult> {
+  try {
+    const auth = await resolveAuthenticatedArcadeUser(authHeader);
+    if (!auth.ok) {
+      return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
+    }
+
+    const ticketInfo = await getTicketBalanceForUser(auth.resolvedUserId);
+    const gamesSettings = await readShopGamesHubSettingsFromDb();
+    let recentSessions: GameSessionSummary[] = [];
+
+    if (ticketInfo.schemaNeedsMigration) {
+      const { state } = await readFallbackArcadeState();
+      recentSessions = Object.values(state.sessions)
+        .filter((s) => s.userId === auth.resolvedUserId)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        .slice(0, 20)
+        .map((s) => ({
+          id: s.id,
+          gameId: s.gameId,
+          status: s.status,
+          score: s.score,
+          rewardTier: s.rewardTier,
+          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, s.rewardMmk || 0)),
+          startedAt: s.startedAt,
+          completedAt: s.completedAt,
+        }));
+    } else {
+      const { data: sessionRows } = await supabaseAdmin
+        .from('game_play_sessions')
+        .select('id, game_id, status, score, reward_tier, reward_mmk, started_at, completed_at')
+        .eq('user_id', auth.resolvedUserId)
+        .order('created_at', { ascending: false })
+        .limit(20);
+      recentSessions = (sessionRows || []).map((r) => mapSessionRow(r));
+    }
+
     return {
       statusCode: 200,
       payload: {
         ok: true,
-        roundId,
-        walletBalance: res.newBalance ?? currentBal + payoutMmk,
+        walletBalance: auth.walletBalance,
+        ticketBalance: ticketInfo.ticketBalance,
+        ticketPacks: GAME_TICKET_PACKS,
+        games: gamesSettings.games,
+        globalEnabled: gamesSettings.globalEnabled,
+        recentSessions,
+        schemaNeedsMigration: ticketInfo.schemaNeedsMigration,
+        unlimitedPlays: true,
+        maxRewardMmk: MAX_GAME_REWARD_MMK,
       },
     };
   } catch (err) {
@@ -10154,12 +10330,842 @@ export async function handleGameRoundSettle(
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Game settlement error',
+        error: err instanceof Error ? err.message : 'Failed to load games status',
+      },
+    };
+  }
+}
+
+export async function handlePurchaseGameTickets(
+  authHeader: string,
+  rawBody: unknown,
+): Promise<HandlerResult> {
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const packIdRaw = normalizeTextField(body.packId, 24) || '';
+  const requestId = normalizeTextField(body.requestId, 96) || '';
+
+  if (!isValidTicketPackId(packIdRaw)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: 'Invalid ticket pack selected.' },
+    };
+  }
+  if (!requestId || !/^[a-zA-Z0-9_-]{8,96}$/.test(requestId)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: 'Invalid purchase requestId.' },
+    };
+  }
+
+  // Server-authoritative pack lookup — NEVER trust client price or ticket count
+  const pack = GAME_TICKET_PACK_MAP[packIdRaw];
+
+  if (inFlightGamePurchaseIds.has(requestId)) {
+    return {
+      statusCode: 409,
+      payload: { ok: false, error: 'Purchase is already being processed. Please wait.' },
+    };
+  }
+
+  inFlightGamePurchaseIds.add(requestId);
+  try {
+    const auth = await resolveAuthenticatedArcadeUser(authHeader);
+    if (!auth.ok) {
+      return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
+    }
+
+    // Check dedicated table idempotency first
+    const existingRes = await supabaseAdmin
+      .from('game_ticket_purchases')
+      .select('id, user_id, pack_id, tickets_added, cost_mmk, new_wallet, new_tickets')
+      .eq('id', requestId)
+      .maybeSingle();
+
+    const useFallback = Boolean(existingRes.error && isMissingArcadeRelationError(existingRes.error));
+
+    if (!useFallback && existingRes.error) {
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: existingRes.error.message || 'Could not verify purchase.' },
+      };
+    }
+
+    if (!useFallback && existingRes.data) {
+      if (existingRes.data.user_id !== auth.resolvedUserId) {
+        return {
+          statusCode: 409,
+          payload: { ok: false, error: 'Duplicate purchase ID.' },
+        };
+      }
+      const latestTickets = await getTicketBalanceForUser(auth.resolvedUserId);
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          requestId,
+          packId: existingRes.data.pack_id,
+          ticketsAdded: Number(existingRes.data.tickets_added),
+          costMmk: Number(existingRes.data.cost_mmk),
+          walletBalance: auth.walletBalance,
+          ticketBalance: latestTickets.ticketBalance,
+        },
+      };
+    }
+
+    if (useFallback) {
+      return await withArcadeFallbackLock(async () => {
+        const freshAuth = await resolveAuthenticatedArcadeUser(authHeader);
+        if (!freshAuth.ok) {
+          return { statusCode: freshAuth.statusCode, payload: { ok: false, error: freshAuth.error } };
+        }
+        const { supportContact, state } = await readFallbackArcadeState();
+        const dup = state.purchases[requestId];
+        if (dup) {
+          if (dup.userId !== freshAuth.resolvedUserId) {
+            return { statusCode: 409, payload: { ok: false, error: 'Duplicate purchase ID.' } };
+          }
+          return {
+            statusCode: 200,
+            payload: {
+              ok: true,
+              duplicate: true,
+              requestId,
+              packId: dup.packId,
+              ticketsAdded: dup.ticketsAdded,
+              costMmk: dup.costMmk,
+              walletBalance: freshAuth.walletBalance,
+              ticketBalance: Math.max(0, Math.floor(Number(state.tickets[freshAuth.resolvedUserId]) || 0)),
+              schemaNeedsMigration: true,
+            },
+          };
+        }
+
+        if (freshAuth.walletBalance < pack.priceMmk) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              walletBalance: freshAuth.walletBalance,
+              ticketBalance: Math.max(0, Math.floor(Number(state.tickets[freshAuth.resolvedUserId]) || 0)),
+              error: `MMK Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။ (${pack.priceMmk.toLocaleString()} MMK လိုအပ်သည်)`,
+            },
+          };
+        }
+
+        const walletRes = await adjustUserWalletOnServer({
+          userId: freshAuth.resolvedUserId,
+          userPhone: freshAuth.resolvedPhone,
+          userEmail: freshAuth.resolvedEmail,
+          deltaMmk: -pack.priceMmk,
+        });
+        if (!walletRes.ok) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              walletBalance: freshAuth.walletBalance,
+              error: walletRes.error || 'Wallet deduction failed.',
+            },
+          };
+        }
+
+        const newWallet = walletRes.newBalance ?? Math.max(0, freshAuth.walletBalance - pack.priceMmk);
+        const prevTickets = Math.max(0, Math.floor(Number(state.tickets[freshAuth.resolvedUserId]) || 0));
+        const newTickets = prevTickets + pack.tickets;
+
+        state.tickets[freshAuth.resolvedUserId] = newTickets;
+        state.purchases[requestId] = {
+          id: requestId,
+          userId: freshAuth.resolvedUserId,
+          packId: pack.id,
+          ticketsAdded: pack.tickets,
+          costMmk: pack.priceMmk,
+          previousWallet: freshAuth.walletBalance,
+          newWallet,
+          previousTickets: prevTickets,
+          newTickets,
+          createdAt: new Date().toISOString(),
+        };
+
+        try {
+          await writeFallbackArcadeState(supportContact, state);
+        } catch (writeErr) {
+          // Roll back wallet deduction immediately if ticket persistence failed
+          await adjustUserWalletOnServer({
+            userId: freshAuth.resolvedUserId,
+            userPhone: freshAuth.resolvedPhone,
+            userEmail: freshAuth.resolvedEmail,
+            deltaMmk: pack.priceMmk,
+          });
+          throw writeErr;
+        }
+
+        try {
+          await supabaseAdmin.from('wallet_history').insert({
+            id: `wh-tkt-${requestId}`,
+            user_id: walletRes.matchedRow?.user_id || freshAuth.resolvedUserId,
+            amount_mmk: -pack.priceMmk,
+            entry_type: 'game_ticket_purchase',
+            description: `Arcade Tickets x${pack.tickets}`,
+            reference_id: requestId,
+            created_at: new Date().toISOString(),
+          });
+        } catch {
+          // Non-fatal if wallet_history not migrated
+        }
+
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            requestId,
+            packId: pack.id,
+            ticketsAdded: pack.tickets,
+            costMmk: pack.priceMmk,
+            walletBalance: newWallet,
+            ticketBalance: newTickets,
+            schemaNeedsMigration: true,
+          },
+        };
+      });
+    }
+
+    // Primary dedicated tables path
+    if (auth.walletBalance < pack.priceMmk) {
+      const latestTickets = await getTicketBalanceForUser(auth.resolvedUserId);
+      return {
+        statusCode: 400,
+        payload: {
+          ok: false,
+          walletBalance: auth.walletBalance,
+          ticketBalance: latestTickets.ticketBalance,
+          error: `MMK Wallet လက်ကျန်ငွေ မလုံလောက်ပါ။ (${pack.priceMmk.toLocaleString()} MMK လိုအပ်သည်)`,
+        },
+      };
+    }
+
+    const walletRes = await adjustUserWalletOnServer({
+      userId: auth.resolvedUserId,
+      userPhone: auth.resolvedPhone,
+      userEmail: auth.resolvedEmail,
+      deltaMmk: -pack.priceMmk,
+    });
+    if (!walletRes.ok) {
+      return {
+        statusCode: 400,
+        payload: {
+          ok: false,
+          walletBalance: auth.walletBalance,
+          error: walletRes.error || 'Wallet deduction failed.',
+        },
+      };
+    }
+
+    const newWallet = walletRes.newBalance ?? Math.max(0, auth.walletBalance - pack.priceMmk);
+    const ticketRes = await adjustUserTicketBalanceAtomic(auth.resolvedUserId, pack.tickets);
+    if (!ticketRes.ok) {
+      // Roll back wallet deduction immediately
+      await adjustUserWalletOnServer({
+        userId: auth.resolvedUserId,
+        userPhone: auth.resolvedPhone,
+        userEmail: auth.resolvedEmail,
+        deltaMmk: pack.priceMmk,
+      });
+      return {
+        statusCode: 500,
+        payload: {
+          ok: false,
+          walletBalance: auth.walletBalance,
+          error: ticketRes.error || 'Failed to add game tickets.',
+        },
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    await supabaseAdmin.from('game_ticket_purchases').insert({
+      id: requestId,
+      user_id: auth.resolvedUserId,
+      pack_id: pack.id,
+      tickets_added: pack.tickets,
+      cost_mmk: pack.priceMmk,
+      previous_wallet: auth.walletBalance,
+      new_wallet: newWallet,
+      previous_tickets: ticketRes.previousTickets,
+      new_tickets: ticketRes.newTickets,
+      created_at: nowIso,
+    });
+
+    try {
+      await supabaseAdmin.from('wallet_history').insert({
+        id: `wh-tkt-${requestId}`,
+        user_id: walletRes.matchedRow?.user_id || auth.resolvedUserId,
+        amount_mmk: -pack.priceMmk,
+        entry_type: 'game_ticket_purchase',
+        description: `Arcade Tickets x${pack.tickets}`,
+        reference_id: requestId,
+        created_at: nowIso,
+      });
+    } catch {
+      // Non-fatal if wallet_history not migrated
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        requestId,
+        packId: pack.id,
+        ticketsAdded: pack.tickets,
+        costMmk: pack.priceMmk,
+        walletBalance: newWallet,
+        ticketBalance: ticketRes.newTickets,
+        schemaNeedsMigration: false,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Ticket purchase failed.',
       },
     };
   } finally {
-    inFlightGameRoundIds.delete(lockKey);
+    inFlightGamePurchaseIds.delete(requestId);
   }
 }
+
+export async function handleStartGameSession(
+  authHeader: string,
+  rawBody: unknown,
+): Promise<HandlerResult> {
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const gameIdRaw = normalizeTextField(body.gameId, 40) || '';
+  const requestId = normalizeTextField(body.requestId, 96) || '';
+
+  if (!isValidMiniGameId(gameIdRaw) || !ALLOWED_MINI_GAME_IDS.has(gameIdRaw)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: 'Unsupported game ID.' },
+    };
+  }
+  if (!requestId || !/^[a-zA-Z0-9_-]{8,96}$/.test(requestId)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: 'Invalid session requestId.' },
+    };
+  }
+
+  if (inFlightGameSessionIds.has(requestId)) {
+    return {
+      statusCode: 409,
+      payload: { ok: false, error: 'Starting session. Please wait.' },
+    };
+  }
+
+  inFlightGameSessionIds.add(requestId);
+  try {
+    const auth = await resolveAuthenticatedArcadeUser(authHeader);
+    if (!auth.ok) {
+      return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
+    }
+
+    const gamesSettings = await readShopGamesHubSettingsFromDb();
+    if (!gamesSettings.globalEnabled || !gamesSettings.games[gameIdRaw]?.enabled) {
+      return {
+        statusCode: 403,
+        payload: { ok: false, error: 'This game is currently unavailable.' },
+      };
+    }
+
+    const existingRes = await supabaseAdmin
+      .from('game_play_sessions')
+      .select('id, user_id, game_id, status, started_at')
+      .eq('id', requestId)
+      .maybeSingle();
+
+    const useFallback = Boolean(existingRes.error && isMissingArcadeRelationError(existingRes.error));
+    if (!useFallback && existingRes.error) {
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: existingRes.error.message || 'Could not verify session.' },
+      };
+    }
+
+    if (!useFallback && existingRes.data) {
+      if (existingRes.data.user_id !== auth.resolvedUserId) {
+        return { statusCode: 409, payload: { ok: false, error: 'Duplicate session ID.' } };
+      }
+      const ticketInfo = await getTicketBalanceForUser(auth.resolvedUserId);
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          sessionId: existingRes.data.id,
+          gameId: existingRes.data.game_id,
+          startedAt: existingRes.data.started_at,
+          walletBalance: auth.walletBalance,
+          ticketBalance: ticketInfo.ticketBalance,
+        },
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+
+    if (useFallback) {
+      return await withArcadeFallbackLock(async () => {
+        const { supportContact, state } = await readFallbackArcadeState();
+        const dup = state.sessions[requestId];
+        if (dup) {
+          if (dup.userId !== auth.resolvedUserId) {
+            return { statusCode: 409, payload: { ok: false, error: 'Duplicate session ID.' } };
+          }
+          return {
+            statusCode: 200,
+            payload: {
+              ok: true,
+              duplicate: true,
+              sessionId: dup.id,
+              gameId: dup.gameId,
+              startedAt: dup.startedAt,
+              walletBalance: auth.walletBalance,
+              ticketBalance: Math.max(0, Math.floor(Number(state.tickets[auth.resolvedUserId]) || 0)),
+              schemaNeedsMigration: true,
+            },
+          };
+        }
+
+        const prevTickets = Math.max(0, Math.floor(Number(state.tickets[auth.resolvedUserId]) || 0));
+        if (prevTickets < TICKET_COST_PER_PLAY) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              walletBalance: auth.walletBalance,
+              ticketBalance: prevTickets,
+              error: 'Ticket မရှိသေးပါ။ ကစားရန် Ticket (200 MMK) အရင်ဝယ်ယူပေးပါ။',
+            },
+          };
+        }
+
+        const newTickets = prevTickets - TICKET_COST_PER_PLAY;
+        state.tickets[auth.resolvedUserId] = newTickets;
+        state.sessions[requestId] = {
+          id: requestId,
+          userId: auth.resolvedUserId,
+          gameId: gameIdRaw,
+          ticketCost: TICKET_COST_PER_PLAY,
+          status: 'active',
+          score: null,
+          rewardTier: null,
+          rewardMmk: 0,
+          startedAt: nowIso,
+          completedAt: null,
+          createdAt: nowIso,
+        };
+        await writeFallbackArcadeState(supportContact, state);
+
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            sessionId: requestId,
+            gameId: gameIdRaw,
+            startedAt: nowIso,
+            walletBalance: auth.walletBalance,
+            ticketBalance: newTickets,
+            schemaNeedsMigration: true,
+          },
+        };
+      });
+    }
+
+    // Primary dedicated tables path
+    const decRes = await adjustUserTicketBalanceAtomic(auth.resolvedUserId, -TICKET_COST_PER_PLAY);
+    if (!decRes.ok) {
+      return {
+        statusCode: 400,
+        payload: {
+          ok: false,
+          walletBalance: auth.walletBalance,
+          ticketBalance: decRes.ticketBalance,
+          error: decRes.error || 'Ticket မလုံလောက်ပါ။ Ticket အရင်ဝယ်ယူပေးပါ။',
+        },
+      };
+    }
+
+    const insertSessionRes = await supabaseAdmin.from('game_play_sessions').insert({
+      id: requestId,
+      user_id: auth.resolvedUserId,
+      game_id: gameIdRaw,
+      ticket_cost: TICKET_COST_PER_PLAY,
+      status: 'active',
+      reward_mmk: 0,
+      started_at: nowIso,
+      created_at: nowIso,
+    });
+
+    if (insertSessionRes.error) {
+      // Refund the ticket immediately if session insert failed
+      await adjustUserTicketBalanceAtomic(auth.resolvedUserId, TICKET_COST_PER_PLAY);
+      return {
+        statusCode: 500,
+        payload: {
+          ok: false,
+          walletBalance: auth.walletBalance,
+          ticketBalance: decRes.previousTickets,
+          error: insertSessionRes.error.message || 'Could not start game session.',
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        sessionId: requestId,
+        gameId: gameIdRaw,
+        startedAt: nowIso,
+        walletBalance: auth.walletBalance,
+        ticketBalance: decRes.newTickets,
+        schemaNeedsMigration: false,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to start game session.',
+      },
+    };
+  } finally {
+    inFlightGameSessionIds.delete(requestId);
+  }
+}
+
+export async function handleCompleteGameSession(
+  authHeader: string,
+  rawBody: unknown,
+): Promise<HandlerResult> {
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const sessionId = normalizeTextField(body.sessionId, 96) || '';
+  const rawScore = Number(body.score);
+
+  if (!sessionId || !/^[a-zA-Z0-9_-]{8,96}$/.test(sessionId)) {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid sessionId.' } };
+  }
+  if (!Number.isFinite(rawScore) || rawScore < 0) {
+    return { statusCode: 400, payload: { ok: false, error: 'Invalid score value.' } };
+  }
+
+  if (inFlightGameCompleteIds.has(sessionId)) {
+    return {
+      statusCode: 409,
+      payload: { ok: false, error: 'Claiming reward. Please wait.' },
+    };
+  }
+
+  inFlightGameCompleteIds.add(sessionId);
+  try {
+    const auth = await resolveAuthenticatedArcadeUser(authHeader);
+    if (!auth.ok) {
+      return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
+    }
+
+    const sessionRes = await supabaseAdmin
+      .from('game_play_sessions')
+      .select('id, user_id, game_id, status, score, reward_tier, reward_mmk, started_at, completed_at')
+      .eq('id', sessionId)
+      .maybeSingle();
+
+    const useFallback = Boolean(sessionRes.error && isMissingArcadeRelationError(sessionRes.error));
+    if (!useFallback && sessionRes.error) {
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: sessionRes.error.message || 'Could not load session.' },
+      };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (useFallback) {
+      return await withArcadeFallbackLock(async () => {
+        const freshAuth = await resolveAuthenticatedArcadeUser(authHeader);
+        if (!freshAuth.ok) {
+          return { statusCode: freshAuth.statusCode, payload: { ok: false, error: freshAuth.error } };
+        }
+        const { supportContact, state } = await readFallbackArcadeState();
+        const sess = state.sessions[sessionId];
+        if (!sess) {
+          return { statusCode: 404, payload: { ok: false, error: 'Play session not found.' } };
+        }
+        if (sess.userId !== freshAuth.resolvedUserId) {
+          return { statusCode: 403, payload: { ok: false, error: 'Session belongs to another account.' } };
+        }
+        const ticketBalance = Math.max(0, Math.floor(Number(state.tickets[freshAuth.resolvedUserId]) || 0));
+
+        if (sess.status === 'completed') {
+          return {
+            statusCode: 200,
+            payload: {
+              ok: true,
+              duplicate: true,
+              sessionId: sess.id,
+              gameId: sess.gameId,
+              score: sess.score ?? 0,
+              tier: sess.rewardTier ?? 'none',
+              rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, sess.rewardMmk || 0)),
+              walletBalance: freshAuth.walletBalance,
+              ticketBalance,
+              schemaNeedsMigration: true,
+            },
+          };
+        }
+
+        const config = DEFAULT_MINI_GAME_CONFIGS[sess.gameId];
+        const startedMs = Date.parse(sess.startedAt) || nowMs;
+        if (nowMs - startedMs < config.minDurationMs) {
+          return {
+            statusCode: 400,
+            payload: { ok: false, error: 'Game ended too quickly to claim a reward.' },
+          };
+        }
+
+        // Strict server-side score clamping & reward calculation (hard max 100 MMK)
+        const evaluated = evaluateGameReward(sess.gameId, rawScore);
+        const rewardMmk = Math.min(MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
+
+        // Mark completed FIRST before crediting wallet (one-time claim guarantee)
+        sess.status = 'completed';
+        sess.score = evaluated.clampedScore;
+        sess.rewardTier = evaluated.tier;
+        sess.rewardMmk = rewardMmk;
+        sess.completedAt = nowIso;
+        await writeFallbackArcadeState(supportContact, state);
+
+        let newWallet = freshAuth.walletBalance;
+        if (rewardMmk > 0) {
+          const creditRes = await adjustUserWalletOnServer({
+            userId: freshAuth.resolvedUserId,
+            userPhone: freshAuth.resolvedPhone,
+            userEmail: freshAuth.resolvedEmail,
+            deltaMmk: rewardMmk,
+          });
+          if (!creditRes.ok) {
+            // Roll back session status so legitimate user can retry claim
+            sess.status = 'active';
+            sess.completedAt = null;
+            await writeFallbackArcadeState(supportContact, state);
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: creditRes.error || 'Could not credit reward.' },
+            };
+          }
+          newWallet = creditRes.newBalance ?? freshAuth.walletBalance + rewardMmk;
+          try {
+            await supabaseAdmin.from('wallet_history').insert({
+              id: `wh-grw-${sessionId}`,
+              user_id: creditRes.matchedRow?.user_id || freshAuth.resolvedUserId,
+              amount_mmk: rewardMmk,
+              entry_type: 'game_reward',
+              description: `${config.name} (${evaluated.tier.toUpperCase()} · ${evaluated.clampedScore} pts)`,
+              reference_id: sessionId,
+              created_at: nowIso,
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            sessionId: sess.id,
+            gameId: sess.gameId,
+            score: evaluated.clampedScore,
+            tier: evaluated.tier,
+            rewardMmk,
+            walletBalance: newWallet,
+            ticketBalance,
+            schemaNeedsMigration: true,
+          },
+        };
+      });
+    }
+
+    // Primary dedicated tables path
+    const sessRow = sessionRes.data;
+    if (!sessRow) {
+      return { statusCode: 404, payload: { ok: false, error: 'Play session not found.' } };
+    }
+    if (sessRow.user_id !== auth.resolvedUserId) {
+      return { statusCode: 403, payload: { ok: false, error: 'Session belongs to another account.' } };
+    }
+    const ticketInfo = await getTicketBalanceForUser(auth.resolvedUserId);
+
+    if (sessRow.status === 'completed') {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          sessionId: sessRow.id,
+          gameId: sessRow.game_id,
+          score: Number(sessRow.score) || 0,
+          tier: (sessRow.reward_tier as GameRewardTier) || 'none',
+          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Number(sessRow.reward_mmk) || 0)),
+          walletBalance: auth.walletBalance,
+          ticketBalance: ticketInfo.ticketBalance,
+          schemaNeedsMigration: false,
+        },
+      };
+    }
+
+    const gameId = sessRow.game_id as MiniGameId;
+    if (!isValidMiniGameId(gameId)) {
+      return { statusCode: 400, payload: { ok: false, error: 'Invalid session game ID.' } };
+    }
+
+    const config = DEFAULT_MINI_GAME_CONFIGS[gameId];
+    const startedMs = Date.parse(sessRow.started_at) || nowMs;
+    if (nowMs - startedMs < config.minDurationMs) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Game ended too quickly to claim a reward.' },
+      };
+    }
+
+    const evaluated = evaluateGameReward(gameId, rawScore);
+    const rewardMmk = Math.min(MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
+
+    // Atomic CAS mark completed FIRST so concurrent replays can never double-credit
+    const completeRes = await supabaseAdmin
+      .from('game_play_sessions')
+      .update({
+        status: 'completed',
+        score: evaluated.clampedScore,
+        reward_tier: evaluated.tier,
+        reward_mmk: rewardMmk,
+        completed_at: nowIso,
+      })
+      .eq('id', sessionId)
+      .eq('user_id', auth.resolvedUserId)
+      .eq('status', 'active')
+      .select('id, score, reward_tier, reward_mmk')
+      .maybeSingle();
+
+    if (completeRes.error) {
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: completeRes.error.message || 'Could not finalize session.' },
+      };
+    }
+    if (!completeRes.data) {
+      // Another concurrent request already finalized this session
+      const reloadRes = await supabaseAdmin
+        .from('game_play_sessions')
+        .select('id, game_id, score, reward_tier, reward_mmk')
+        .eq('id', sessionId)
+        .maybeSingle();
+      const latestAuth = await resolveAuthenticatedArcadeUser(authHeader);
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          sessionId,
+          gameId,
+          score: Number(reloadRes.data?.score) || evaluated.clampedScore,
+          tier: (reloadRes.data?.reward_tier as GameRewardTier) || evaluated.tier,
+          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Number(reloadRes.data?.reward_mmk) || 0)),
+          walletBalance: latestAuth.ok ? latestAuth.walletBalance : auth.walletBalance,
+          ticketBalance: ticketInfo.ticketBalance,
+          schemaNeedsMigration: false,
+        },
+      };
+    }
+
+    let newWallet = auth.walletBalance;
+    if (rewardMmk > 0) {
+      const creditRes = await adjustUserWalletOnServer({
+        userId: auth.resolvedUserId,
+        userPhone: auth.resolvedPhone,
+        userEmail: auth.resolvedEmail,
+        deltaMmk: rewardMmk,
+      });
+      if (!creditRes.ok) {
+        // Roll back status to active so user can safely retry
+        await supabaseAdmin
+          .from('game_play_sessions')
+          .update({ status: 'active', completed_at: null })
+          .eq('id', sessionId)
+          .eq('user_id', auth.resolvedUserId);
+        return {
+          statusCode: 500,
+          payload: { ok: false, error: creditRes.error || 'Could not credit reward.' },
+        };
+      }
+      newWallet = creditRes.newBalance ?? auth.walletBalance + rewardMmk;
+
+      try {
+        await supabaseAdmin.from('wallet_history').insert({
+          id: `wh-grw-${sessionId}`,
+          user_id: creditRes.matchedRow?.user_id || auth.resolvedUserId,
+          amount_mmk: rewardMmk,
+          entry_type: 'game_reward',
+          description: `${config.name} (${evaluated.tier.toUpperCase()} · ${evaluated.clampedScore} pts)`,
+          reference_id: sessionId,
+          created_at: nowIso,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        sessionId,
+        gameId,
+        score: evaluated.clampedScore,
+        tier: evaluated.tier,
+        rewardMmk,
+        walletBalance: newWallet,
+        ticketBalance: ticketInfo.ticketBalance,
+        schemaNeedsMigration: false,
+      },
+    };
+  } catch (err) {
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Reward claim failed.',
+      },
+    };
+  } finally {
+    inFlightGameCompleteIds.delete(sessionId);
+  }
+}
+
+export async function handleGameRoundSettle(
+  _authHeader: string,
+  _rawBody: unknown,
+): Promise<HandlerResult> {
+  return {
+    statusCode: 410,
+    payload: {
+      ok: false,
+      error: 'Old betting games have been retired. Use /api/games/tickets/purchase and /api/games/session/* endpoints.',
+    },
+  };
+}
+
 
 

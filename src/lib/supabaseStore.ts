@@ -4,9 +4,13 @@ import type {
   CustomerWalletRecord,
   GameInputMode,
   GameItem,
+  GameRewardTier,
+  GameSessionSummary,
   GamesHubSettings,
   MainBannerSettings,
+  MiniGameId,
   NewsEventItem,
+  TicketPackId,
   OrderRecord,
   OrderStatus,
   PaymentAccount,
@@ -4330,34 +4334,78 @@ export async function saveCustomerReferralCodeToCloud(params: {
   }
 }
 
-export async function settleMiniGameRoundOnServer(params: {
-  action: 'reserve' | 'settle' | 'refund';
-  roundId: string;
-  gameId: string;
-  stakeMmk: number;
-  payoutMmk?: number;
-  summary?: string;
-}): Promise<{
+export interface ServerGamesStatusResponse {
   ok: boolean;
-  roundId?: string;
   walletBalance?: number;
-  duplicate?: boolean;
+  ticketBalance?: number;
+  recentSessions?: GameSessionSummary[];
+  schemaNeedsMigration?: boolean;
   error?: string;
-}> {
+}
+
+export async function fetchGamesStatusFromServer(): Promise<ServerGamesStatusResponse> {
   if (!isSupabaseConfigured || !supabase) {
-    return { ok: false, error: 'Supabase is not configured' };
+    return { ok: false, error: 'Server is not configured.' };
   }
   try {
     const { data: sessionData } = await supabase.auth.getSession();
     const token = sessionData?.session?.access_token;
     if (!token) {
-      return {
-        ok: false,
-        error: 'Live Wallet ဖြင့် ကစားရန် အကောင့်ပြန်ဝင်ပေးပါ။',
-      };
+      return { ok: false, error: 'Please sign in to access Games Hub.' };
     }
+    const res = await fetch('/api/games/status', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as ServerGamesStatusResponse;
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || `Failed to load games (${res.status})` };
+    }
+    return {
+      ok: true,
+      walletBalance:
+        typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+          ? Math.max(0, Math.round(data.walletBalance))
+          : undefined,
+      ticketBalance:
+        typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
+          ? Math.max(0, Math.floor(data.ticketBalance))
+          : 0,
+      recentSessions: Array.isArray(data.recentSessions) ? data.recentSessions : [],
+      schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error.' };
+  }
+}
 
-    const res = await fetch('/api/games/settle', {
+export async function purchaseGameTicketsOnServer(params: {
+  packId: TicketPackId;
+  requestId: string;
+}): Promise<{
+  ok: boolean;
+  walletBalance?: number;
+  ticketBalance?: number;
+  ticketsAdded?: number;
+  costMmk?: number;
+  duplicate?: boolean;
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Server is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Please sign in to buy game tickets.' };
+    }
+    const res = await fetch('/api/games/tickets/purchase', {
       method: 'POST',
       cache: 'no-store',
       headers: {
@@ -4366,51 +4414,168 @@ export async function settleMiniGameRoundOnServer(params: {
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        action: params.action,
-        roundId: params.roundId,
-        gameId: params.gameId,
-        stakeMmk: Math.round(params.stakeMmk),
-        payoutMmk:
-          typeof params.payoutMmk === 'number' ? Math.round(params.payoutMmk) : 0,
-        summary: params.summary || `${params.gameId} round`,
+        packId: params.packId,
+        requestId: params.requestId,
       }),
     });
-
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      roundId?: string;
-      walletBalance?: unknown;
-      duplicate?: boolean;
-      error?: string;
-    };
-    const rawBal = data?.walletBalance;
-    const parsedBal =
-      rawBal !== null && rawBal !== undefined && rawBal !== ('' as unknown)
-        ? Number(rawBal)
-        : NaN;
-    const cleanBal = Number.isFinite(parsedBal) ? Math.max(0, Math.round(parsedBal)) : undefined;
-
-    if (!res.ok || !data?.ok) {
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const wb = typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+      ? Math.max(0, Math.round(data.walletBalance))
+      : undefined;
+    const tb = typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
+      ? Math.max(0, Math.floor(data.ticketBalance))
+      : undefined;
+    if (!res.ok || !data.ok) {
       return {
         ok: false,
-        walletBalance: cleanBal,
-        error: data?.error || `Settlement error (${res.status})`,
+        walletBalance: wb,
+        ticketBalance: tb,
+        error: typeof data.error === 'string' ? data.error : `Purchase error (${res.status})`,
       };
     }
-
     return {
       ok: true,
-      roundId: data.roundId || params.roundId,
-      walletBalance: cleanBal,
+      walletBalance: wb,
+      ticketBalance: tb,
+      ticketsAdded: typeof data.ticketsAdded === 'number' ? data.ticketsAdded : undefined,
+      costMmk: typeof data.costMmk === 'number' ? data.costMmk : undefined,
+      duplicate: Boolean(data.duplicate),
+      schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Purchase failed.' };
+  }
+}
+
+export async function startGameSessionOnServer(params: {
+  gameId: MiniGameId;
+  requestId: string;
+}): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  walletBalance?: number;
+  ticketBalance?: number;
+  duplicate?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Server is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Please sign in to play.' };
+    }
+    const res = await fetch('/api/games/session/start', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        gameId: params.gameId,
+        requestId: params.requestId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const wb = typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+      ? Math.max(0, Math.round(data.walletBalance))
+      : undefined;
+    const tb = typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
+      ? Math.max(0, Math.floor(data.ticketBalance))
+      : undefined;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        walletBalance: wb,
+        ticketBalance: tb,
+        error: typeof data.error === 'string' ? data.error : `Could not start (${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      sessionId: typeof data.sessionId === 'string' ? data.sessionId : params.requestId,
+      walletBalance: wb,
+      ticketBalance: tb,
       duplicate: Boolean(data.duplicate),
     };
   } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Game settlement request failed',
-    };
+    return { ok: false, error: err instanceof Error ? err.message : 'Start failed.' };
   }
 }
+
+export async function completeGameSessionOnServer(params: {
+  sessionId: string;
+  score: number;
+}): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  gameId?: MiniGameId;
+  score?: number;
+  tier?: GameRewardTier;
+  rewardMmk?: number;
+  walletBalance?: number;
+  ticketBalance?: number;
+  duplicate?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Server is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Please sign in to claim reward.' };
+    }
+    const res = await fetch('/api/games/session/complete', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sessionId: params.sessionId,
+        score: Math.max(0, Math.round(params.score)),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const wb = typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+      ? Math.max(0, Math.round(data.walletBalance))
+      : undefined;
+    const tb = typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
+      ? Math.max(0, Math.floor(data.ticketBalance))
+      : undefined;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        walletBalance: wb,
+        ticketBalance: tb,
+        error: typeof data.error === 'string' ? data.error : `Claim failed (${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      sessionId: typeof data.sessionId === 'string' ? data.sessionId : params.sessionId,
+      gameId: typeof data.gameId === 'string' ? (data.gameId as MiniGameId) : undefined,
+      score: typeof data.score === 'number' ? data.score : Math.round(params.score),
+      tier: (data.tier as GameRewardTier) || 'none',
+      rewardMmk:
+        typeof data.rewardMmk === 'number' ? Math.min(100, Math.max(0, data.rewardMmk)) : 0,
+      walletBalance: wb,
+      ticketBalance: tb,
+      duplicate: Boolean(data.duplicate),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Claim failed.' };
+  }
+}
+
 
 
 

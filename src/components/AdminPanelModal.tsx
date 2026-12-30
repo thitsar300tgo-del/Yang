@@ -3442,19 +3442,6 @@ export function AdminPanelModal({
 
               <button
                 type="button"
-                onClick={() => setActiveTab('spinwheel')}
-                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                  activeTab === 'spinwheel'
-                    ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] shadow-xs'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
-                }`}
-              >
-                <Disc3 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Spin ({safeSpinSegments.length})</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setActiveTab('payments')}
                 className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                   activeTab === 'payments'

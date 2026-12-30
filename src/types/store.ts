@@ -266,55 +266,52 @@ export interface ShopSettings {
 }
 
 export type MiniGameId =
-  | 'golden777'
-  | 'aviator'
-  | 'plinko'
-  | 'mines25'
-  | 'luckyWheel';
+  | 'diamondRainCatch'
+  | 'lanternSkyRunner'
+  | 'lethweiComboClash'
+  | 'thingyanSplashBattle'
+  | 'heroMemoryMatch';
 
-export interface WheelSegmentConfig {
-  id: string;
+export type TicketPackId = 'single' | 'pack5' | 'pack10';
+export type GameRewardTier = 'none' | 'bronze' | 'silver' | 'gold';
+
+export interface TicketPackConfig {
+  id: TicketPackId;
+  tickets: number;
+  priceMmk: number;
   label: string;
-  mult: number;
-  weight: number;
-  isLoss?: boolean;
-  color?: string;
+  subLabel: string;
+  savingsMmk?: number;
 }
-
-export type SlotJackpotRule = 'random_odds' | 'min_bet_threshold' | 'high_streak';
-export type PlinkoRiskLevel = 'low' | 'medium' | 'high';
 
 export interface MiniGameConfig {
   id: MiniGameId;
   name: string;
   myanmarName: string;
   subtitle: string;
-  image: string;
+  howToPlay: string;
+  durationSec: number;
   enabled: boolean;
-  minBetMmk: number;
-  maxBetMmk: number;
-  poolCostMmk: number;
-  targetProfitPercent: number; // House profit target % (implied RTP = 100 - targetProfitPercent)
-  winBiasPercent: number; // -30 (tighter) to +30 (generous)
-  payoutBonusPercent: number; // 0 to 50 extra bonus on wins
-  doubleUpOddsPercent: number; // 10 to 85 (Golden 777 double-up odds)
-  zeroRiskChancePercent: number; // 5 to 75 (Lucky Wheel 0x chance)
-  multiplierCap: number; // Hard cash-out / multiplier cap
-  jackpotPoolMmk: number; // Live jackpot pool balance
-  jackpotContributionPercent: number; // 0 to 20% of stake added to jackpot pool
-  jackpotTriggerChancePercent: number; // 0 to 10% jackpot trigger probability
-  // Per-game Loss / Bomb / Risk Slot controls
-  minesAllowedCounts?: number[];
-  minesMinCount?: number;
-  minesMaxCount?: number;
-  minesDefaultCount?: number;
-  wheelSegments?: WheelSegmentConfig[];
-  aviatorEarlyCrashPercent?: number;
-  plinkoLowBucketWeightPercent?: number;
-  plinkoDefaultRisk?: PlinkoRiskLevel;
-  slotNoWinWeightPercent?: number;
-  slotJackpotRule?: SlotJackpotRule;
-  slotJackpotMinBetMmk?: number;
+  ticketCost: number;
+  tierThresholds: {
+    bronze: number; // 25 MMK
+    silver: number; // 50 MMK
+    gold: number;   // 100 MMK (hard cap)
+  };
+  maxPossibleScore: number;
+  minDurationMs: number;
+  accentHex: string;
+}
+
+export interface GameSessionSummary {
+  id: string;
+  gameId: MiniGameId;
+  status: 'active' | 'completed';
+  score: number | null;
+  rewardTier: GameRewardTier | null;
+  rewardMmk: number;
+  startedAt: string;
+  completedAt: string | null;
 }
 
 export interface GamesHubSettings {

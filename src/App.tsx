@@ -9,7 +9,6 @@ import { BottomNav } from './components/BottomNav';
 import { HomeView } from './components/HomeView';
 import { DEFAULT_REFERRAL_SETTINGS } from './utils/referral';
 import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
-import { SpinWheelFloatingWidget } from './components/SpinWheelWidget';
 import { GlobalErrorBanner } from './components/ErrorFixHelper';
 import { SeasonalAmbientOverlay } from './components/SeasonalStorefrontLayer';
 import { ToastContainer } from './components/ToastContainer';
@@ -56,9 +55,6 @@ const PurchaseModal = lazy(() =>
 const RechargeView = lazy(() =>
   import('./components/RechargeView').then((m) => ({ default: m.RechargeView })),
 );
-const SpinWheelModal = lazy(() =>
-  import('./components/SpinWheelWidget').then((m) => ({ default: m.SpinWheelModal })),
-);
 const GuideModal = lazy(() =>
   import('./components/InfoModals').then((m) => ({ default: m.GuideModal })),
 );
@@ -103,8 +99,6 @@ export default function App() {
   const [newsModalOpen, setNewsModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [paymentGuideAccount, setPaymentGuideAccount] = useState<PaymentAccount | null>(null);
-  const [spinWheelDismissed, setSpinWheelDismissed] = useState(false);
-  const [spinWheelModalOpen, setSpinWheelModalOpen] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [orderTelegramNotice, setOrderTelegramNotice] = useState<{
@@ -187,13 +181,6 @@ export default function App() {
     return () => window.removeEventListener('hashchange', checkHash);
   }, []);
 
-  useEffect(() => {
-    if (activeTab !== 'home') {
-      setSpinWheelDismissed(false);
-      setSpinWheelModalOpen(false);
-    }
-  }, [activeTab]);
-
   const refreshCloudRef = useRef(store.refreshCloudData);
   const userRef = useRef(store.user);
   refreshCloudRef.current = store.refreshCloudData;
@@ -206,7 +193,6 @@ export default function App() {
     }
     if (tab === 'home') {
       setSelectedGameId(null);
-      setSpinWheelDismissed(false);
     }
     if (tab === 'recharge') {
       setRechargeHistoryOpen(false);
@@ -450,9 +436,13 @@ export default function App() {
               settings={store.shopSettings.gamesHubSettings}
               user={store.user}
               walletBalance={store.walletBalance}
-              onAdjustLiveWallet={store.adjustWalletForMiniGame}
-              onSettleGameRound={store.settleMiniGameRound}
-              onUpdateSettings={(next) => store.updateShopSettings({ gamesHubSettings: next })}
+              ticketBalance={store.ticketBalance}
+              recentSessions={store.gameSessions}
+              isLoadingGames={store.isLoadingGames}
+              onRefreshGames={store.refreshGamesStatus}
+              onBuyTickets={store.purchaseGameTickets}
+              onStartGameSession={store.startGameSession}
+              onCompleteGameSession={store.completeGameSession}
               onRequireLogin={() => setAuthModalOpen(true)}
               onNotify={notify}
             />
@@ -644,39 +634,6 @@ export default function App() {
           />
         )}
       </Suspense>
-
-      {activeTab === 'home' && !selectedGame && !spinWheelDismissed && (
-        <SpinWheelFloatingWidget
-          settings={store.spinWheelSettings}
-          eligibility={store.spinEligibility}
-          onOpen={() => setSpinWheelModalOpen(true)}
-          onDismiss={() => {
-            setSpinWheelDismissed(true);
-            setSpinWheelModalOpen(false);
-          }}
-        />
-      )}
-
-      {spinWheelModalOpen && (
-        <Suspense fallback={null}>
-          <SpinWheelModal
-            isOpen
-            settings={store.spinWheelSettings}
-            user={store.user}
-            walletBalance={store.walletBalance}
-            eligibility={store.spinEligibility}
-            onClose={() => setSpinWheelModalOpen(false)}
-            onRequireLogin={() => setAuthModalOpen(true)}
-            onGoRecharge={() => {
-              setSpinWheelModalOpen(false);
-              handleNavigateTab('recharge');
-            }}
-            onPlaySpin={store.playSpinWheel}
-            onCommitReward={store.commitSpinWheelRewardToWallet}
-            onNotify={notify}
-          />
-        </Suspense>
-      )}
 
       <DailyPWAInstallPrompt
         shopName={store.shopSettings?.shopName}

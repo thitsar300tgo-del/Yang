@@ -21,10 +21,13 @@ import {
   notifyTelegramRecharge,
   performAdminCloudAction,
   playCloudSpinWheel,
+  completeGameSessionOnServer,
+  fetchGamesStatusFromServer,
+  purchaseGameTicketsOnServer,
   removeLocalDirectoryEntry,
   saveCustomerAvatarToCloud,
   saveCustomerReferralCodeToCloud,
-  settleMiniGameRoundOnServer,
+  startGameSessionOnServer,
   syncShopSettingsToCloud,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
@@ -41,13 +44,17 @@ import type {
   GameInputMode,
   GameItem,
   GamePackage,
+  GameRewardTier,
+  GameSessionSummary,
   InboxMessage,
+  MiniGameId,
   OrderRecord,
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
   ReferralRecord,
   ReferralSettings,
+  TicketPackId,
   SavedGameId,
   ServerRegion,
   ShopSettings,
@@ -591,6 +598,10 @@ export function useStoreState() {
     getMyanmarDateKey(),
   );
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [ticketBalance, setTicketBalance] = useState(0);
+  const [gameSessions, setGameSessions] = useState<GameSessionSummary[]>([]);
+  const [isLoadingGames, setIsLoadingGames] = useState(false);
+  const [gamesSchemaNeedsMigration, setGamesSchemaNeedsMigration] = useState(false);
 
   const effectiveBanStatus = useMemo(() => {
     if (!user) return null;
@@ -3190,37 +3201,110 @@ export function useStoreState() {
     [refreshCloudData],
   );
 
-  const settleMiniGameRound = useCallback(
-    async (params: {
-      action: 'reserve' | 'settle' | 'refund';
-      roundId: string;
-      gameId: string;
-      stakeMmk: number;
-      payoutMmk?: number;
-      summary?: string;
-    }): Promise<{ ok: boolean; walletBalance?: number; duplicate?: boolean; error?: string }> => {
-      if (!isSupabaseConfigured) {
-        return { ok: true };
+  const refreshGamesStatus = useCallback(async () => {
+    if (!isSupabaseConfigured || !latestRef.current.user) {
+      setTicketBalance(0);
+      setGameSessions([]);
+      return;
+    }
+    setIsLoadingGames(true);
+    try {
+      const res = await fetchGamesStatusFromServer();
+      if (res.ok) {
+        if (typeof res.walletBalance === 'number') {
+          setWalletBalance(res.walletBalance);
+        }
+        if (typeof res.ticketBalance === 'number') {
+          setTicketBalance(res.ticketBalance);
+        }
+        if (Array.isArray(res.recentSessions)) {
+          setGameSessions(res.recentSessions);
+        }
+        setGamesSchemaNeedsMigration(Boolean(res.schemaNeedsMigration));
       }
-      const res = await settleMiniGameRoundOnServer(params);
+    } finally {
+      setIsLoadingGames(false);
+    }
+  }, []);
+
+  const purchaseGameTickets = useCallback(
+    async (packId: TicketPackId) => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: 'Ticket purchases require server connection.' };
+      }
+      const requestId = `tkt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const res = await purchaseGameTicketsOnServer({ packId, requestId });
       if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
         setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
-      } else if (res.ok && latestRef.current.user) {
-        void refreshCloudData(latestRef.current.user, { silent: true, force: true });
+      }
+      if (typeof res.ticketBalance === 'number' && Number.isFinite(res.ticketBalance)) {
+        setTicketBalance(Math.max(0, Math.floor(res.ticketBalance)));
+      }
+      if (res.schemaNeedsMigration !== undefined) {
+        setGamesSchemaNeedsMigration(Boolean(res.schemaNeedsMigration));
       }
       return res;
     },
-    [refreshCloudData],
+    [],
   );
 
-  const adjustWalletForMiniGame = useCallback((deltaMmk: number, _summary: string) => {
-    // In cloud mode, client-side += balance mutations are strictly disallowed.
-    // All balance changes must go through /api/games/settle with roundId idempotency.
-    if (isSupabaseConfigured) return;
-    const cleanDelta = Math.round(Number(deltaMmk) || 0);
-    if (!cleanDelta) return;
-    setWalletBalance((bal) => Math.max(0, Math.round(bal + cleanDelta)));
+  const startGameSession = useCallback(async (gameId: MiniGameId) => {
+    if (!isSupabaseConfigured) {
+      return { ok: false, error: 'Games require server connection.' };
+    }
+    const requestId = `gs_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const res = await startGameSessionOnServer({ gameId, requestId });
+    if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
+      setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+    }
+    if (typeof res.ticketBalance === 'number' && Number.isFinite(res.ticketBalance)) {
+      setTicketBalance(Math.max(0, Math.floor(res.ticketBalance)));
+    }
+    return res;
   }, []);
+
+  const completeGameSession = useCallback(
+    async (sessionId: string, score: number) => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: 'Games require server connection.' };
+      }
+      const res = await completeGameSessionOnServer({ sessionId, score });
+      if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
+        setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+      }
+      if (typeof res.ticketBalance === 'number' && Number.isFinite(res.ticketBalance)) {
+        setTicketBalance(Math.max(0, Math.floor(res.ticketBalance)));
+      }
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Could not claim reward.' };
+      }
+      const resultObj = {
+        sessionId: res.sessionId || sessionId,
+        gameId: (res.gameId || 'diamondRainCatch') as MiniGameId,
+        score: res.score ?? Math.max(0, Math.round(score)),
+        tier: (res.tier || 'none') as GameRewardTier,
+        rewardMmk: Math.min(100, Math.max(0, res.rewardMmk ?? 0)),
+        walletBalance: res.walletBalance ?? walletBalance,
+        ticketBalance: res.ticketBalance ?? ticketBalance,
+        duplicate: res.duplicate,
+      };
+      setGameSessions((prev) => [
+        {
+          id: resultObj.sessionId,
+          gameId: resultObj.gameId,
+          status: 'completed' as const,
+          score: resultObj.score,
+          rewardTier: resultObj.tier,
+          rewardMmk: resultObj.rewardMmk,
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+        },
+        ...prev.filter((s) => s.id !== resultObj.sessionId),
+      ].slice(0, 20));
+      return { ok: true, result: resultObj };
+    },
+    [ticketBalance, walletBalance],
+  );
 
   const banCustomerAccount = useCallback(
     async (params: {
@@ -4266,9 +4350,14 @@ export function useStoreState() {
     updateSpinWheelSettings,
     resetSpinDailyLimits,
     playSpinWheel,
-    commitSpinWheelRewardToWallet,
-    adjustWalletForMiniGame,
-    settleMiniGameRound,
+    ticketBalance,
+    gameSessions,
+    isLoadingGames,
+    gamesSchemaNeedsMigration,
+    refreshGamesStatus,
+    purchaseGameTickets,
+    startGameSession,
+    completeGameSession,
     verifyAdminPin,
     updateAdminPin,
     updateGame,
