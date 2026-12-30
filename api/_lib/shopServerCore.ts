@@ -11502,10 +11502,78 @@ export async function handleGameRoundSettle(
     statusCode: 410,
     payload: {
       ok: false,
-      error: 'Old betting games have been retired. Use /api/games/tickets/purchase and /api/games/session/* endpoints.',
+      error:
+        'Old betting games have been retired. Use /api/customer/history?action=games-tickets-purchase and games-session-* endpoints.',
     },
   };
 }
 
+export async function handleCustomerHistoryOrGamesDispatch(params: {
+  method: string;
+  authHeader: string;
+  action?: string | null;
+  body?: unknown;
+}): Promise<HandlerResult> {
+  const method = (params.method || 'GET').toUpperCase();
+  const bodyObj =
+    params.body && typeof params.body === 'object' && !Array.isArray(params.body)
+      ? (params.body as Record<string, unknown>)
+      : {};
+  const rawAction =
+    typeof params.action === 'string' && params.action.trim()
+      ? params.action.trim().toLowerCase()
+      : typeof bodyObj.action === 'string' && bodyObj.action.trim()
+        ? bodyObj.action.trim().toLowerCase()
+        : '';
 
+  if (!rawAction || rawAction === 'history') {
+    if (method !== 'GET' && method !== 'POST') {
+      return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+    }
+    return handleCustomerHistory(params.authHeader);
+  }
 
+  switch (rawAction) {
+    case 'games-status':
+      if (method !== 'GET') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleGamesStatus(params.authHeader);
+
+    case 'games-tickets-purchase':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handlePurchaseGameTickets(params.authHeader, params.body);
+
+    case 'games-session-start':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleStartGameSession(params.authHeader, params.body);
+
+    case 'games-session-complete':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleCompleteGameSession(params.authHeader, params.body);
+
+    case 'games-settle':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleGameRoundSettle(params.authHeader, params.body);
+
+    case 'spin-wheel-play':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleSpinWheelPlay(params.authHeader, params.body);
+
+    default:
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: `Unsupported action: ${rawAction.slice(0, 64)}` },
+      };
+  }
+}

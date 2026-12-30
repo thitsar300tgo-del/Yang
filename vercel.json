@@ -1,5 +1,31 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/games/status",
+      "destination": "/api/customer/history?action=games-status"
+    },
+    {
+      "source": "/api/games/tickets/purchase",
+      "destination": "/api/customer/history?action=games-tickets-purchase"
+    },
+    {
+      "source": "/api/games/session/start",
+      "destination": "/api/customer/history?action=games-session-start"
+    },
+    {
+      "source": "/api/games/session/complete",
+      "destination": "/api/customer/history?action=games-session-complete"
+    },
+    {
+      "source": "/api/games/settle",
+      "destination": "/api/customer/history?action=games-settle"
+    },
+    {
+      "source": "/api/spin-wheel/play",
+      "destination": "/api/customer/history?action=spin-wheel-play"
+    }
+  ],
   "headers": [
     {
       "source": "/sw.js",

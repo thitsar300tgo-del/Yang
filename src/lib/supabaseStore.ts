@@ -3817,7 +3817,7 @@ export async function playCloudSpinWheel(params: {
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
-  const res = await fetch('/api/spin-wheel/play', {
+  const res = await fetch('/api/customer/history?action=spin-wheel-play', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -4425,7 +4425,7 @@ export async function fetchGamesStatusFromServer(): Promise<ServerGamesStatusRes
     if (!token) {
       return { ok: false, error: 'Please sign in to access Games Hub.' };
     }
-    const res = await fetch('/api/games/status', {
+    const res = await fetch('/api/customer/history?action=games-status', {
       method: 'GET',
       cache: 'no-store',
       headers: {
@@ -4477,7 +4477,7 @@ export async function purchaseGameTicketsOnServer(params: {
     if (!token) {
       return { ok: false, error: 'Please sign in to buy game tickets.' };
     }
-    const res = await fetch('/api/games/tickets/purchase', {
+    const res = await fetch('/api/customer/history?action=games-tickets-purchase', {
       method: 'POST',
       cache: 'no-store',
       headers: {
@@ -4539,7 +4539,7 @@ export async function startGameSessionOnServer(params: {
     if (!token) {
       return { ok: false, error: 'Please sign in to play.' };
     }
-    const res = await fetch('/api/games/session/start', {
+    const res = await fetch('/api/customer/history?action=games-session-start', {
       method: 'POST',
       cache: 'no-store',
       headers: {
@@ -4603,7 +4603,7 @@ export async function completeGameSessionOnServer(params: {
     if (!token) {
       return { ok: false, error: 'Please sign in to claim reward.' };
     }
-    const res = await fetch('/api/games/session/complete', {
+    const res = await fetch('/api/customer/history?action=games-session-complete', {
       method: 'POST',
       cache: 'no-store',
       headers: {
