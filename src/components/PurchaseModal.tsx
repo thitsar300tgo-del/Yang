@@ -38,6 +38,12 @@ type LookupState =
   | { status: 'not_found'; nickname?: string; regionCode?: string; message: string }
   | { status: 'unavailable'; message: string };
 
+const PLAYER_LOOKUP_CACHE_TTL_MS = 5 * 60_000;
+const playerLookupCache = new Map<
+  string,
+  { at: number; state: Extract<LookupState, { status: 'found' }> }
+>();
+
 function toBoolFlag(val: unknown): boolean | null {
   if (typeof val === 'boolean') return val;
   if (typeof val === 'number') {
@@ -244,14 +250,24 @@ export function PurchaseModal({
     }
 
     manualLookupImmediateRef.current = false;
-    const delayMs = immediate ? 0 : 650;
+    const primaryPlayerId =
+      inputConfig.inputMode === 'server_only' ? trimmedServerId : trimmedUserId;
+    const zoneValue = inputConfig.showServerInput ? trimmedServerId : '';
+    const cacheKey = `${inputConfig.lookupCode}:${primaryPlayerId}:${zoneValue}:${server}`;
+
+    if (!immediate) {
+      const cached = playerLookupCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < PLAYER_LOOKUP_CACHE_TTL_MS) {
+        setLookupState(cached.state);
+        return;
+      }
+    }
+
+    const delayMs = immediate ? 0 : 280;
     const controller = new AbortController();
 
     const timer = window.setTimeout(() => {
       setLookupState({ status: 'loading' });
-      const primaryPlayerId =
-        inputConfig.inputMode === 'server_only' ? trimmedServerId : trimmedUserId;
-      const zoneValue = inputConfig.showServerInput ? trimmedServerId : '';
 
       void fetch('/api/player-lookup', {
         method: 'POST',
@@ -276,12 +292,18 @@ export function PurchaseModal({
               Boolean(parsed.nickname || parsed.regionCode));
 
           if (isValid) {
-            setLookupState({
+            const foundState: Extract<LookupState, { status: 'found' }> = {
               status: 'found',
               nickname: parsed.nickname,
               regionCode: parsed.regionCode || undefined,
               valid: true,
-            });
+            };
+            playerLookupCache.set(cacheKey, { at: Date.now(), state: foundState });
+            if (playerLookupCache.size > 100) {
+              const oldestKey = playerLookupCache.keys().next().value;
+              if (oldestKey) playerLookupCache.delete(oldestKey);
+            }
+            setLookupState(foundState);
             return;
           }
 

@@ -511,8 +511,8 @@ export async function checkCloudBanStatus(params?: {
           p_email: cleanEmail,
         }),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -555,8 +555,8 @@ export async function checkCloudBanStatus(params?: {
           .limit(1)
           .maybeSingle(),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -734,6 +734,15 @@ async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
   }
 }
 
+const SETTINGS_CACHE_TTL_MS = 60_000;
+let cachedShopSettingsData: unknown = null;
+let cachedShopSettingsAt = 0;
+
+export function invalidateShopSettingsCache(): void {
+  cachedShopSettingsData = null;
+  cachedShopSettingsAt = 0;
+}
+
 export async function fetchCloudSnapshot(
   user?: {
     userId: string;
@@ -742,6 +751,7 @@ export async function fetchCloudSnapshot(
     name?: string;
     verifiedAt?: string;
   } | null,
+  options?: { skipSettingsCache?: boolean },
 ): Promise<CloudSnapshot | null> {
   if (!isSupabaseConfigured || !supabase) return null;
   const sbClient = supabase;
@@ -793,19 +803,26 @@ export async function fetchCloudSnapshot(
   );
   const filterAccount = effectiveIdentity ? toFilterUserAccount(effectiveIdentity) : null;
 
-  const settingsPromise = retryOnTransientError(
-    async () =>
-      sbClient
-        .from('shop_settings')
-        .select('*')
-        .eq('id', 'default')
-        .maybeSingle(),
-    {
-      maxRetries: 2,
-      retryDelayMs: 1500,
-      shouldRetryResult: (res) => Boolean(res.error && isTransientFetchFailure(res.error.message)),
-    },
-  );
+  const useCachedSettings =
+    !options?.skipSettingsCache &&
+    cachedShopSettingsData !== null &&
+    Date.now() - cachedShopSettingsAt < SETTINGS_CACHE_TTL_MS;
+
+  const settingsPromise = useCachedSettings
+    ? Promise.resolve({ data: cachedShopSettingsData, error: null })
+    : retryOnTransientError(
+        async () =>
+          sbClient
+            .from('shop_settings')
+            .select('*')
+            .eq('id', 'default')
+            .maybeSingle(),
+        {
+          maxRetries: 1,
+          retryDelayMs: 400,
+          shouldRetryResult: (res) => Boolean(res.error && isTransientFetchFailure(res.error.message)),
+        },
+      );
 
   let orders: OrderRecord[] = [];
   let recharges: RechargeRecord[] = [];
@@ -825,6 +842,10 @@ export async function fetchCloudSnapshot(
     settingsPromise,
   ]);
   settingsRes = fetchedSettingsRes;
+  if (!useCachedSettings && !settingsRes.error && settingsRes.data) {
+    cachedShopSettingsData = settingsRes.data;
+    cachedShopSettingsAt = Date.now();
+  }
 
   if (serverHistory && serverHistory.ok && filterAccount) {
     const serverIds = collectUserIds(effectiveIdentity, [
@@ -2444,10 +2465,12 @@ export async function syncShopSettingsToCloud(params: {
         },
       );
       if (retry.error) throw retry.error;
+      invalidateShopSettingsCache();
       return;
     }
     throw error;
   }
+  invalidateShopSettingsCache();
 }
 
 let cachedOrderRpcStrategy: 'full19' | 'legacy15' | 'direct' | null = null;
@@ -2511,10 +2534,7 @@ export async function createCloudOrder(params: {
   }
 
   const cleanPlayerName = params.playerName?.trim() || undefined;
-  const activeBan = await checkCloudBanStatus(params.user);
-  if (activeBan) {
-    throw new Error(formatAccountBannedMessage(activeBan.reason));
-  }
+  // Ban check is enforced atomically inside place_order_atomic; only run pre-flight check on direct insert fallback.
 
   const normalizedUserPhone = normalizePhone(params.user?.phone || '') || params.user?.phone || null;
   const normalizedUserEmail =
@@ -2592,8 +2612,8 @@ export async function createCloudOrder(params: {
           p_vip_level: params.vipLevelName ?? null,
         }),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -2649,8 +2669,8 @@ export async function createCloudOrder(params: {
           p_total_amount: params.totalPriceMmk,
         }),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -2682,6 +2702,11 @@ export async function createCloudOrder(params: {
   }
 
   // Fallback if SQL RPC hasn't been installed yet: direct insert using sequence default
+  const activeBan = await checkCloudBanStatus(params.user);
+  if (activeBan) {
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
+  }
+
   const baseInsert = {
     id: params.id,
     user_id: resolvedUserId,
@@ -2717,8 +2742,8 @@ export async function createCloudOrder(params: {
         .select()
         .single(),
     {
-      maxRetries: 2,
-      retryDelayMs: 1500,
+      maxRetries: 1,
+      retryDelayMs: 400,
       shouldRetryResult: (res) =>
         Boolean(res.error && isTransientFetchFailure(res.error.message)),
     },
@@ -2735,8 +2760,8 @@ export async function createCloudOrder(params: {
     const retry = await retryOnTransientError(
       async () => sbClient.from('orders').insert(baseInsert).select().single(),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -2755,8 +2780,8 @@ export async function createCloudOrder(params: {
           .from('orders')
           .insert(cachedOrderInsertCols === 'base' ? baseInsert : fullInsert),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -2840,6 +2865,7 @@ export async function createCloudRecharge(params: {
   accountNumber: string;
   receiptFile?: File;
   precompressedBlob?: Blob;
+  precompressedBlobPromise?: Promise<Blob>;
   receiptName?: string;
 }): Promise<RechargeRecord> {
   if (!isSupabaseConfigured || !supabase) {
@@ -2858,31 +2884,37 @@ export async function createCloudRecharge(params: {
   if (cleanAccountNumber.replace(/[^0-9]/g, '').length < 6) {
     throw new Error('ဖုန်းနံပါတ် / အကောင့်နံပါတ် မပြည့်စုံပါ။');
   }
-  if (!params.receiptFile && !params.precompressedBlob) {
+  if (!params.receiptFile && !params.precompressedBlob && !params.precompressedBlobPromise) {
     throw new Error('ငွေလွှဲပြေစာ Screenshot ပုံကို Upload တင်ပေးပါ။');
   }
 
-  const activeBan = await checkCloudBanStatus(params.user);
-  if (activeBan) {
-    throw new Error(formatAccountBannedMessage(activeBan.reason));
-  }
-
-  let receiptUrl: string | null = null;
   const resolvedReceiptName =
     params.receiptName || params.receiptFile?.name || null;
 
-  if (params.precompressedBlob || params.receiptFile) {
+  const uploadTask = async (): Promise<string | null> => {
+    if (!params.precompressedBlob && !params.precompressedBlobPromise && !params.receiptFile) {
+      return null;
+    }
     try {
-      const blobToUpload =
-        params.precompressedBlob ||
-        (params.receiptFile ? await compressImageToBlob(params.receiptFile, 840) : null);
+      let blobToUpload: Blob | null = params.precompressedBlob ?? null;
+      if (!blobToUpload && params.precompressedBlobPromise) {
+        try {
+          blobToUpload = await params.precompressedBlobPromise;
+        } catch {
+          blobToUpload = params.receiptFile ?? null;
+        }
+      }
+      if (!blobToUpload && params.receiptFile) {
+        blobToUpload = await compressImageToBlob(params.receiptFile, 840);
+      }
       if (blobToUpload) {
         const uploaded = await uploadReceiptToStorage(blobToUpload, {
           folder: 'slips',
           fileName: resolvedReceiptName || 'receipt.jpg',
         });
-        receiptUrl = uploaded.publicUrl;
+        return uploaded.publicUrl;
       }
+      return null;
     } catch (uploadErr) {
       const reason =
         uploadErr instanceof Error && uploadErr.message
@@ -2890,6 +2922,15 @@ export async function createCloudRecharge(params: {
           : 'Receipt upload failed';
       throw new Error(`ပြေစာပုံ Upload မအောင်မြင်ပါ (${reason})။ PNG/JPG ပုံဖြင့် ပြန်စမ်းပါ။`);
     }
+  };
+
+  // Run ban check and receipt compression/upload in parallel to eliminate sequential round-trip delay
+  const [activeBan, receiptUrl] = await Promise.all([
+    checkCloudBanStatus(params.user),
+    uploadTask(),
+  ]);
+  if (activeBan) {
+    throw new Error(formatAccountBannedMessage(activeBan.reason));
   }
 
   const normalizedUserPhone = normalizePhone(params.user?.phone || '') || params.user?.phone || null;
@@ -2924,8 +2965,8 @@ export async function createCloudRecharge(params: {
           p_receipt_name: resolvedReceiptName,
         }),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },
@@ -3003,8 +3044,8 @@ export async function createCloudRecharge(params: {
         .select()
         .single(),
     {
-      maxRetries: 2,
-      retryDelayMs: 1500,
+      maxRetries: 1,
+      retryDelayMs: 400,
       shouldRetryResult: (res) =>
         Boolean(res.error && isTransientFetchFailure(res.error.message)),
     },
@@ -3052,8 +3093,8 @@ export async function createCloudRecharge(params: {
           .from('recharges')
           .insert(insertPayload),
       {
-        maxRetries: 2,
-        retryDelayMs: 1500,
+        maxRetries: 1,
+        retryDelayMs: 400,
         shouldRetryResult: (res) =>
           Boolean(res.error && isTransientFetchFailure(res.error.message)),
       },

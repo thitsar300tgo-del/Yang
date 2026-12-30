@@ -6449,11 +6449,18 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
       };
     }
 
-    const activeBan = await findActiveBanOnServer({
-      userId: parsed.payloadRow?.user_id,
-      phone: parsed.payloadRow?.user_phone,
-      email: parsed.payloadRow?.user_email,
-    });
+    const [activeBan, ensured] = await Promise.all([
+      findActiveBanOnServer({
+        userId: parsed.payloadRow?.user_id,
+        phone: parsed.payloadRow?.user_phone,
+        email: parsed.payloadRow?.user_email,
+      }),
+      ensureRechargeRowInDb({
+        id: rechargeId,
+        rechargeCode: parsed.rechargeCode,
+        payloadRow: parsed.payloadRow,
+      }),
+    ]);
     if (activeBan) {
       return {
         statusCode: 403,
@@ -6464,12 +6471,6 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
         },
       };
     }
-
-    const ensured = await ensureRechargeRowInDb({
-      id: rechargeId,
-      rechargeCode: parsed.rechargeCode,
-      payloadRow: parsed.payloadRow,
-    });
 
     const row = ensured.row || parsed.payloadRow;
     if (!row) {
@@ -6605,11 +6606,18 @@ export async function handleNotifyOrder(rawBody: unknown): Promise<HandlerResult
       };
     }
 
-    const activeBan = await findActiveBanOnServer({
-      userId: parsed.payloadRow?.user_id,
-      phone: parsed.payloadRow?.user_phone,
-      email: parsed.payloadRow?.user_email,
-    });
+    const [activeBan, ensured] = await Promise.all([
+      findActiveBanOnServer({
+        userId: parsed.payloadRow?.user_id,
+        phone: parsed.payloadRow?.user_phone,
+        email: parsed.payloadRow?.user_email,
+      }),
+      ensureOrderRowInDb({
+        id: orderId,
+        orderCode: parsed.orderCode,
+        payloadRow: parsed.payloadRow,
+      }),
+    ]);
     if (activeBan) {
       return {
         statusCode: 403,
@@ -6620,12 +6628,6 @@ export async function handleNotifyOrder(rawBody: unknown): Promise<HandlerResult
         },
       };
     }
-
-    const ensured = await ensureOrderRowInDb({
-      id: orderId,
-      orderCode: parsed.orderCode,
-      payloadRow: parsed.payloadRow,
-    });
 
     const row = ensured.row || parsed.payloadRow;
     if (!row) {

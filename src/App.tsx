@@ -406,8 +406,10 @@ export default function App() {
                   accountNumber: params.accountNumber,
                   receiptFile: params.receiptFile,
                   precompressedBlob: params.precompressedBlob,
+                  precompressedBlobPromise: params.precompressedBlobPromise,
                   screenshotPreview: params.screenshotPreview,
                   screenshotName: params.screenshotName,
+                  clientRequestId: params.clientRequestId,
                   onTelegramResult: (tg) => {
                     params.onTelegramResult?.(tg);
                     if (!tg.ok) {

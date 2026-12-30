@@ -787,7 +787,9 @@ export function useStoreState() {
             targetUser = latestRef.current.user;
           }
 
-          const snapshot = await fetchCloudSnapshot(targetUser);
+          const snapshot = await fetchCloudSnapshot(targetUser, {
+            skipSettingsCache: !silent,
+          });
           if (!snapshot) return false;
 
           if (snapshot.shopSettings) {
@@ -1102,7 +1104,7 @@ export function useStoreState() {
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('visibilitychange', syncIfVisible);
 
-    const intervalMs = hasPendingItems ? 2500 : user?.userId ? 5000 : 15000;
+    const intervalMs = hasPendingItems ? 3000 : user?.userId ? 8000 : 20000;
     const timer = window.setInterval(syncIfVisible, intervalMs);
 
     const client = supabase;
@@ -1645,6 +1647,7 @@ export function useStoreState() {
         window.setTimeout(() => recentlyLocalOrderIdsRef.current.delete(id), 15000);
 
         // Optimistic UI: immediately update wallet balance & prepend pending order
+        const previousBalance = walletBalance;
         setWalletBalance((prev) => Math.max(0, prev - totalPriceMmk));
         setOrders((prev) => [optimisticOrder, ...prev]);
 
@@ -1675,7 +1678,11 @@ export function useStoreState() {
         } catch (err) {
           recentlyLocalOrderIdsRef.current.delete(id);
           setOrders((prev) => prev.filter((o) => o.id !== id));
-          void refreshCloudData(currentUser, { silent: true, force: true });
+          setWalletBalance(previousBalance);
+          const errMsg = err instanceof Error ? err.message : '';
+          if (/insufficient|လက်ကျန်ငွေ|balance/i.test(errMsg)) {
+            void refreshCloudData(currentUser, { silent: true, force: true });
+          }
           throw err;
         }
 
@@ -1907,6 +1914,7 @@ export function useStoreState() {
       accountNumber: string;
       receiptFile?: File;
       precompressedBlob?: Blob;
+      precompressedBlobPromise?: Promise<Blob>;
       screenshotPreview?: string;
       screenshotName?: string;
       clientRequestId?: string;
@@ -1933,6 +1941,26 @@ export function useStoreState() {
           recentlyLocalRechargeIdsRef.current.add(id);
           window.setTimeout(() => recentlyLocalRechargeIdsRef.current.delete(id), 15000);
 
+          const optimisticRecharge: RechargeRecord = {
+            id,
+            rechargeNo: 'RC-...',
+            userId: currentUser?.userId,
+            userName: currentUser?.name,
+            userPhone: currentUser?.phone,
+            userEmail: currentUser?.email,
+            amountMmk: params.amountMmk,
+            provider: params.provider,
+            accountNumber: params.accountNumber,
+            screenshotPreview: params.screenshotPreview,
+            screenshotName: params.screenshotName,
+            status: 'စစ်ဆေးဆဲ',
+            createdAt: formatNow(),
+            createdAtIso: new Date().toISOString(),
+          };
+          setRecharges((prev) =>
+            prev.some((r) => r.id === id) ? prev : [optimisticRecharge, ...prev],
+          );
+
           let created: RechargeRecord;
           try {
             created = await createCloudRecharge({
@@ -1943,16 +1971,21 @@ export function useStoreState() {
               accountNumber: params.accountNumber,
               receiptFile: params.receiptFile,
               precompressedBlob: params.precompressedBlob,
+              precompressedBlobPromise: params.precompressedBlobPromise,
               receiptName: params.screenshotName,
             });
           } catch (err) {
             recentlyLocalRechargeIdsRef.current.delete(id);
+            setRecharges((prev) => prev.filter((r) => r.id !== id));
+            setMessages((prev) =>
+              prev.filter((m) => m.id !== `recharge-${id}`),
+            );
             throw err;
           }
 
           setRecharges((prev) =>
-            prev.some((r) => r.id === created.id)
-              ? prev.map((r) => (r.id === created.id ? created : r))
+            prev.some((r) => r.id === id || r.id === created.id)
+              ? prev.map((r) => (r.id === id || r.id === created.id ? created : r))
               : [created, ...prev],
           );
           setMessages((prev) => upsertRechargeInboxMessage(prev, created));

@@ -49,6 +49,7 @@ interface RechargeViewProps {
     accountNumber: string;
     receiptFile?: File;
     precompressedBlob?: Blob;
+    precompressedBlobPromise?: Promise<Blob>;
     screenshotPreview?: string;
     screenshotName?: string;
     clientRequestId?: string;
@@ -120,6 +121,7 @@ export function RechargeView({
   const previewObjectUrlRef = useRef<string | null>(null);
   const submitLockRef = useRef(false);
   const activeRequestIdRef = useRef<string | null>(null);
+  const lastHistoryRefreshAtRef = useRef(0);
 
   // Sync open detail modal live when DB status/credited flag updates (e.g. RC-0094 -> ပြီးစီးပါပြီ)
   useEffect(() => {
@@ -141,15 +143,21 @@ export function RechargeView({
     }
   }, [safeRecharges, selectedRechargeDetail]);
 
-  // Refresh pending deposits when viewing Recharge history or returning to tab
+  // Refresh pending deposits when viewing Recharge history or returning to tab (throttled to avoid duplicate bursts)
   useEffect(() => {
     if (!onRefresh) return;
-    if (showHistory) {
+    const triggerRefresh = () => {
+      const now = Date.now();
+      if (now - lastHistoryRefreshAtRef.current < 2500) return;
+      lastHistoryRefreshAtRef.current = now;
       void onRefresh();
+    };
+    if (showHistory) {
+      triggerRefresh();
     }
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void onRefresh();
+        triggerRefresh();
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -373,21 +381,17 @@ export function RechargeView({
     activeRequestIdRef.current = requestId;
 
     try {
-      let precompressedBlob: Blob | undefined;
-      if (receiptFile && precompressedBlobRef.current?.file === receiptFile) {
-        try {
-          precompressedBlob = await precompressedBlobRef.current.promise;
-        } catch {
-          precompressedBlob = receiptFile;
-        }
-      }
+      const precompressedBlobPromise =
+        receiptFile && precompressedBlobRef.current?.file === receiptFile
+          ? precompressedBlobRef.current.promise
+          : undefined;
 
       await onSubmitRecharge({
         amountMmk: numericAmount,
         provider: selectedAccount.provider.trim(),
         accountNumber: selectedAccount.accountNumber.trim(),
         receiptFile,
-        precompressedBlob,
+        precompressedBlobPromise,
         screenshotPreview,
         screenshotName,
         clientRequestId: requestId,
@@ -407,6 +411,7 @@ export function RechargeView({
       });
 
       activeRequestIdRef.current = null;
+      lastHistoryRefreshAtRef.current = Date.now();
       setSubmitError(null);
       clearPreviewState();
       setShowHistory(true);
