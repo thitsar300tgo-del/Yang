@@ -28,7 +28,8 @@ import {
   computeReferralStats,
   computeTopReferrers,
   generateReferralCode,
-  getTierRewardForFriendCount,
+  getPerMemberReferralReward,
+  isReferralClaimable,
   normalizeReferralCode,
   sanitizeReferralSettings,
 } from '../../src/utils/referral.js';
@@ -264,6 +265,7 @@ const completedAdjustmentIds = new Set<string>();
 const inFlightAdjustmentIds = new Set<string>();
 const inFlightReferralApplyKeys = new Set<string>();
 const inFlightReferralCreditKeys = new Set<string>();
+const inFlightReferralClaimKeys = new Set<string>();
 const inFlightGamePurchaseIds = new Set<string>();
 const inFlightGameSessionIds = new Set<string>();
 const inFlightGameCompleteIds = new Set<string>();
@@ -7366,7 +7368,10 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
       loadReferralSettingsServer(),
       loadAllReferralsServer(),
     ]);
-    const topReferrers = computeTopReferrers(referralsList);
+    const topReferrers = computeTopReferrers(
+      referralsList,
+      referralSettings.minOrderAmountMmk,
+    );
 
     const rawAdminRecharges = (rechargesRes.data || []) as DbRechargeRow[];
     const reconciledAdminRecharges = await annotateAndReconcileApprovedRecharges(
@@ -8906,7 +8911,13 @@ function isMissingReferralSchemaError(error: { code?: string; message?: string }
 }
 
 function mapReferralRow(raw: Record<string, unknown>): ReferralRecord {
-  const statusVal = String(raw.status || 'pending').toLowerCase() === 'credited' ? 'credited' : 'pending';
+  const rawStatus = String(raw.status || 'pending').toLowerCase();
+  const statusVal: ReferralRecord['status'] =
+    rawStatus === 'credited'
+      ? 'credited'
+      : rawStatus === 'claimable'
+        ? 'claimable'
+        : 'pending';
   return {
     id: String(raw.id || ''),
     referrerId: String(raw.referrer_id ?? raw.referrerId ?? ''),
@@ -8944,6 +8955,10 @@ function mapReferralRow(raw: Record<string, unknown>): ReferralRecord {
         ? Number(raw.qualifying_amount ?? raw.qualifyingAmount)
         : undefined,
     createdAt: String(raw.created_at ?? raw.createdAt ?? new Date().toISOString()),
+    qualifiedAt:
+      typeof (raw.qualified_at ?? raw.qualifiedAt) === 'string'
+        ? String(raw.qualified_at ?? raw.qualifiedAt)
+        : undefined,
     creditedAt:
       typeof (raw.credited_at ?? raw.creditedAt) === 'string'
         ? String(raw.credited_at ?? raw.creditedAt)
@@ -9462,16 +9477,7 @@ async function applyReferralCodeServer(params: {
     }
 
     const settings = await loadReferralSettingsServer();
-    const referrerCreditedCount = allReferrals.filter(
-      (r) =>
-        r.status === 'credited' &&
-        (r.referrerId === (referrer.userId || referrer.authId || '') ||
-          (r.referrerCode && r.referrerCode === referrer.referralCode)),
-    ).length;
-    const projectedReward = getTierRewardForFriendCount(
-      settings,
-      referrerCreditedCount + 1,
-    ).rewardAmountMmk;
+    const perMemberReward = getPerMemberReferralReward(settings);
     const nowIso = new Date().toISOString();
     const record: ReferralRecord = {
       id: `ref-u-${canonicalLockKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`,
@@ -9481,7 +9487,7 @@ async function applyReferralCodeServer(params: {
       referredUserId: params.userId || params.authUid,
       referredUserName: params.name || 'Customer',
       referredUserPhone: cleanPhone || undefined,
-      rewardAmount: Math.max(0, projectedReward),
+      rewardAmount: Math.max(0, perMemberReward),
       status: 'pending',
       createdAt: nowIso,
     };
@@ -9562,6 +9568,72 @@ async function applyReferralCodeServer(params: {
   }
 }
 
+function isReferralStatusConstraintOrColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const code = String(e.code || '');
+  const msg = `${e.message || ''} ${e.details || ''}`.toLowerCase();
+  return (
+    code === '23514' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('referrals_status_check') ||
+    msg.includes('violates check constraint') ||
+    msg.includes('qualified_at')
+  );
+}
+
+function buildReferralBonusLedgerId(referredUserId: string, fallbackId: string): string {
+  return `wh-ref-user-${(referredUserId || fallbackId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+}
+
+async function loadCustomerWalletBalanceAuthoritative(params: {
+  userId?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+}): Promise<number | undefined> {
+  try {
+    const lookup = await findCustomerActivityRow({
+      userId: params.userId,
+      userPhone: params.userPhone,
+      userEmail: params.userEmail,
+    });
+    if (lookup.row && Number.isFinite(Number(lookup.row.wallet_balance))) {
+      return Math.max(0, Math.round(Number(lookup.row.wallet_balance)));
+    }
+  } catch {
+    // ignore read failure
+  }
+  return undefined;
+}
+
+async function loadCustomerReferralWalletHistory(
+  userId: string,
+): Promise<WalletHistoryRecord[]> {
+  try {
+    const { data: whRows, error: whErr } = await supabaseAdmin
+      .from('wallet_history')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (!whErr && Array.isArray(whRows)) {
+      return whRows.map((w: Record<string, unknown>) => ({
+        id: String(w.id || ''),
+        userId: String(w.user_id || userId),
+        amountMmk: Number(w.amount_mmk) || 0,
+        entryType: String(w.entry_type || 'referral_bonus'),
+        description: String(w.description || ''),
+        referenceId: typeof w.reference_id === 'string' ? w.reference_id : undefined,
+        createdAt: String(w.created_at || new Date().toISOString()),
+      }));
+    }
+  } catch {
+    // ignore if wallet_history table not migrated yet
+  }
+  return [];
+}
+
 async function tryCreditReferralBonusOnQualifyingActivity(params: {
   referredUserId: string;
   referredPhone: string;
@@ -9593,16 +9665,16 @@ async function tryCreditReferralBonusOnQualifyingActivity(params: {
 
   try {
     const allReferrals = await loadAllReferralsServer();
-    // Enforce strictly one-time-per-referred-user: if ANY referral record for this user is already credited, stop immediately.
-    const alreadyCreditedForUser = allReferrals.some((r) => {
-      if (r.status !== 'credited') return false;
+    // Strictly one-time-per-referred-user: stop if ANY referral row for this user is already credited or claimable.
+    const alreadyProcessedForUser = allReferrals.some((r) => {
       const rPhone = r.referredUserPhone ? normalizePhone(r.referredUserPhone) : '';
-      return (
+      const matchesUser =
         candidateIds.includes(r.referredUserId) ||
-        (Boolean(cleanPhone) && Boolean(rPhone) && rPhone === cleanPhone)
-      );
+        (Boolean(cleanPhone) && Boolean(rPhone) && rPhone === cleanPhone);
+      if (!matchesUser) return false;
+      return r.status === 'credited' || isReferralClaimable(r, settings.minOrderAmountMmk);
     });
-    if (alreadyCreditedForUser) return;
+    if (alreadyProcessedForUser) return;
 
     const pending = allReferrals.find((r) => {
       if (r.status !== 'pending') return false;
@@ -9614,12 +9686,12 @@ async function tryCreditReferralBonusOnQualifyingActivity(params: {
     });
     if (!pending) return;
 
-    // Never allow self-referral bonus credit even if a corrupt row existed
+    // Never allow self-referral bonus even if a corrupt row existed
     if (pending.referrerId === pending.referredUserId || candidateIds.includes(pending.referrerId)) {
       return;
     }
 
-    const userBonusLedgerId = `wh-ref-user-${(pending.referredUserId || lockKey).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+    const userBonusLedgerId = buildReferralBonusLedgerId(pending.referredUserId, lockKey);
     try {
       const { data: existingBonus } = await supabaseAdmin
         .from('wallet_history')
@@ -9631,101 +9703,377 @@ async function tryCreditReferralBonusOnQualifyingActivity(params: {
       // non-fatal if wallet_history table not migrated yet
     }
 
-    const existingCreditedCount = allReferrals.filter(
-      (r) =>
-        r.status === 'credited' &&
-        (r.referrerId === pending.referrerId ||
-          (pending.referrerCode && r.referrerCode === pending.referrerCode)),
-    ).length;
-    const { rewardAmountMmk: tierReward } = getTierRewardForFriendCount(
-      settings,
-      existingCreditedCount + 1,
-    );
-    if (tierReward <= 0) return;
+    // Instant per-member bonus: 1 friend = claimable immediately, NO milestone wait.
+    const rewardAmount = getPerMemberReferralReward(settings);
+    if (rewardAmount <= 0) return;
 
     const nowIso = new Date().toISOString();
-    const rewardAmount = Math.max(0, tierReward);
+    const roundedQualifying = Math.round(params.amountMmk);
 
-    // Atomically flip status 'pending' -> 'credited' first to prevent double-crediting
-    let flippedInTable = false;
+    let updatedInTable = false;
     let tableUnavailable = false;
     try {
       const { data, error } = await supabaseAdmin
         .from('referrals')
         .update({
-          status: 'credited',
+          status: 'claimable',
           reward_amount: rewardAmount,
           qualifying_type: params.qualifyingType,
           qualifying_ref: params.qualifyingRef,
-          qualifying_amount: Math.round(params.amountMmk),
-          credited_at: nowIso,
+          qualifying_amount: roundedQualifying,
+          qualified_at: nowIso,
         })
         .eq('id', pending.id)
         .eq('status', 'pending')
         .select()
         .maybeSingle();
+
       if (error && isMissingReferralSchemaError(error)) {
         tableUnavailable = true;
+      } else if (error && isReferralStatusConstraintOrColumnError(error)) {
+        // Pre-migration fallback #1: try 'claimable' without qualified_at
+        const retryNoCol = await supabaseAdmin
+          .from('referrals')
+          .update({
+            status: 'claimable',
+            reward_amount: rewardAmount,
+            qualifying_type: params.qualifyingType,
+            qualifying_ref: params.qualifyingRef,
+            qualifying_amount: roundedQualifying,
+          })
+          .eq('id', pending.id)
+          .eq('status', 'pending')
+          .select()
+          .maybeSingle();
+
+        if (!retryNoCol.error && retryNoCol.data) {
+          updatedInTable = true;
+        } else if (
+          retryNoCol.error &&
+          isReferralStatusConstraintOrColumnError(retryNoCol.error)
+        ) {
+          // Pre-migration fallback #2: keep status='pending' while populating qualifying fields;
+          // isReferralClaimable() treats this as immediately claimable until SQL migration runs.
+          const retryPendingQualified = await supabaseAdmin
+            .from('referrals')
+            .update({
+              reward_amount: rewardAmount,
+              qualifying_type: params.qualifyingType,
+              qualifying_ref: params.qualifyingRef,
+              qualifying_amount: roundedQualifying,
+            })
+            .eq('id', pending.id)
+            .eq('status', 'pending')
+            .select()
+            .maybeSingle();
+          if (!retryPendingQualified.error && retryPendingQualified.data) {
+            updatedInTable = true;
+          }
+        }
       } else if (!error && data) {
-        flippedInTable = true;
-      } else if (!error && !data) {
-        // Another concurrent process already credited it
-        return;
+        updatedInTable = true;
       }
     } catch {
       tableUnavailable = true;
     }
 
-    if (!flippedInTable && !tableUnavailable) {
-      return;
-    }
-
-    if (tableUnavailable) {
-      const fbSave = await saveFallbackReferralRecordServer({
+    if (tableUnavailable && !updatedInTable) {
+      await saveFallbackReferralRecordServer({
         ...pending,
-        status: 'credited',
+        status: 'claimable',
         rewardAmount,
         qualifyingType: params.qualifyingType,
         qualifyingRef: params.qualifyingRef,
-        qualifyingAmount: Math.round(params.amountMmk),
-        creditedAt: nowIso,
+        qualifyingAmount: roundedQualifying,
+        qualifiedAt: nowIso,
       });
-      if (!fbSave.ok) return;
-    }
-
-    // Credit referrer's wallet atomically
-    const creditRes = await adjustUserWalletOnServer({
-      userId: pending.referrerId,
-      deltaMmk: rewardAmount,
-    });
-
-    if (!creditRes.ok) {
-      console.error('[referral] Failed to credit referrer wallet:', pending.id, creditRes.error);
-      if (flippedInTable) {
-        await supabaseAdmin
-          .from('referrals')
-          .update({ status: 'pending', credited_at: null })
-          .eq('id', pending.id);
-      }
-      return;
-    }
-
-    // Record persistent one-time wallet history entry keyed by referred user
-    try {
-      await supabaseAdmin.from('wallet_history').insert({
-        id: userBonusLedgerId,
-        user_id: pending.referrerId,
-        amount_mmk: rewardAmount,
-        entry_type: 'referral_bonus',
-        description: `Referral Bonus (${pending.referredUserName || 'Friend'})`,
-        reference_id: pending.id,
-        created_at: nowIso,
-      });
-    } catch {
-      // non-fatal if wallet_history table not migrated yet
     }
   } finally {
     inFlightReferralCreditKeys.delete(lockKey);
+  }
+}
+
+async function claimInstantReferralBonusesForUser(params: {
+  authUid: string;
+  userId: string;
+  phone: string;
+  email: string;
+  name: string;
+  ownReferralCode: string;
+  targetReferralId?: string;
+}): Promise<HandlerResult> {
+  const claimUserLock = params.userId || params.authUid;
+  if (inFlightReferralClaimKeys.has(claimUserLock)) {
+    return {
+      statusCode: 409,
+      payload: {
+        ok: false,
+        duplicate: true,
+        error: 'A referral bonus claim is already in progress. Please wait.',
+      },
+    };
+  }
+  inFlightReferralClaimKeys.add(claimUserLock);
+
+  try {
+    const [settings, allReferrals] = await Promise.all([
+      loadReferralSettingsServer(),
+      loadAllReferralsServer(),
+    ]);
+
+    const belongsToCaller = (r: ReferralRecord): boolean =>
+      r.referrerId === params.userId ||
+      r.referrerId === params.authUid ||
+      (Boolean(r.referrerCode) && r.referrerCode === params.ownReferralCode);
+
+    const myReferrals = allReferrals.filter(belongsToCaller);
+    const targetId = params.targetReferralId?.trim() || '';
+    const candidates = myReferrals.filter((r) => {
+      if (targetId && r.id !== targetId) return false;
+      return isReferralClaimable(r, settings.minOrderAmountMmk);
+    });
+
+    if (candidates.length === 0) {
+      const [currentBalance, walletHistory] = await Promise.all([
+        loadCustomerWalletBalanceAuthoritative({
+          userId: params.userId,
+          userPhone: params.phone || null,
+          userEmail: params.email || null,
+        }),
+        loadCustomerReferralWalletHistory(params.userId),
+      ]);
+      const targetAlreadyCredited =
+        Boolean(targetId) &&
+        myReferrals.some((r) => r.id === targetId && r.status === 'credited');
+      return {
+        statusCode: targetAlreadyCredited ? 409 : 400,
+        payload: {
+          ok: false,
+          duplicate: targetAlreadyCredited,
+          error: targetAlreadyCredited
+            ? 'This referral bonus has already been claimed.'
+            : 'No claimable referral bonuses available yet.',
+          walletBalance: currentBalance,
+          referrals: myReferrals,
+          stats: computeReferralStats(myReferrals, settings.minOrderAmountMmk),
+          walletHistory,
+        },
+      };
+    }
+
+    const claimedReferralIds: string[] = [];
+    let claimedAmountMmk = 0;
+    let latestWalletBalance: number | undefined;
+    let skippedDuplicate = 0;
+    let lastCreditError: string | undefined;
+    const callerPhone = normalizePhone(params.phone);
+
+    for (const rec of candidates) {
+      // Anti-abuse: self-referral guard
+      const recPhone = rec.referredUserPhone ? normalizePhone(rec.referredUserPhone) : '';
+      const isSelf =
+        rec.referrerId === rec.referredUserId ||
+        rec.referredUserId === params.userId ||
+        rec.referredUserId === params.authUid ||
+        (Boolean(callerPhone) && Boolean(recPhone) && callerPhone === recPhone);
+      if (isSelf) continue;
+
+      const recLockKey = `claim:${rec.id}`;
+      if (inFlightReferralCreditKeys.has(recLockKey)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+      inFlightReferralCreditKeys.add(recLockKey);
+
+      try {
+        const rewardAmount = Math.max(
+          0,
+          Math.round(Number(rec.rewardAmount) || getPerMemberReferralReward(settings)),
+        );
+        if (rewardAmount <= 0) continue;
+
+        const nowIso = new Date().toISOString();
+        const userBonusLedgerId = buildReferralBonusLedgerId(rec.referredUserId, rec.id);
+
+        // Persistent one-time ledger check per referred user
+        let ledgerAlreadyExists = false;
+        try {
+          const { data: existingBonus } = await supabaseAdmin
+            .from('wallet_history')
+            .select('id')
+            .eq('id', userBonusLedgerId)
+            .maybeSingle();
+          if (existingBonus) ledgerAlreadyExists = true;
+        } catch {
+          // non-fatal if wallet_history table not migrated yet
+        }
+
+        if (ledgerAlreadyExists) {
+          skippedDuplicate += 1;
+          // Ensure stale status is synced to credited without double-crediting wallet
+          await supabaseAdmin
+            .from('referrals')
+            .update({ status: 'credited', credited_at: nowIso })
+            .eq('id', rec.id)
+            .in('status', ['pending', 'claimable']);
+          continue;
+        }
+
+        // Atomically flip status ('pending' | 'claimable') -> 'credited' BEFORE wallet credit
+        let flippedInTable = false;
+        let tableUnavailable = false;
+        const previousStatus = rec.status;
+        try {
+          const { data, error } = await supabaseAdmin
+            .from('referrals')
+            .update({
+              status: 'credited',
+              reward_amount: rewardAmount,
+              credited_at: nowIso,
+            })
+            .eq('id', rec.id)
+            .in('status', ['pending', 'claimable'])
+            .select()
+            .maybeSingle();
+
+          if (error && isMissingReferralSchemaError(error)) {
+            tableUnavailable = true;
+          } else if (!error && data) {
+            flippedInTable = true;
+          } else if (!error && !data) {
+            // Concurrent claim already credited this referral row
+            skippedDuplicate += 1;
+            continue;
+          } else if (error) {
+            lastCreditError = error.message;
+            continue;
+          }
+        } catch {
+          tableUnavailable = true;
+        }
+
+        if (tableUnavailable) {
+          // Re-check fallback state atomically before crediting
+          const freshAll = await loadAllReferralsServer();
+          const freshRec = freshAll.find((item) => item.id === rec.id);
+          if (!freshRec || freshRec.status === 'credited') {
+            skippedDuplicate += 1;
+            continue;
+          }
+          const fbSave = await saveFallbackReferralRecordServer({
+            ...freshRec,
+            status: 'credited',
+            rewardAmount,
+            creditedAt: nowIso,
+          });
+          if (!fbSave.ok) {
+            lastCreditError = 'Failed to update referral record.';
+            continue;
+          }
+        }
+
+        // Credit referrer's wallet atomically (server-authoritative delta per claimed member)
+        const canonicalReferrerId = params.userId || rec.referrerId || params.authUid;
+        const creditRes = await adjustUserWalletOnServer({
+          userId: canonicalReferrerId,
+          userPhone: params.phone || null,
+          userEmail: params.email || null,
+          userName: params.name || null,
+          deltaMmk: rewardAmount,
+        });
+
+        if (!creditRes.ok) {
+          lastCreditError = creditRes.error || 'Failed to credit wallet.';
+          console.error('[referral] Failed to credit referrer wallet on claim:', rec.id, creditRes.error);
+          // Roll back status so user can safely retry claiming
+          if (flippedInTable) {
+            await supabaseAdmin
+              .from('referrals')
+              .update({ status: previousStatus, credited_at: null })
+              .eq('id', rec.id);
+          } else if (tableUnavailable) {
+            await saveFallbackReferralRecordServer({
+              ...rec,
+              status: previousStatus,
+              creditedAt: undefined,
+            });
+          }
+          continue;
+        }
+
+        if (typeof creditRes.newBalance === 'number') {
+          latestWalletBalance = Math.max(0, Math.round(creditRes.newBalance));
+        }
+
+        // Insert persistent one-time wallet history entry keyed by referred user
+        try {
+          await supabaseAdmin.from('wallet_history').insert({
+            id: userBonusLedgerId,
+            user_id: canonicalReferrerId,
+            amount_mmk: rewardAmount,
+            entry_type: 'referral_bonus',
+            description: `Instant Referral Bonus (${rec.referredUserName || 'Friend'})`,
+            reference_id: rec.id,
+            created_at: nowIso,
+          });
+        } catch {
+          // non-fatal if wallet_history table not migrated yet
+        }
+
+        claimedReferralIds.push(rec.id);
+        claimedAmountMmk += rewardAmount;
+      } finally {
+        inFlightReferralCreditKeys.delete(recLockKey);
+      }
+    }
+
+    const [updatedAll, authoritativeBalance, walletHistory] = await Promise.all([
+      loadAllReferralsServer(),
+      loadCustomerWalletBalanceAuthoritative({
+        userId: params.userId,
+        userPhone: params.phone || null,
+        userEmail: params.email || null,
+      }),
+      loadCustomerReferralWalletHistory(params.userId),
+    ]);
+    const updatedMine = updatedAll.filter(belongsToCaller);
+    const updatedStats = computeReferralStats(updatedMine, settings.minOrderAmountMmk);
+    const finalBalance =
+      typeof authoritativeBalance === 'number' ? authoritativeBalance : latestWalletBalance;
+
+    if (claimedReferralIds.length === 0) {
+      return {
+        statusCode: skippedDuplicate > 0 ? 409 : 500,
+        payload: {
+          ok: false,
+          duplicate: skippedDuplicate > 0,
+          error:
+            skippedDuplicate > 0
+              ? 'Bonus has already been claimed.'
+              : lastCreditError || 'Could not claim referral bonus. Please try again.',
+          walletBalance: finalBalance,
+          referrals: updatedMine,
+          stats: updatedStats,
+          walletHistory,
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        claimedCount: claimedReferralIds.length,
+        claimedAmountMmk,
+        claimedReferralIds,
+        walletBalance: finalBalance,
+        referrals: updatedMine,
+        stats: updatedStats,
+        walletHistory,
+      },
+    };
+  } finally {
+    inFlightReferralClaimKeys.delete(claimUserLock);
   }
 }
 
@@ -9826,15 +10174,30 @@ export async function handleCustomerReferral(
           },
         };
       }
+
+      if (action === 'claim') {
+        const targetReferralId = normalizeTextField(body.referralId, 120) || undefined;
+        return claimInstantReferralBonusesForUser({
+          authUid,
+          userId,
+          phone,
+          email,
+          name,
+          ownReferralCode: ensured.referralCode,
+          targetReferralId,
+        });
+      }
+
       return {
         statusCode: 400,
         payload: { ok: false, error: 'Unsupported referral action.' },
       };
     }
 
-    const [settings, allReferrals] = await Promise.all([
+    const [settings, allReferrals, walletHistory] = await Promise.all([
       loadReferralSettingsServer(),
       loadAllReferralsServer(),
+      loadCustomerReferralWalletHistory(userId),
     ]);
 
     const myReferrals = allReferrals.filter(
@@ -9850,29 +10213,6 @@ export async function handleCustomerReferral(
         (phone && r.referredUserPhone === phone),
     );
 
-    let walletHistory: WalletHistoryRecord[] = [];
-    try {
-      const { data: whRows, error: whErr } = await supabaseAdmin
-        .from('wallet_history')
-        .select('*')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: false })
-        .limit(50);
-      if (!whErr && Array.isArray(whRows)) {
-        walletHistory = whRows.map((w: Record<string, unknown>) => ({
-          id: String(w.id || ''),
-          userId: String(w.user_id || userId),
-          amountMmk: Number(w.amount_mmk) || 0,
-          entryType: String(w.entry_type || 'referral_bonus'),
-          description: String(w.description || ''),
-          referenceId: typeof w.reference_id === 'string' ? w.reference_id : undefined,
-          createdAt: String(w.created_at || new Date().toISOString()),
-        }));
-      }
-    } catch {
-      // ignore if wallet_history table not migrated yet
-    }
-
     return {
       statusCode: 200,
       payload: {
@@ -9881,7 +10221,7 @@ export async function handleCustomerReferral(
         referredBy: ensured.referredBy || asReferred?.referrerCode || null,
         settings,
         referrals: myReferrals,
-        stats: computeReferralStats(myReferrals),
+        stats: computeReferralStats(myReferrals, settings.minOrderAmountMmk),
         walletHistory,
       },
     };

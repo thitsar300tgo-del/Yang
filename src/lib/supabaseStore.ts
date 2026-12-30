@@ -16,6 +16,7 @@ import type {
   PaymentAccount,
   PromoSlide,
   RechargeRecord,
+  CustomerReferralStats,
   ReferralRecord,
   ReferralSettings,
   SeasonalManagerSettings,
@@ -50,6 +51,7 @@ import { resolveSeasonalManagerSettings } from '../utils/seasonalOverlay';
 import { sanitizeAvatarPresets } from '../utils/avatars';
 import {
   clearStoredRefCode,
+  emptyCustomerReferralStats,
   normalizeReferralCode,
   sanitizeReferralSettings,
 } from '../utils/referral';
@@ -4153,12 +4155,21 @@ export interface CustomerReferralResponse {
   referredBy?: string | null;
   settings?: ReferralSettings;
   referrals: ReferralRecord[];
-  stats: {
-    totalInvited: number;
-    successfulFriends: number;
-    totalEarnedMmk: number;
-  };
+  stats: CustomerReferralStats;
   walletHistory: WalletHistoryRecord[];
+  error?: string;
+}
+
+export interface ClaimReferralBonusesResponse {
+  ok: boolean;
+  duplicate?: boolean;
+  claimedCount?: number;
+  claimedAmountMmk?: number;
+  claimedReferralIds?: string[];
+  walletBalance?: number;
+  referrals?: ReferralRecord[];
+  stats?: CustomerReferralStats;
+  walletHistory?: WalletHistoryRecord[];
   error?: string;
 }
 
@@ -4167,7 +4178,7 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
     return {
       ok: false,
       referrals: [],
-      stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      stats: emptyCustomerReferralStats(),
       walletHistory: [],
       error: 'Supabase is not configured.',
     };
@@ -4179,7 +4190,7 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
       return {
         ok: false,
         referrals: [],
-        stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+        stats: emptyCustomerReferralStats(),
         walletHistory: [],
         error: 'Authentication required.',
       };
@@ -4195,7 +4206,7 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
       return {
         ok: false,
         referrals: [],
-        stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+        stats: emptyCustomerReferralStats(),
         walletHistory: [],
         error: data.error || `Referral load failed (HTTP ${res.status})`,
       };
@@ -4206,16 +4217,77 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
       referredBy: data.referredBy ?? null,
       settings: data.settings ? sanitizeReferralSettings(data.settings) : undefined,
       referrals: Array.isArray(data.referrals) ? data.referrals : [],
-      stats: data.stats || { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      stats: {
+        ...emptyCustomerReferralStats(),
+        ...(data.stats || {}),
+      },
       walletHistory: Array.isArray(data.walletHistory) ? data.walletHistory : [],
     };
   } catch (err) {
     return {
       ok: false,
       referrals: [],
-      stats: { totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 },
+      stats: emptyCustomerReferralStats(),
       walletHistory: [],
       error: err instanceof Error ? err.message : 'Referral request failed',
+    };
+  }
+}
+
+export async function claimCustomerReferralBonuses(
+  referralId?: string,
+): Promise<ClaimReferralBonusesResponse> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Authentication required.' };
+    }
+    const res = await fetch('/api/customer/referral', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        action: 'claim',
+        ...(referralId ? { referralId } : {}),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as Partial<ClaimReferralBonusesResponse>;
+    const normalizedStats = data.stats
+      ? { ...emptyCustomerReferralStats(), ...data.stats }
+      : undefined;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        duplicate: Boolean(data.duplicate || res.status === 409),
+        walletBalance: typeof data.walletBalance === 'number' ? data.walletBalance : undefined,
+        referrals: Array.isArray(data.referrals) ? data.referrals : undefined,
+        stats: normalizedStats,
+        walletHistory: Array.isArray(data.walletHistory) ? data.walletHistory : undefined,
+        error: data.error || `Bonus claim failed (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      claimedCount: Number(data.claimedCount) || 0,
+      claimedAmountMmk: Number(data.claimedAmountMmk) || 0,
+      claimedReferralIds: Array.isArray(data.claimedReferralIds)
+        ? data.claimedReferralIds
+        : [],
+      walletBalance: typeof data.walletBalance === 'number' ? data.walletBalance : undefined,
+      referrals: Array.isArray(data.referrals) ? data.referrals : undefined,
+      stats: normalizedStats,
+      walletHistory: Array.isArray(data.walletHistory) ? data.walletHistory : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Bonus claim request failed',
     };
   }
 }

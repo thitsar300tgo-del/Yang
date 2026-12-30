@@ -451,6 +451,7 @@ export default function App() {
           {activeTab === 'invite' && (
             <InviteView
               user={store.user}
+              walletBalance={store.walletBalance}
               referralCode={store.referralCode}
               referredBy={store.referredBy}
               settings={store.shopSettings.referralSettings || DEFAULT_REFERRAL_SETTINGS}
@@ -460,6 +461,7 @@ export default function App() {
               referralError={store.referralError}
               onRefresh={store.refreshCustomerReferrals}
               onApplyReferralCode={store.applyReferralCodeForCurrentUser}
+              onClaimBonuses={store.claimReferralBonuses}
               onOpenAuth={() => setAuthModalOpen(true)}
               onNotify={notify}
             />

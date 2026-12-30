@@ -14,6 +14,7 @@ import {
   createCloudRecharge,
   deriveUserIdFromPhone,
   applyCustomerReferralCode,
+  claimCustomerReferralBonuses,
   fetchAdminCloudSnapshot,
   fetchCloudSnapshot,
   fetchCustomerReferralData,
@@ -72,6 +73,7 @@ import type {
 import {
   DEFAULT_REFERRAL_SETTINGS,
   captureRefCodeFromUrl,
+  emptyCustomerReferralStats,
   generateReferralCode,
   normalizeReferralCode,
   sanitizeReferralSettings,
@@ -543,11 +545,7 @@ export function useStoreState() {
   const [referralCode, setReferralCode] = useState<string>('');
   const [referredBy, setReferredBy] = useState<string | null>(null);
   const [customerReferrals, setCustomerReferrals] = useState<ReferralRecord[]>([]);
-  const [referralStats, setReferralStats] = useState({
-    totalInvited: 0,
-    successfulFriends: 0,
-    totalEarnedMmk: 0,
-  });
+  const [referralStats, setReferralStats] = useState(emptyCustomerReferralStats);
   const [referralWalletHistory, setReferralWalletHistory] = useState<WalletHistoryRecord[]>([]);
   const [isLoadingReferrals, setIsLoadingReferrals] = useState(false);
   const [referralError, setReferralError] = useState<string | null>(null);
@@ -649,6 +647,7 @@ export function useStoreState() {
   const rechargeSubmitInFlightRef = useRef<boolean>(false);
   const addWalletInFlightIdsRef = useRef<Set<string>>(new Set());
   const referralApplyInFlightRef = useRef<boolean>(false);
+  const referralClaimInFlightRef = useRef<boolean>(false);
   const completedLocalAdjustmentIdsRef = useRef<Set<string>>(new Set());
   const spinAnimatingUntilRef = useRef<number>(0);
   const realtimeRefreshTimerRef = useRef<number | null>(null);
@@ -2227,7 +2226,7 @@ export function useStoreState() {
       setReferralCode('');
       setReferredBy(null);
       setCustomerReferrals([]);
-      setReferralStats({ totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 });
+      setReferralStats(emptyCustomerReferralStats());
       setReferralWalletHistory([]);
       setReferralError(null);
       return { ok: false, error: 'Please sign in first.', referralCode: '' };
@@ -2326,6 +2325,62 @@ export function useStoreState() {
     [refreshCustomerReferrals],
   );
 
+  const claimReferralBonuses = useCallback(
+    async (
+      referralId?: string,
+    ): Promise<{
+      ok: boolean;
+      duplicate?: boolean;
+      claimedCount?: number;
+      claimedAmountMmk?: number;
+      walletBalance?: number;
+      error?: string;
+    }> => {
+      if (referralClaimInFlightRef.current) {
+        return {
+          ok: false,
+          duplicate: true,
+          error: 'Bonus ကို ထုတ်ယူနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+        };
+      }
+      referralClaimInFlightRef.current = true;
+      try {
+        const res = await claimCustomerReferralBonuses(referralId);
+        // Always update referral lists/stats and authoritative wallet balance if returned by server
+        if (Array.isArray(res.referrals)) {
+          setCustomerReferrals(res.referrals);
+        }
+        if (res.stats) {
+          setReferralStats(res.stats);
+        }
+        if (Array.isArray(res.walletHistory)) {
+          setReferralWalletHistory(res.walletHistory);
+        }
+        if (typeof res.walletBalance === 'number') {
+          setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            duplicate: res.duplicate,
+            walletBalance: res.walletBalance,
+            error: res.error || 'Bonus ထုတ်ယူ၍မရပါ။',
+          };
+        }
+        setReferralError(null);
+        return {
+          ok: true,
+          claimedCount: res.claimedCount || 0,
+          claimedAmountMmk: res.claimedAmountMmk || 0,
+          walletBalance: res.walletBalance,
+        };
+      } finally {
+        referralClaimInFlightRef.current = false;
+      }
+    },
+    [],
+  );
+
   const saveReferralSettings = useCallback(
     async (next: ReferralSettings): Promise<{ ok: boolean; error?: string }> => {
       const clean = sanitizeReferralSettings(next);
@@ -2378,7 +2433,7 @@ export function useStoreState() {
       setReferralCode('');
       setReferredBy(null);
       setCustomerReferrals([]);
-      setReferralStats({ totalInvited: 0, successfulFriends: 0, totalEarnedMmk: 0 });
+      setReferralStats(emptyCustomerReferralStats());
       setReferralWalletHistory([]);
       setReferralError(null);
     }
@@ -4317,6 +4372,7 @@ export function useStoreState() {
     referralError,
     refreshCustomerReferrals,
     applyReferralCodeForCurrentUser,
+    claimReferralBonuses,
     saveReferralSettings,
     adminSyncError,
     adminServiceRoleConfigured,

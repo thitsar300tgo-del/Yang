@@ -6,12 +6,10 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Loader2,
-  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
-  Trash2,
   Trophy,
   Users,
 } from 'lucide-react';
@@ -24,17 +22,16 @@ import {
 import type {
   ReferralRecord,
   ReferralSettings,
-  ReferralTier,
   TopReferrerSummary,
 } from '../types/store';
 import { sanitizeMediaUrl } from '../utils/crypto';
 import { compressImageToDataUrl } from '../utils/imageHelper';
 import {
   DEFAULT_REFERRAL_SETTINGS,
-  DEFAULT_REFERRAL_TIERS,
   formatReferralDate,
+  getPerMemberReferralReward,
+  isReferralClaimable,
   sanitizeReferralSettings,
-  sanitizeReferralTiers,
 } from '../utils/referral';
 
 interface AdminReferralManagerPanelProps {
@@ -58,8 +55,8 @@ export function AdminReferralManagerPanel({
   const [minOrderAmount, setMinOrderAmount] = useState(
     String(settings?.minOrderAmountMmk ?? DEFAULT_REFERRAL_SETTINGS.minOrderAmountMmk),
   );
-  const [tiers, setTiers] = useState<ReferralTier[]>(() =>
-    sanitizeReferralTiers(settings?.tiers, settings?.rewardAmountMmk),
+  const [rewardAmount, setRewardAmount] = useState(
+    String(getPerMemberReferralReward(settings ?? DEFAULT_REFERRAL_SETTINGS)),
   );
   const [bannerImageUrl, setBannerImageUrl] = useState<string>(settings?.bannerImageUrl || '');
   const [bannerPreviewFailed, setBannerPreviewFailed] = useState(false);
@@ -70,7 +67,7 @@ export function AdminReferralManagerPanel({
     if (settings) {
       setEnabled(settings.enabled !== false);
       setMinOrderAmount(String(settings.minOrderAmountMmk));
-      setTiers(sanitizeReferralTiers(settings.tiers, settings.rewardAmountMmk));
+      setRewardAmount(String(getPerMemberReferralReward(settings)));
       setBannerImageUrl(settings.bannerImageUrl || '');
       setBannerPreviewFailed(false);
     }
@@ -82,58 +79,16 @@ export function AdminReferralManagerPanel({
     settings?.tiers,
   ]);
 
+  const effectiveMinOrder = Number(settings?.minOrderAmountMmk ?? DEFAULT_REFERRAL_SETTINGS.minOrderAmountMmk);
   const creditedCount = referrals.filter((r) => r.status === 'credited').length;
+  const claimableCount = referrals.filter((r) =>
+    isReferralClaimable(r, effectiveMinOrder),
+  ).length;
   const totalPaidMmk = referrals
     .filter((r) => r.status === 'credited')
     .reduce((sum, r) => sum + (Number(r.rewardAmount) || 0), 0);
 
   const safeBannerPreview = sanitizeMediaUrl(bannerImageUrl.trim() || undefined);
-
-  const handleAddTier = () => {
-    const sorted = [...tiers].sort((a, b) => a.requiredFriends - b.requiredFriends);
-    const last = sorted[sorted.length - 1];
-    const nextFriends = (last?.requiredFriends ?? 0) + 1;
-    const nextReward = (last?.rewardAmountMmk ?? 500) + 500;
-    setTiers((prev) => [
-      ...prev,
-      {
-        id: `tier-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        requiredFriends: nextFriends,
-        rewardAmountMmk: nextReward,
-      },
-    ]);
-  };
-
-  const handleUpdateTier = (
-    id: string,
-    field: 'requiredFriends' | 'rewardAmountMmk',
-    rawValue: string,
-  ) => {
-    const num = Math.max(0, Math.round(Number(rawValue) || 0));
-    setTiers((prev) =>
-      prev.map((tier) =>
-        tier.id === id
-          ? {
-              ...tier,
-              [field]: field === 'requiredFriends' ? Math.max(1, num) : num,
-            }
-          : tier,
-      ),
-    );
-  };
-
-  const handleDeleteTier = (id: string) => {
-    if (tiers.length <= 1) {
-      onNotify('အနည်းဆုံး Reward Tier ၁ ခု ရှိရပါမည်။', 'warn');
-      return;
-    }
-    setTiers((prev) => prev.filter((t) => t.id !== id));
-  };
-
-  const handleResetTiers = () => {
-    setTiers(DEFAULT_REFERRAL_TIERS.map((t) => ({ ...t })));
-    onNotify('Default Tiers (1 / 2 / 3 friends) သို့ ပြန်လည်သတ်မှတ်ပြီးပါပြီ။', 'info');
-  };
 
   const handleUploadBanner = async (file: File) => {
     if (!file.type.startsWith('image/')) {
@@ -167,19 +122,19 @@ export function AdminReferralManagerPanel({
   };
 
   const handleSave = async () => {
-    const cleanTiers = sanitizeReferralTiers(tiers);
+    const cleanReward = Math.max(0, Math.round(Number(rewardAmount) || 0));
     const clean = sanitizeReferralSettings({
       enabled,
-      rewardAmountMmk: cleanTiers[0]?.rewardAmountMmk ?? DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk,
+      rewardAmountMmk: cleanReward,
       minOrderAmountMmk: Number(minOrderAmount),
-      tiers: cleanTiers,
+      tiers: [{ id: 'tier-1', requiredFriends: 1, rewardAmountMmk: cleanReward }],
       bannerImageUrl: bannerImageUrl.trim() || undefined,
     });
     setSaving(true);
     try {
       const res = await onSaveSettings(clean);
       if (res.ok) {
-        setTiers(clean.tiers);
+        setRewardAmount(String(clean.rewardAmountMmk));
         setBannerImageUrl(clean.bannerImageUrl || '');
         onNotify('Referral Settings ကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
       } else {
@@ -198,7 +153,7 @@ export function AdminReferralManagerPanel({
           <div className="flex items-center gap-2">
             <Gift className="h-4 w-4 text-amber-300" />
             <h3 className="text-xs font-bold text-[var(--ink-main)]">
-              Referral Program Settings (သူငယ်ချင်း မိတ်ဆက်ကုတ်)
+              Referral Program Settings (Instant Per-Friend Bonus)
             </h3>
           </div>
           <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-[var(--ink-main)] cursor-pointer">
@@ -212,102 +167,44 @@ export function AdminReferralManagerPanel({
           </label>
         </div>
 
-        {/* Minimum Order Amount */}
-        <label className="block space-y-1">
-          <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
-            Minimum Qualifying Order / Recharge (MMK)
+        {/* Instant Per-Friend Bonus & Minimum Qualifying Amount */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+              Instant Bonus per Qualified Friend (MMK)
+            </span>
+            <input
+              type="number"
+              min={0}
+              step={100}
+              value={rewardAmount}
+              onChange={(e) => setRewardAmount(e.target.value)}
+              className="w-full min-h-[40px] rounded-xl border border-amber-400/35 bg-[var(--bg-surface)] px-3 font-mono-num text-xs font-bold text-amber-300 outline-none focus:border-amber-400/70"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+              Minimum Qualifying Order / Recharge (MMK)
+            </span>
+            <input
+              type="number"
+              min={0}
+              step={500}
+              value={minOrderAmount}
+              onChange={(e) => setMinOrderAmount(e.target.value)}
+              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-surface)] px-3 font-mono-num text-xs font-bold text-[var(--ink-main)] outline-none focus:border-amber-400/60"
+            />
+          </label>
+        </div>
+
+        <div className="flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-[11px] text-amber-100">
+          <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+          <span className="leading-snug">
+            1 friend = claimable immediately, no milestone wait. သူငယ်ချင်း ၁ ယောက်{' '}
+            {formatMmk(Number(minOrderAmount) || 0)} နှင့်အထက် Order / Recharge အတည်ပြုပြီးတာနဲ့{' '}
+            +{formatMmk(Number(rewardAmount) || 0)} ကို Customer မှ ချက်ချင်း Claim နိုင်ပါသည်။
           </span>
-          <input
-            type="number"
-            min={0}
-            step={500}
-            value={minOrderAmount}
-            onChange={(e) => setMinOrderAmount(e.target.value)}
-            className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-surface)] px-3 font-mono-num text-xs font-bold text-[var(--ink-main)] outline-none focus:border-amber-400/60"
-          />
-        </label>
-
-        {/* Dynamic Tiered / Milestone Rewards */}
-        <div className="space-y-2.5 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/70 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--ink-main)]">
-                <Trophy className="h-3.5 w-3.5 text-amber-300" />
-                <span>Tiered / Milestone Rewards</span>
-              </div>
-              <p className="text-[10px] text-[var(--ink-muted)]">
-                သူငယ်ချင်း အရေအတွက်အလိုက် Bonus MMK ကို အလိုအလျောက် ပေးအပ်ပါမည်။
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleResetTiers}
-                className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-subtle)] px-2 text-[10px] font-semibold text-[var(--ink-muted)] hover:text-[var(--ink-main)] cursor-pointer"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>Defaults</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleAddTier}
-                className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-400/15 px-2.5 text-[10px] font-bold text-amber-200 hover:bg-amber-400/25 cursor-pointer"
-              >
-                <Plus className="h-3 w-3" />
-                <span>Add Tier</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            {tiers.map((tier, idx) => (
-              <div
-                key={tier.id}
-                className="grid grid-cols-[1fr_1fr_auto] items-end gap-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-subtle)]/70 p-2.5"
-              >
-                <label className="space-y-1">
-                  <span className="text-[10px] font-semibold text-[var(--ink-muted)]">
-                    Required Friends #{idx + 1}
-                  </span>
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    value={tier.requiredFriends}
-                    onChange={(e) =>
-                      handleUpdateTier(tier.id, 'requiredFriends', e.target.value)
-                    }
-                    className="w-full min-h-[36px] rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] px-2.5 font-mono-num text-xs font-bold text-[var(--ink-main)] outline-none focus:border-amber-400/60"
-                  />
-                </label>
-
-                <label className="space-y-1">
-                  <span className="text-[10px] font-semibold text-[var(--ink-muted)]">
-                    Reward Amount (MMK)
-                  </span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={100}
-                    value={tier.rewardAmountMmk}
-                    onChange={(e) =>
-                      handleUpdateTier(tier.id, 'rewardAmountMmk', e.target.value)
-                    }
-                    className="w-full min-h-[36px] rounded-lg border border-[var(--border-soft)] bg-[var(--bg-surface)] px-2.5 font-mono-num text-xs font-bold text-amber-300 outline-none focus:border-amber-400/60"
-                  />
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => handleDeleteTier(tier.id)}
-                  aria-label="Delete tier"
-                  className="flex h-[36px] w-[36px] items-center justify-center rounded-lg border border-red-400/30 bg-red-500/10 text-red-300 hover:bg-red-500/20 cursor-pointer"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
         </div>
 
         {/* Customizable Referral Banner Background Image */}
@@ -383,7 +280,7 @@ export function AdminReferralManagerPanel({
                   Preview
                 </span>
                 <div className="text-[13px] font-extrabold text-white">
-                  သူငယ်ချင်း မိတ်ဆက်ပြီး Bonus ယူပါ
+                  1 Friend = +{formatMmk(Number(rewardAmount) || 0)} Instant Claim
                 </div>
                 <div className="text-[10px] text-purple-100/85">
                   {bannerImageUrl.trim() && bannerPreviewFailed
@@ -423,18 +320,24 @@ export function AdminReferralManagerPanel({
       </div>
 
       {/* Summary Stats */}
-      <div className="grid grid-cols-3 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-subtle)]/70 p-3 text-center">
           <div className="font-mono-num text-base font-extrabold text-[var(--ink-main)]">
             {referrals.length}
           </div>
           <div className="text-[10px] font-semibold text-[var(--ink-muted)]">Total Referrals</div>
         </div>
+        <div className="rounded-xl border border-amber-400/30 bg-[var(--bg-subtle)]/70 p-3 text-center">
+          <div className="font-mono-num text-base font-extrabold text-amber-300">
+            {claimableCount}
+          </div>
+          <div className="text-[10px] font-semibold text-amber-200/90">Claimable Now</div>
+        </div>
         <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-subtle)]/70 p-3 text-center">
           <div className="font-mono-num text-base font-extrabold text-emerald-300">
             {creditedCount}
           </div>
-          <div className="text-[10px] font-semibold text-[var(--ink-muted)]">Credited Friends</div>
+          <div className="text-[10px] font-semibold text-[var(--ink-muted)]">Claimed Friends</div>
         </div>
         <div className="rounded-xl border border-amber-400/25 bg-[var(--bg-subtle)]/70 p-3 text-center">
           <div className="font-mono-num text-sm sm:text-base font-extrabold text-amber-300">
@@ -468,7 +371,9 @@ export function AdminReferralManagerPanel({
                       {ref.referrerName}
                     </div>
                     <div className="font-mono-num text-[10px] text-[var(--ink-muted)]">
-                      {ref.referralCode || ref.referrerId} · {ref.creditedCount}/{ref.totalInvited} credited
+                      {ref.referralCode || ref.referrerId} · {ref.creditedCount} claimed
+                      {(ref.claimableCount || 0) > 0 ? ` · ${ref.claimableCount} claimable` : ''} /{' '}
+                      {ref.totalInvited} invited
                     </div>
                   </div>
                 </div>
@@ -493,6 +398,7 @@ export function AdminReferralManagerPanel({
           <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
             {referrals.slice(0, 50).map((rec) => {
               const isCredited = rec.status === 'credited';
+              const isClaimable = isReferralClaimable(rec, effectiveMinOrder);
               return (
                 <div
                   key={rec.id}
@@ -512,13 +418,20 @@ export function AdminReferralManagerPanel({
                     className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-mono-num text-[10px] font-bold ${
                       isCredited
                         ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-amber-500/15 text-amber-200'
+                        : isClaimable
+                          ? 'bg-amber-400/20 text-amber-300'
+                          : 'bg-slate-500/15 text-[var(--ink-muted)]'
                     }`}
                   >
                     {isCredited ? (
                       <>
                         <CheckCircle2 className="h-3 w-3" />
-                        <span>+{formatMmk(rec.rewardAmount)}</span>
+                        <span>Claimed +{formatMmk(rec.rewardAmount)}</span>
+                      </>
+                    ) : isClaimable ? (
+                      <>
+                        <Gift className="h-3 w-3" />
+                        <span>Claimable +{formatMmk(rec.rewardAmount)}</span>
                       </>
                     ) : (
                       <>

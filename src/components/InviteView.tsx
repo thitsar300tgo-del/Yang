@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -7,11 +7,11 @@ import {
   Copy,
   Gift,
   Link2,
+  Loader2,
   LogIn,
   RefreshCw,
   Send,
   Sparkles,
-  Trophy,
   UserPlus,
   Users,
   Wallet,
@@ -27,16 +27,19 @@ import { sanitizeMediaUrl } from '../utils/crypto';
 import {
   buildReferralLink,
   buildTelegramShareUrl,
+  computeReferralStats,
   formatReferralDate,
   generateReferralCode,
-  getReferralMilestoneProgress,
+  getPerMemberReferralReward,
   getStoredRefCode,
+  isReferralClaimable,
   maskReferredFriendName,
   normalizeReferralCode,
 } from '../utils/referral';
 
 interface InviteViewProps {
   user: UserAccount | null;
+  walletBalance?: number;
   referralCode: string;
   referredBy: string | null;
   settings: ReferralSettings;
@@ -46,12 +49,21 @@ interface InviteViewProps {
   referralError?: string | null;
   onRefresh: () => Promise<{ ok: boolean; error?: string; referralCode: string } | void> | void;
   onApplyReferralCode: (code: string) => Promise<{ ok: boolean; error?: string }>;
+  onClaimBonuses: (referralId?: string) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    claimedCount?: number;
+    claimedAmountMmk?: number;
+    walletBalance?: number;
+    error?: string;
+  }>;
   onOpenAuth: () => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
 export function InviteView({
   user,
+  walletBalance = 0,
   referralCode,
   referredBy,
   settings,
@@ -61,6 +73,7 @@ export function InviteView({
   referralError = null,
   onRefresh,
   onApplyReferralCode,
+  onClaimBonuses,
   onOpenAuth,
   onNotify,
 }: InviteViewProps) {
@@ -68,7 +81,10 @@ export function InviteView({
   const [copiedLink, setCopiedLink] = useState(false);
   const [applyInput, setApplyInput] = useState('');
   const [applying, setApplying] = useState(false);
+  const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [claimFeedbackError, setClaimFeedbackError] = useState<string | null>(null);
   const applyLockRef = useRef(false);
+  const claimLockRef = useRef(false);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
 
   const safeBannerUrl = sanitizeMediaUrl(settings.bannerImageUrl);
@@ -83,14 +99,31 @@ export function InviteView({
     : '';
   const shareLink = effectiveCode ? buildReferralLink(effectiveCode) : '';
 
-  const milestone = getReferralMilestoneProgress(settings, stats.successfulFriends);
-  const highestTierReward =
-    milestone.tiers[milestone.tiers.length - 1]?.rewardAmountMmk ??
-    settings.rewardAmountMmk ??
-    0;
+  const perMemberRewardMmk = getPerMemberReferralReward(settings);
+  const derivedStats = useMemo(
+    () => computeReferralStats(referrals, settings.minOrderAmountMmk),
+    [referrals, settings.minOrderAmountMmk],
+  );
+  // Prefer derived client-matched counts when referrals are loaded, falling back to server stats
+  const effectiveStats: CustomerReferralStats =
+    referrals.length > 0
+      ? derivedStats
+      : {
+          totalInvited: stats.totalInvited ?? 0,
+          claimableCount: stats.claimableCount ?? 0,
+          claimableAmountMmk: stats.claimableAmountMmk ?? 0,
+          pendingCount: stats.pendingCount ?? 0,
+          claimedCount: stats.claimedCount ?? stats.successfulFriends ?? 0,
+          successfulFriends: stats.successfulFriends ?? 0,
+          totalEarnedMmk: stats.totalEarnedMmk ?? 0,
+        };
+
+  const canClaimNow = effectiveStats.claimableCount >= 1 && effectiveStats.claimableAmountMmk > 0;
+  const isClaimingAny = claimingId !== null;
+
   const telegramShareUrl =
     effectiveCode && shareLink
-      ? buildTelegramShareUrl(shareLink, effectiveCode, highestTierReward)
+      ? buildTelegramShareUrl(shareLink, effectiveCode, perMemberRewardMmk)
       : '';
 
   useEffect(() => {
@@ -103,6 +136,7 @@ export function InviteView({
   }, [referredBy, effectiveCode]);
 
   const handleRefreshClick = async () => {
+    setClaimFeedbackError(null);
     const res = await onRefresh();
     if (res && typeof res === 'object' && 'ok' in res) {
       if (res.ok) {
@@ -170,6 +204,39 @@ export function InviteView({
     }
   };
 
+  const handleClaim = async (referralId?: string) => {
+    if (claimLockRef.current || isClaimingAny) return;
+    if (!canClaimNow && !referralId) return;
+
+    claimLockRef.current = true;
+    setClaimingId(referralId || '__all__');
+    setClaimFeedbackError(null);
+    try {
+      const res = await onClaimBonuses(referralId);
+      if (res.ok) {
+        const creditedAmt = res.claimedAmountMmk ?? 0;
+        const creditedCount = res.claimedCount ?? 1;
+        const balText =
+          typeof res.walletBalance === 'number'
+            ? ` · Wallet: ${formatMmk(res.walletBalance)}`
+            : '';
+        onNotify(
+          `Bonus +${formatMmk(creditedAmt)} (${creditedCount} ${
+            creditedCount === 1 ? 'friend' : 'friends'
+          }) ကို Wallet ထဲသို့ ချက်ချင်း ထည့်သွင်းပြီးပါပြီ${balText}`,
+          'success',
+        );
+      } else {
+        const msg = res.error || 'Bonus ထုတ်ယူ၍မရပါ။ ထပ်မံကြိုးစားပါ။';
+        setClaimFeedbackError(msg);
+        onNotify(msg, res.duplicate ? 'warn' : 'error');
+      }
+    } finally {
+      claimLockRef.current = false;
+      setClaimingId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Hero Banner with optional Admin Background Image */}
@@ -197,21 +264,21 @@ export function InviteView({
           <div className="space-y-1.5">
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/35 bg-amber-400/15 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-200 backdrop-blur-xs">
               <Sparkles className="h-3 w-3" />
-              သူငယ်ချင်း မိတ်ဆက်ကုတ်
+              Instant Per-Friend Bonus
             </span>
             <h1 className="text-[18px] sm:text-[20px] font-extrabold leading-snug text-white drop-shadow-xs">
-              သူငယ်ချင်း မိတ်ဆက်ပြီး Bonus ယူပါ
+              သူငယ်ချင်း ၁ ယောက် = +{formatMmk(perMemberRewardMmk)} ချက်ချင်း Claim နိုင်သည်
             </h1>
             <p className="text-[12px] leading-relaxed text-purple-100/90 drop-shadow-xs">
               သူငယ်ချင်းတစ်ယောက် ပထမဆုံး{' '}
               <span className="font-bold text-amber-200 font-mono-num">
                 {formatMmk(settings.minOrderAmountMmk)}
               </span>{' '}
-              နှင့်အထက် ဝယ်ယူ / Recharge လုပ်ပြီးတာနဲ့ အဆင့်လိုက် Bonus{' '}
+              နှင့်အထက် ဝယ်ယူ / Recharge လုပ်ပြီးတာနဲ့{' '}
               <span className="font-bold text-amber-300 font-mono-num">
-                +{formatMmk(highestTierReward)}
+                +{formatMmk(perMemberRewardMmk)}
               </span>{' '}
-              အထိ Wallet ထဲသို့ အလိုအလျောက် ထည့်သွင်းပေးပါမည်။
+              ကို ချက်ချင်း Claim နိုင်ပါသည်။ (စောင့်ဆိုင်းရန် မလိုပါ — 1 friend = instant claim)
             </p>
           </div>
 
@@ -236,7 +303,7 @@ export function InviteView({
             သင့်ကိုယ်ပိုင် Invite Code ကို ရယူရန် Login ဝင်ပါ
           </h2>
           <p className="mt-1 text-[12px] text-[var(--ink-muted)]">
-            အကောင့်ဝင်ပြီးသည်နှင့် သူငယ်ချင်းများကို ဖိတ်ခေါ်ရန် YY-XXXX ကုတ်နှင့် Share Link ရရှိပါမည်။
+            အကောင့်ဝင်ပြီးသည်နှင့် သူငယ်ချင်း ၁ ယောက် = +{formatMmk(perMemberRewardMmk)} ချက်ချင်း Claim နိုင်သော YY-XXXX ကုတ် ရရှိပါမည်။
           </p>
           <button
             type="button"
@@ -249,6 +316,134 @@ export function InviteView({
         </section>
       ) : (
         <>
+          {/* Instant Claim Bonus Card */}
+          <section
+            className={`rounded-2xl border p-4 backdrop-blur-md space-y-3 transition-colors ${
+              canClaimNow
+                ? 'border-amber-400/50 bg-gradient-to-br from-amber-500/15 via-[var(--bg-surface)]/95 to-purple-950/50 shadow-[0_8px_28px_rgba(245,158,11,0.16)]'
+                : 'border-[var(--border-soft)] bg-[var(--bg-surface)]/95'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Instant Bonus Claim</span>
+                </div>
+                <div className="font-mono-num text-[22px] font-extrabold text-amber-300">
+                  +{formatMmk(effectiveStats.claimableAmountMmk)}
+                </div>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  {canClaimNow ? (
+                    <>
+                      <span className="font-bold text-emerald-300 font-mono-num">
+                        {effectiveStats.claimableCount}
+                      </span>{' '}
+                      {effectiveStats.claimableCount === 1 ? 'friend' : 'friends'} ready to claim now ·
+                      Current wallet:{' '}
+                      <span className="font-semibold text-[var(--ink-main)] font-mono-num">
+                        {formatMmk(walletBalance)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      သူငယ်ချင်း ၁ ယောက် {formatMmk(settings.minOrderAmountMmk)} အထက် Order / Recharge ပြီးတာနဲ့{' '}
+                      <span className="font-semibold text-amber-200 font-mono-num">
+                        +{formatMmk(perMemberRewardMmk)}
+                      </span>{' '}
+                      ကို ချက်ချင်း Claim နိုင်ပါမည်။
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleClaim()}
+                disabled={!canClaimNow || isClaimingAny}
+                className={`inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-5 text-xs font-extrabold transition-all active:scale-[0.98] ${
+                  canClaimNow && !isClaimingAny
+                    ? 'bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-400 text-[#1c102e] shadow-md hover:brightness-105 cursor-pointer'
+                    : 'border border-[var(--border-soft)] bg-[var(--bg-subtle)] text-[var(--ink-muted)] opacity-60 cursor-not-allowed'
+                }`}
+              >
+                {claimingId === '__all__' ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Claiming...</span>
+                  </>
+                ) : (
+                  <>
+                    <Gift className="h-4 w-4" />
+                    <span>
+                      {canClaimNow
+                        ? `Claim +${formatMmk(effectiveStats.claimableAmountMmk)}`
+                        : 'Claim Bonus (0)'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {claimFeedbackError && (
+              <div className="flex items-start gap-2 rounded-xl border border-red-400/35 bg-red-500/12 px-3 py-2 text-[11px] text-red-200">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+                <span className="leading-snug">{claimFeedbackError}</span>
+              </div>
+            )}
+          </section>
+
+          {/* 4 Clear Stats Cards */}
+          <section className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
+              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-purple-500/15 text-purple-300">
+                <UserPlus className="h-4 w-4" />
+              </div>
+              <div className="font-mono-num text-[17px] font-extrabold text-[var(--ink-main)]">
+                {effectiveStats.totalInvited}
+              </div>
+              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight">
+                Total Friends
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-amber-400/35 bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
+              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300">
+                <Gift className="h-4 w-4" />
+              </div>
+              <div className="font-mono-num text-[17px] font-extrabold text-amber-300">
+                {effectiveStats.claimableCount}
+              </div>
+              <div className="text-[10px] font-semibold text-amber-200/90 leading-tight truncate">
+                Claimable ({effectiveStats.claimableAmountMmk.toLocaleString('en-US')})
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-400/25 bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
+              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300">
+                <Wallet className="h-4 w-4" />
+              </div>
+              <div className="font-mono-num text-[17px] font-extrabold text-emerald-300">
+                {effectiveStats.claimedCount}
+              </div>
+              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight truncate">
+                Claimed ({effectiveStats.totalEarnedMmk.toLocaleString('en-US')})
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
+              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-slate-500/15 text-slate-300">
+                <Clock className="h-4 w-4" />
+              </div>
+              <div className="font-mono-num text-[17px] font-extrabold text-[var(--ink-main)]">
+                {effectiveStats.pendingCount}
+              </div>
+              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight">
+                Pending
+              </div>
+            </div>
+          </section>
+
           {/* Unique Referral Code Card */}
           <section className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md space-y-2.5">
             <div className="flex items-center justify-between gap-2">
@@ -329,129 +524,6 @@ export function InviteView({
             </div>
           </section>
 
-          {/* 3 Compact Stats Cards */}
-          <section className="grid grid-cols-3 gap-2.5">
-            <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
-              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-purple-500/15 text-purple-300">
-                <UserPlus className="h-4 w-4" />
-              </div>
-              <div className="font-mono-num text-[17px] font-extrabold text-[var(--ink-main)]">
-                {stats.totalInvited}
-              </div>
-              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight">
-                Total Invited
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
-              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300">
-                <CheckCircle2 className="h-4 w-4" />
-              </div>
-              <div className="font-mono-num text-[17px] font-extrabold text-emerald-300">
-                {stats.successfulFriends}
-              </div>
-              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight">
-                Successful Friends
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-amber-400/25 bg-[var(--bg-surface)]/95 p-3 text-center backdrop-blur-md">
-              <div className="mx-auto mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300">
-                <Wallet className="h-4 w-4" />
-              </div>
-              <div className="font-mono-num text-[14px] sm:text-[16px] font-extrabold text-amber-300 truncate">
-                {stats.totalEarnedMmk.toLocaleString('en-US')}
-              </div>
-              <div className="text-[10px] font-semibold text-[var(--ink-muted)] leading-tight">
-                Earned (MMK)
-              </div>
-            </div>
-          </section>
-
-          {/* Compact Milestone Progress Bar & Tier List */}
-          <section className="rounded-2xl border border-amber-400/20 bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-main)]">
-                <Trophy className="h-4 w-4 text-amber-300" />
-                <span>Bonus Milestones (အဆင့်လိုက် ဆုကြေးများ)</span>
-              </div>
-              <span className="font-mono-num text-[11px] font-bold text-amber-300">
-                {milestone.currentCount}/{milestone.maxTarget} Friends
-              </span>
-            </div>
-
-            {/* Progress Track */}
-            <div className="space-y-1.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] border border-[var(--border-soft)]">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-purple-500 via-amber-400 to-yellow-300 transition-all duration-500"
-                  style={{ width: `${milestone.progressPercent}%` }}
-                />
-              </div>
-              <div className="text-[11px] text-[var(--ink-muted)]">
-                {milestone.nextTier ? (
-                  <>
-                    နောက်ထပ်{' '}
-                    <span className="font-bold text-amber-300 font-mono-num">
-                      {milestone.remainingFriends}
-                    </span>{' '}
-                    ဦး ထပ်မံအောင်မြင်ပါက{' '}
-                    <span className="font-bold text-amber-200 font-mono-num">
-                      +{formatMmk(milestone.nextTier.rewardAmountMmk)}
-                    </span>{' '}
-                    Bonus ရရှိမည်။
-                  </>
-                ) : (
-                  <span className="font-semibold text-emerald-300">
-                    အမြင့်ဆုံး Milestone အဆင့်သို့ ရောက်ရှိပြီးပါပြီ! 🎉
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Tier Cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {milestone.tiers.map((tier) => {
-                const reached = milestone.currentCount >= tier.requiredFriends;
-                const isNext = milestone.nextTier?.id === tier.id;
-                return (
-                  <div
-                    key={tier.id}
-                    className={`rounded-xl border px-3 py-2.5 transition-colors ${
-                      reached
-                        ? 'border-emerald-400/40 bg-emerald-500/12'
-                        : isNext
-                          ? 'border-amber-400/45 bg-amber-400/10'
-                          : 'border-[var(--border-soft)] bg-[var(--bg-subtle)]/65'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[10px] font-bold text-[var(--ink-muted)]">
-                        {tier.requiredFriends} {tier.requiredFriends === 1 ? 'Friend' : 'Friends'}
-                      </span>
-                      {reached ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
-                      ) : isNext ? (
-                        <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                      ) : null}
-                    </div>
-                    <div
-                      className={`mt-1 font-mono-num text-[13px] font-extrabold ${
-                        reached
-                          ? 'text-emerald-300'
-                          : isNext
-                            ? 'text-amber-300'
-                            : 'text-[var(--ink-main)]'
-                      }`}
-                    >
-                      +{formatMmk(tier.rewardAmountMmk)}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
           {/* Optional Apply Friend's Code (only if not yet referred) */}
           {!referredBy ? (
             <section className="rounded-2xl border border-purple-400/25 bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md space-y-2.5">
@@ -487,11 +559,16 @@ export function InviteView({
             </div>
           )}
 
-          {/* 3-Step Burmese Guide */}
+          {/* 3-Step Instant Claim Guide */}
           <section className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md space-y-3">
-            <h2 className="text-xs font-bold text-[var(--ink-main)]">
-              အလုပ်လုပ်ပုံ (၃ ဆင့်)
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-bold text-[var(--ink-main)]">
+                အလုပ်လုပ်ပုံ (၃ ဆင့်)
+              </h2>
+              <span className="font-mono-num text-[11px] font-bold text-amber-300">
+                +{formatMmk(perMemberRewardMmk)} / friend
+              </span>
+            </div>
             <div className="space-y-2.5">
               {[
                 {
@@ -506,8 +583,8 @@ export function InviteView({
                 },
                 {
                   step: '3',
-                  title: `Wallet ထဲသို့ အဆင့်လိုက် Bonus (+${formatMmk(highestTierReward)} အထိ) ရယူပါ`,
-                  desc: 'Order / Recharge အတည်ပြုပြီးတာနဲ့ သင့် Wallet ထဲသို့ အလိုအလျောက် ထည့်သွင်းပေးပါမည်။',
+                  title: `1 friend = +${formatMmk(perMemberRewardMmk)} ချက်ချင်း Claim ပါ`,
+                  desc: 'စောင့်ဆိုင်းရန် မလိုပါ — အထက်ပါ Claim Bonus ခလုတ်ကို နှိပ်သည်နှင့် Wallet ထဲသို့ ချက်ချင်း ဝင်ပါမည်။',
                 },
               ].map((item) => (
                 <div
@@ -530,14 +607,14 @@ export function InviteView({
             </div>
           </section>
 
-          {/* Recent Referral History */}
+          {/* Referred Friends History */}
           <section className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-bold text-[var(--ink-main)]">
-                Recent Referral History
+                Referred Friends
               </h2>
               <span className="font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">
-                {referrals.length} items
+                {referrals.length} {referrals.length === 1 ? 'friend' : 'friends'}
               </span>
             </div>
 
@@ -548,17 +625,23 @@ export function InviteView({
                   ဖိတ်ခေါ်ထားသော သူငယ်ချင်း မရှိသေးပါ
                 </p>
                 <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                  သင့် Invite Link ကို မျှဝေပြီး Bonus စတင်ရယူလိုက်ပါ။
+                  သင့် Invite Link ကို မျှဝေပြီး သူငယ်ချင်း ၁ ယောက်ချင်းစီအတွက် Bonus ချက်ချင်း ရယူလိုက်ပါ။
                 </p>
               </div>
             ) : (
               <div className="space-y-2">
                 {referrals.map((rec) => {
-                  const isCredited = rec.status === 'credited';
+                  const isClaimed = rec.status === 'credited';
+                  const isClaimable = isReferralClaimable(rec, settings.minOrderAmountMmk);
+                  const isClaimingThis = claimingId === rec.id;
                   return (
                     <div
                       key={rec.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-subtle)]/70 px-3 py-2.5"
+                      className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${
+                        isClaimable
+                          ? 'border-amber-400/40 bg-amber-400/10'
+                          : 'border-[var(--border-soft)] bg-[var(--bg-subtle)]/70'
+                      }`}
                     >
                       <div className="min-w-0">
                         <div className="truncate text-[12px] font-bold text-[var(--ink-main)]">
@@ -566,27 +649,38 @@ export function InviteView({
                         </div>
                         <div className="mt-0.5 text-[10px] text-[var(--ink-muted)]">
                           {formatReferralDate(rec.createdAt)}
+                          {isClaimable && rec.qualifyingRef
+                            ? ` · Qualified (${rec.qualifyingRef})`
+                            : !isClaimed
+                              ? ` · Waiting for ${formatMmk(settings.minOrderAmountMmk)}+`
+                              : ''}
                         </div>
                       </div>
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 font-mono-num text-[10px] font-bold ${
-                          isCredited
-                            ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
-                            : 'border border-amber-400/30 bg-amber-500/15 text-amber-200'
-                        }`}
-                      >
-                        {isCredited ? (
-                          <>
-                            <CheckCircle2 className="h-3 w-3" />
-                            <span>Credited +{rec.rewardAmount.toLocaleString('en-US')} MMK</span>
-                          </>
-                        ) : (
-                          <>
-                            <Clock className="h-3 w-3" />
-                            <span>Pending</span>
-                          </>
-                        )}
-                      </span>
+                      {isClaimed ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1 font-mono-num text-[10px] font-bold text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          <span>Claimed +{rec.rewardAmount.toLocaleString('en-US')} MMK</span>
+                        </span>
+                      ) : isClaimable ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleClaim(rec.id)}
+                          disabled={isClaimingAny}
+                          className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-gradient-to-r from-amber-400 to-yellow-400 px-3 font-mono-num text-[10px] font-extrabold text-[#1c102e] shadow-sm transition-all hover:brightness-105 active:scale-[0.98] cursor-pointer disabled:opacity-60"
+                        >
+                          {isClaimingThis ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Gift className="h-3 w-3" />
+                          )}
+                          <span>Claim +{rec.rewardAmount.toLocaleString('en-US')}</span>
+                        </button>
+                      ) : (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-soft)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono-num text-[10px] font-bold text-[var(--ink-muted)]">
+                          <Clock className="h-3 w-3" />
+                          <span>Pending</span>
+                        </span>
+                      )}
                     </div>
                   );
                 })}

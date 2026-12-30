@@ -11,8 +11,6 @@ export const REFERRAL_STORAGE_KEY = 'yanyan_ref_code_v1';
 
 export const DEFAULT_REFERRAL_TIERS: ReferralTier[] = [
   { id: 'tier-1', requiredFriends: 1, rewardAmountMmk: 1000 },
-  { id: 'tier-2', requiredFriends: 2, rewardAmountMmk: 1500 },
-  { id: 'tier-3', requiredFriends: 3, rewardAmountMmk: 2000 },
 ];
 
 export const DEFAULT_REFERRAL_SETTINGS: ReferralSettings = {
@@ -65,19 +63,13 @@ export function sanitizeReferralTiers(
   raw: unknown,
   fallbackRewardMmk = DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk,
 ): ReferralTier[] {
+  const cleanFallback =
+    Number.isFinite(fallbackRewardMmk) && fallbackRewardMmk >= 0
+      ? Math.min(Math.round(fallbackRewardMmk), 1_000_000)
+      : DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk;
+
   if (!Array.isArray(raw)) {
-    const cleanFallback =
-      Number.isFinite(fallbackRewardMmk) && fallbackRewardMmk > 0
-        ? Math.min(Math.round(fallbackRewardMmk), 1_000_000)
-        : DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk;
-    if (cleanFallback !== DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk) {
-      return [
-        { id: 'tier-1', requiredFriends: 1, rewardAmountMmk: cleanFallback },
-        { id: 'tier-2', requiredFriends: 2, rewardAmountMmk: cleanFallback + 500 },
-        { id: 'tier-3', requiredFriends: 3, rewardAmountMmk: cleanFallback + 1000 },
-      ];
-    }
-    return DEFAULT_REFERRAL_TIERS.map((t) => ({ ...t }));
+    return [{ id: 'tier-1', requiredFriends: 1, rewardAmountMmk: cleanFallback }];
   }
 
   const byCount = new Map<number, ReferralTier>();
@@ -107,7 +99,7 @@ export function sanitizeReferralTiers(
     (a, b) => a.requiredFriends - b.requiredFriends,
   );
   if (sorted.length === 0) {
-    return DEFAULT_REFERRAL_TIERS.map((t) => ({ ...t }));
+    return [{ id: 'tier-1', requiredFriends: 1, rewardAmountMmk: cleanFallback }];
   }
   return sorted.slice(0, 20);
 }
@@ -121,13 +113,21 @@ export function sanitizeReferralSettings(raw: unknown): ReferralSettings {
   }
   const obj = raw as Record<string, unknown>;
   const enabled = obj.enabled !== false;
-  const rewardNum = Number(obj.rewardAmountMmk ?? obj.reward_amount_mmk);
+  const rewardRaw = obj.rewardAmountMmk ?? obj.reward_amount_mmk;
+  const hasExplicitReward =
+    rewardRaw !== undefined &&
+    rewardRaw !== null &&
+    rewardRaw !== '' &&
+    Number.isFinite(Number(rewardRaw)) &&
+    Number(rewardRaw) >= 0;
   const minNum = Number(obj.minOrderAmountMmk ?? obj.min_order_amount_mmk);
-  const baseReward =
-    Number.isFinite(rewardNum) && rewardNum >= 0
-      ? Math.min(Math.round(rewardNum), 1_000_000)
-      : DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk;
-  const tiers = sanitizeReferralTiers(obj.tiers, baseReward);
+  const parsedTiers = sanitizeReferralTiers(
+    obj.tiers,
+    hasExplicitReward ? Number(rewardRaw) : DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk,
+  );
+  const baseReward = hasExplicitReward
+    ? Math.min(Math.round(Number(rewardRaw)), 1_000_000)
+    : parsedTiers[0]?.rewardAmountMmk ?? DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk;
   const rawBanner =
     typeof obj.bannerImageUrl === 'string'
       ? obj.bannerImageUrl
@@ -138,35 +138,112 @@ export function sanitizeReferralSettings(raw: unknown): ReferralSettings {
 
   return {
     enabled,
-    rewardAmountMmk: tiers[0]?.rewardAmountMmk ?? baseReward,
+    rewardAmountMmk: baseReward,
     minOrderAmountMmk:
       Number.isFinite(minNum) && minNum >= 0
         ? Math.min(Math.round(minNum), 50_000_000)
         : DEFAULT_REFERRAL_SETTINGS.minOrderAmountMmk,
-    tiers,
+    tiers: [{ id: 'tier-1', requiredFriends: 1, rewardAmountMmk: baseReward }],
     bannerImageUrl,
   };
 }
 
+export function getPerMemberReferralReward(
+  settings?: Partial<ReferralSettings> | null,
+): number {
+  const direct = Number(settings?.rewardAmountMmk);
+  if (Number.isFinite(direct) && direct > 0) {
+    return Math.min(Math.round(direct), 1_000_000);
+  }
+  const firstTier = Number(settings?.tiers?.[0]?.rewardAmountMmk);
+  if (Number.isFinite(firstTier) && firstTier > 0) {
+    return Math.min(Math.round(firstTier), 1_000_000);
+  }
+  if (direct === 0) return 0;
+  return DEFAULT_REFERRAL_SETTINGS.rewardAmountMmk;
+}
+
+export function isReferralClaimable(
+  rec: ReferralRecord,
+  minOrderAmountMmk = 0,
+): boolean {
+  if (!rec || rec.status === 'credited') return false;
+  const reward = Math.max(0, Math.round(Number(rec.rewardAmount) || 0));
+  if (reward <= 0) return false;
+  if (rec.status === 'claimable') return true;
+  // Backward-compatible check when DB check constraint hasn't been migrated yet:
+  // a pending record with qualifying_ref and qualifying_amount >= minOrderAmountMmk is immediately claimable.
+  const threshold = Math.max(0, Number(minOrderAmountMmk) || 0);
+  const qualifiedAmt = Number(rec.qualifyingAmount) || 0;
+  return Boolean(rec.qualifyingRef) && qualifiedAmt > 0 && qualifiedAmt >= threshold;
+}
+
+export function emptyCustomerReferralStats(): CustomerReferralStats {
+  return {
+    totalInvited: 0,
+    claimableCount: 0,
+    claimableAmountMmk: 0,
+    pendingCount: 0,
+    claimedCount: 0,
+    successfulFriends: 0,
+    totalEarnedMmk: 0,
+  };
+}
+
+export function evaluateInstantReferralClaimBatch(params: {
+  records: ReferralRecord[];
+  minOrderAmountMmk: number;
+  targetReferralId?: string;
+  alreadyCreditedLedgerIds?: Set<string>;
+  referrerIds?: string[];
+}): {
+  eligible: ReferralRecord[];
+  totalAmountMmk: number;
+  skippedAlreadyCredited: string[];
+} {
+  const targetId = params.targetReferralId?.trim() || '';
+  const ledger = params.alreadyCreditedLedgerIds || new Set<string>();
+  const referrerSet = new Set((params.referrerIds || []).filter(Boolean));
+  const eligible: ReferralRecord[] = [];
+  const skippedAlreadyCredited: string[] = [];
+  let totalAmountMmk = 0;
+
+  for (const rec of params.records) {
+    if (targetId && rec.id !== targetId) continue;
+    if (rec.status === 'credited') continue;
+    if (!isReferralClaimable(rec, params.minOrderAmountMmk)) continue;
+    if (
+      rec.referrerId &&
+      rec.referredUserId &&
+      rec.referrerId === rec.referredUserId
+    ) {
+      continue;
+    }
+    if (referrerSet.size > 0 && referrerSet.has(rec.referredUserId)) {
+      continue;
+    }
+    const ledgerId = `wh-ref-user-${(rec.referredUserId || rec.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+    if (ledger.has(ledgerId)) {
+      skippedAlreadyCredited.push(rec.id);
+      continue;
+    }
+    const reward = Math.max(0, Math.round(Number(rec.rewardAmount) || 0));
+    if (reward <= 0) continue;
+    eligible.push(rec);
+    totalAmountMmk += reward;
+  }
+
+  return { eligible, totalAmountMmk, skippedAlreadyCredited };
+}
+
 export function getTierRewardForFriendCount(
   settings: ReferralSettings,
-  qualifiedFriendCount: number,
+  _qualifiedFriendCount?: number,
 ): { rewardAmountMmk: number; matchedTier: ReferralTier | null } {
-  const tiers = sanitizeReferralTiers(settings.tiers, settings.rewardAmountMmk);
-  const count = Math.max(1, Math.round(qualifiedFriendCount));
-  const exact = tiers.find((t) => t.requiredFriends === count);
-  if (exact) {
-    return { rewardAmountMmk: exact.rewardAmountMmk, matchedTier: exact };
-  }
-  // If between tiers or above the highest tier, use the highest reached tier reward
-  const reached = tiers.filter((t) => t.requiredFriends <= count);
-  if (reached.length > 0) {
-    const highest = reached[reached.length - 1];
-    return { rewardAmountMmk: highest.rewardAmountMmk, matchedTier: highest };
-  }
+  const rewardAmountMmk = getPerMemberReferralReward(settings);
   return {
-    rewardAmountMmk: tiers[0]?.rewardAmountMmk ?? settings.rewardAmountMmk ?? 0,
-    matchedTier: tiers[0] || null,
+    rewardAmountMmk,
+    matchedTier: { id: 'instant-per-friend', requiredFriends: 1, rewardAmountMmk },
   };
 }
 
@@ -181,19 +258,15 @@ export function getReferralMilestoneProgress(
   nextTier: ReferralTier | null;
   remainingFriends: number;
 } {
-  const tiers = sanitizeReferralTiers(settings.tiers, settings.rewardAmountMmk);
+  const rewardAmountMmk = getPerMemberReferralReward(settings);
   const currentCount = Math.max(0, Math.round(qualifiedFriendCount));
-  const maxTarget = tiers[tiers.length - 1]?.requiredFriends || 1;
-  const nextTier = tiers.find((t) => t.requiredFriends > currentCount) || null;
-  const remainingFriends = nextTier ? Math.max(0, nextTier.requiredFriends - currentCount) : 0;
-  const progressPercent = Math.min(100, Math.round((currentCount / maxTarget) * 100));
   return {
-    tiers,
+    tiers: [{ id: 'instant-per-friend', requiredFriends: 1, rewardAmountMmk }],
     currentCount,
-    maxTarget,
-    progressPercent,
-    nextTier,
-    remainingFriends,
+    maxTarget: 1,
+    progressPercent: currentCount >= 1 ? 100 : 0,
+    nextTier: null,
+    remainingFriends: 0,
   };
 }
 
@@ -243,28 +316,48 @@ export function buildReferralLink(code: string): string {
 export function buildTelegramShareUrl(link: string, code: string, rewardAmountMmk: number): string {
   const text =
     rewardAmountMmk > 0
-      ? `Yan Yan Gaming Shop မှာ ကျွန်တော့် Invite Code (${code}) နဲ့ အကောင့်ဖွင့်ပြီး ပထမဆုံး Order တင်လိုက်ရင် Bonus ${rewardAmountMmk.toLocaleString('en-US')} MMK အထိ ရရှိနိုင်ပါတယ် 🎮✨`
+      ? `Yan Yan Gaming Shop မှာ ကျွန်တော့် Invite Code (${code}) နဲ့ အကောင့်ဖွင့်ပြီး ပထမဆုံး Order / Recharge လုပ်လိုက်ရင် သူငယ်ချင်း ၁ ယောက် = +${rewardAmountMmk.toLocaleString('en-US')} MMK ချက်ချင်း Claim နိုင်ပါတယ် 🎮✨`
       : `Yan Yan Gaming Shop မှာ ကျွန်တော့် Invite Code (${code}) နဲ့ အကောင့်ဖွင့်ပြီး လျင်မြန်စွာ Top-Up လုပ်လိုက်ပါ 🎮✨`;
   return `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
 }
 
-export function computeReferralStats(records: ReferralRecord[]): CustomerReferralStats {
-  let successfulFriends = 0;
+export function computeReferralStats(
+  records: ReferralRecord[],
+  minOrderAmountMmk = 0,
+): CustomerReferralStats {
+  let claimableCount = 0;
+  let claimableAmountMmk = 0;
+  let pendingCount = 0;
+  let claimedCount = 0;
   let totalEarnedMmk = 0;
+
   for (const rec of records) {
     if (rec.status === 'credited') {
-      successfulFriends += 1;
-      totalEarnedMmk += Math.max(0, Number(rec.rewardAmount) || 0);
+      claimedCount += 1;
+      totalEarnedMmk += Math.max(0, Math.round(Number(rec.rewardAmount) || 0));
+    } else if (isReferralClaimable(rec, minOrderAmountMmk)) {
+      claimableCount += 1;
+      claimableAmountMmk += Math.max(0, Math.round(Number(rec.rewardAmount) || 0));
+    } else {
+      pendingCount += 1;
     }
   }
+
   return {
     totalInvited: records.length,
-    successfulFriends,
+    claimableCount,
+    claimableAmountMmk,
+    pendingCount,
+    claimedCount,
+    successfulFriends: claimedCount + claimableCount,
     totalEarnedMmk,
   };
 }
 
-export function computeTopReferrers(records: ReferralRecord[]): TopReferrerSummary[] {
+export function computeTopReferrers(
+  records: ReferralRecord[],
+  minOrderAmountMmk = 0,
+): TopReferrerSummary[] {
   const map = new Map<string, TopReferrerSummary>();
   for (const rec of records) {
     const key = rec.referrerId || rec.referrerCode || 'unknown';
@@ -273,6 +366,8 @@ export function computeTopReferrers(records: ReferralRecord[]): TopReferrerSumma
       referrerName: rec.referrerName || 'Customer',
       referralCode: rec.referrerCode,
       totalInvited: 0,
+      claimableCount: 0,
+      pendingCount: 0,
       creditedCount: 0,
       totalEarnedMmk: 0,
     };
@@ -285,7 +380,11 @@ export function computeTopReferrers(records: ReferralRecord[]): TopReferrerSumma
     }
     if (rec.status === 'credited') {
       existing.creditedCount += 1;
-      existing.totalEarnedMmk += Math.max(0, Number(rec.rewardAmount) || 0);
+      existing.totalEarnedMmk += Math.max(0, Math.round(Number(rec.rewardAmount) || 0));
+    } else if (isReferralClaimable(rec, minOrderAmountMmk)) {
+      existing.claimableCount = (existing.claimableCount || 0) + 1;
+    } else {
+      existing.pendingCount = (existing.pendingCount || 0) + 1;
     }
     map.set(key, existing);
   }
@@ -293,6 +392,7 @@ export function computeTopReferrers(records: ReferralRecord[]): TopReferrerSumma
     (a, b) =>
       b.totalEarnedMmk - a.totalEarnedMmk ||
       b.creditedCount - a.creditedCount ||
+      (b.claimableCount || 0) - (a.claimableCount || 0) ||
       b.totalInvited - a.totalInvited,
   );
 }

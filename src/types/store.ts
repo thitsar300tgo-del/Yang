@@ -203,7 +203,7 @@ export interface ReferralSettings {
   bannerImageUrl?: string;
 }
 
-export type ReferralStatus = 'pending' | 'credited';
+export type ReferralStatus = 'pending' | 'claimable' | 'credited';
 
 export interface ReferralRecord {
   id: string;
@@ -219,6 +219,7 @@ export interface ReferralRecord {
   qualifyingRef?: string;
   qualifyingAmount?: number;
   createdAt: string;
+  qualifiedAt?: string;
   creditedAt?: string;
 }
 
@@ -237,12 +238,18 @@ export interface TopReferrerSummary {
   referrerName: string;
   referralCode?: string;
   totalInvited: number;
+  claimableCount?: number;
+  pendingCount?: number;
   creditedCount: number;
   totalEarnedMmk: number;
 }
 
 export interface CustomerReferralStats {
   totalInvited: number;
+  claimableCount: number;
+  claimableAmountMmk: number;
+  pendingCount: number;
+  claimedCount: number;
   successfulFriends: number;
   totalEarnedMmk: number;
 }
