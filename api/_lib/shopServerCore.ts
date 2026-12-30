@@ -10241,7 +10241,7 @@ export async function handleCustomerReferral(
 // ---------------------------------------------------------------------------
 // Server-Authoritative Mini-Games Ticket & Session Arcade API
 // Exact pricing: 1 = 200 MMK, 5 = 950 MMK, 10 = 1,800 MMK
-// Exact reward tiers: 0 / 25 / 50 / 100 MMK (HARD MAX = 100 MMK per play)
+// Exact reward tiers: 0 / 15 / 40 / 99 MMK (HARD MAX = 99 MMK, strictly < 100 per play)
 // Unlimited plays: no daily play cap, no daily reward cap, no per-game cap
 // ---------------------------------------------------------------------------
 
@@ -10468,7 +10468,7 @@ function mapSessionRow(row: {
     status: row.status === 'completed' ? 'completed' : 'active',
     score: row.score === null || row.score === undefined ? null : Number(row.score),
     rewardTier: (row.reward_tier as GameRewardTier | null) || null,
-    rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Math.round(Number(row.reward_mmk) || 0))),
+    rewardMmk: Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, Math.round(Number(row.reward_mmk) || 0))),
     startedAt: row.started_at,
     completedAt: row.completed_at,
   };
@@ -10638,7 +10638,7 @@ export async function handleGamesStatus(authHeader: string): Promise<HandlerResu
           status: s.status,
           score: s.score,
           rewardTier: s.rewardTier,
-          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, s.rewardMmk || 0)),
+          rewardMmk: Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, s.rewardMmk || 0)),
           startedAt: s.startedAt,
           completedAt: s.completedAt,
         }));
@@ -10664,7 +10664,7 @@ export async function handleGamesStatus(authHeader: string): Promise<HandlerResu
         recentSessions,
         schemaNeedsMigration: ticketInfo.schemaNeedsMigration,
         unlimitedPlays: true,
-        maxRewardMmk: MAX_GAME_REWARD_MMK,
+        maxRewardMmk: Math.min(99, MAX_GAME_REWARD_MMK),
       },
     };
   } catch (err) {
@@ -11260,7 +11260,7 @@ export async function handleCompleteGameSession(
               gameId: sess.gameId,
               score: sess.score ?? 0,
               tier: sess.rewardTier ?? 'none',
-              rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, sess.rewardMmk || 0)),
+              rewardMmk: Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, sess.rewardMmk || 0)),
               walletBalance: freshAuth.walletBalance,
               ticketBalance,
               schemaNeedsMigration: true,
@@ -11277,9 +11277,9 @@ export async function handleCompleteGameSession(
           };
         }
 
-        // Strict server-side score clamping & reward calculation (hard max 100 MMK)
+        // Strict server-side score clamping & reward calculation (hard max 99 MMK, strictly < 100)
         const evaluated = evaluateGameReward(sess.gameId, rawScore);
-        const rewardMmk = Math.min(MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
+        const rewardMmk = Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
 
         // Mark completed FIRST before crediting wallet (one-time claim guarantee)
         sess.status = 'completed';
@@ -11360,7 +11360,7 @@ export async function handleCompleteGameSession(
           gameId: sessRow.game_id,
           score: Number(sessRow.score) || 0,
           tier: (sessRow.reward_tier as GameRewardTier) || 'none',
-          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Number(sessRow.reward_mmk) || 0)),
+          rewardMmk: Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, Number(sessRow.reward_mmk) || 0)),
           walletBalance: auth.walletBalance,
           ticketBalance: ticketInfo.ticketBalance,
           schemaNeedsMigration: false,
@@ -11383,7 +11383,7 @@ export async function handleCompleteGameSession(
     }
 
     const evaluated = evaluateGameReward(gameId, rawScore);
-    const rewardMmk = Math.min(MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
+    const rewardMmk = Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, evaluated.rewardMmk));
 
     // Atomic CAS mark completed FIRST so concurrent replays can never double-credit
     const completeRes = await supabaseAdmin
@@ -11424,7 +11424,7 @@ export async function handleCompleteGameSession(
           gameId,
           score: Number(reloadRes.data?.score) || evaluated.clampedScore,
           tier: (reloadRes.data?.reward_tier as GameRewardTier) || evaluated.tier,
-          rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, Number(reloadRes.data?.reward_mmk) || 0)),
+          rewardMmk: Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, Number(reloadRes.data?.reward_mmk) || 0)),
           walletBalance: latestAuth.ok ? latestAuth.walletBalance : auth.walletBalance,
           ticketBalance: ticketInfo.ticketBalance,
           schemaNeedsMigration: false,

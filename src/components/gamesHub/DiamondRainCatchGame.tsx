@@ -24,7 +24,7 @@ interface FloatingText {
 export function DiamondRainCatchEngine({ config, onFinish }: InternalGameEngineProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const finishedRef = useRef(false);
-  const [hud, setHud] = useState({ score: 0, timeLeft: config.durationSec || 45, combo: 0 });
+  const [hud, setHud] = useState({ score: 0, timeLeft: config.durationSec || 38, combo: 0 });
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -32,7 +32,7 @@ export function DiamondRainCatchEngine({ config, onFinish }: InternalGameEngineP
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const durationSec = config.durationSec || 45;
+    const durationSec = config.durationSec || 38;
     let rafId = 0;
     let lastTs = performance.now();
     let elapsed = 0;
@@ -168,23 +168,23 @@ export function DiamondRainCatchEngine({ config, onFinish }: InternalGameEngineP
       if (moveRight) targetBasketX = Math.min(0.91, targetBasketX + dt * 1.05);
       basketX += (targetBasketX - basketX) * Math.min(1, dt * 18);
 
-      // Spawner scales gently with elapsed time
-      const difficulty = 1 + (elapsed / durationSec) * 0.75;
+      // Spawner ramps aggressively from faster baseline to 2.3x peak
+      const difficulty = 1.15 + (elapsed / durationSec) * 1.15;
       spawnTimer -= dt;
       if (spawnTimer <= 0) {
-        spawnTimer = Math.max(0.28, 0.68 / difficulty);
+        spawnTimer = Math.max(0.21, 0.56 / difficulty);
         const r = Math.random();
         const kind: FallingItem['kind'] =
-          r < 0.22 ? 'bomb' : r < 0.4 ? 'sapphire' : 'diamond';
+          r < 0.31 ? 'bomb' : r < 0.47 ? 'sapphire' : 'diamond';
         items.push({
           id: nextId++,
           x: 0.08 + Math.random() * 0.84,
           y: -0.06,
-          speed: (0.28 + Math.random() * 0.16) * difficulty,
+          speed: (0.36 + Math.random() * 0.22) * difficulty,
           kind,
           rot: 0,
-          rotSpeed: (Math.random() - 0.5) * 2.5,
-          size: kind === 'sapphire' ? 18 : 16,
+          rotSpeed: (Math.random() - 0.5) * 3.2,
+          size: kind === 'sapphire' ? 16 : 15,
         });
       }
 
@@ -202,36 +202,39 @@ export function DiamondRainCatchEngine({ config, onFinish }: InternalGameEngineP
       ctx.arc(w * 0.82, h * 0.18, 34, 0, Math.PI * 2);
       ctx.fill();
 
-      // Basket geometry
+      // Tighter basket geometry
       const basketY = h - Math.max(58, h * 0.12);
-      const basketW = Math.min(108, Math.max(76, w * 0.2));
-      const basketH = 30;
+      const basketW = Math.min(86, Math.max(62, w * 0.155));
+      const basketH = 28;
       const bx = basketX * w;
 
       // Update & draw falling items
       for (let i = items.length - 1; i >= 0; i--) {
         const it = items[i];
         it.y += it.speed * dt;
+        if (it.kind === 'sapphire') {
+          it.x = Math.max(0.06, Math.min(0.94, it.x + Math.sin(elapsed * 4.5 + it.id) * 0.09 * dt));
+        }
         it.rot += it.rotSpeed * dt;
         const ix = it.x * w;
         const iy = it.y * h;
 
         const caught =
-          iy >= basketY - basketH * 0.65 &&
-          iy <= basketY + basketH * 0.7 &&
-          Math.abs(ix - bx) <= basketW * 0.58;
+          iy >= basketY - basketH * 0.6 &&
+          iy <= basketY + basketH * 0.65 &&
+          Math.abs(ix - bx) <= basketW * 0.5;
 
         if (caught) {
           if (it.kind === 'bomb') {
-            score = Math.max(0, score - 15);
+            score = Math.max(0, score - 25);
             combo = 0;
-            flashRed = 0.65;
+            flashRed = 0.72;
             gamesAudio.loss();
-            floats.push({ x: ix, y: iy - 12, text: '-15', color: '#f87171', life: 0.7 });
+            floats.push({ x: ix, y: iy - 12, text: '-25', color: '#f87171', life: 0.7 });
           } else {
             combo += 1;
-            const bonus = combo >= 5 ? 5 : 0;
-            const pts = (it.kind === 'sapphire' ? 25 : 10) + bonus;
+            const bonus = combo >= 7 ? 5 : 0;
+            const pts = (it.kind === 'sapphire' ? 22 : 10) + bonus;
             score += pts;
             gamesAudio.gem(combo);
             floats.push({
@@ -340,7 +343,7 @@ export function DiamondRainCatchEngine({ config, onFinish }: InternalGameEngineP
       />
 
       <div className="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/65 pointer-events-none">
-        Drag / Move mouse / ← → arrows · Catch cyan &amp; gold gems, dodge bombs
+        Drag / arrows · Catch cyan (+10) &amp; gold (+22) · Combo x7 bonus · Dodge bombs (-25)
       </div>
     </div>
   );

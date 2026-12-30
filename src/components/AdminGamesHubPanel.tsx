@@ -3,7 +3,9 @@ import { Gamepad2, Infinity as InfinityIcon, RotateCcw, Save, Ticket } from 'luc
 import { formatMmk } from '../data/catalog';
 import type { GamesHubSettings, MiniGameId } from '../types/store';
 import {
+  GAME_REWARD_AMOUNTS,
   GAME_TICKET_PACKS,
+  MAX_GAME_REWARD_MMK,
   MINI_GAME_ORDER,
   createDefaultGamesHubSettings,
   sanitizeGamesHubSettings,
@@ -118,7 +120,9 @@ export function AdminGamesHubPanel({
         <div className="text-[11px] text-[var(--ink-muted)] flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>Play cost: 1 ticket</span>
           <span>·</span>
-          <span>Reward tiers: 25 / 50 / 100 MMK (Hard max 100 MMK)</span>
+          <span>
+            Reward tiers: {GAME_REWARD_AMOUNTS.bronze} / {GAME_REWARD_AMOUNTS.silver} / {GAME_REWARD_AMOUNTS.gold} MMK (Hard max {MAX_GAME_REWARD_MMK} MMK)
+          </span>
           <span>·</span>
           <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
             <InfinityIcon className="w-3.5 h-3.5" />
@@ -162,7 +166,7 @@ export function AdminGamesHubPanel({
                   {g.name} — {g.myanmarName}
                 </div>
                 <div className="text-[11px] text-[var(--ink-muted)] font-mono-num">
-                  Bronze {g.tierThresholds.bronze}+ (25) · Silver {g.tierThresholds.silver}+ (50) · Gold {g.tierThresholds.gold}+ (100 MMK)
+                  Bronze {g.tierThresholds.bronze}+ ({GAME_REWARD_AMOUNTS.bronze}) · Silver {g.tierThresholds.silver}+ ({GAME_REWARD_AMOUNTS.silver}) · Gold {g.tierThresholds.gold}+ ({GAME_REWARD_AMOUNTS.gold} MMK)
                 </div>
               </div>
               <button

@@ -20,7 +20,9 @@ import type {
 } from '../../types/store';
 import { gamesAudio } from '../../utils/gamesAudio';
 import {
+  GAME_REWARD_AMOUNTS,
   GAME_TICKET_PACKS,
+  MAX_GAME_REWARD_MMK,
   MINI_GAME_ORDER,
   sanitizeGamesHubSettings,
 } from '../../utils/gamesHub';
@@ -156,7 +158,9 @@ export function GamesHubView({
               <span>·</span>
               <span>No daily cap</span>
               <span>·</span>
-              <span>Rewards 25 / 50 / 100 MMK (Max 100)</span>
+              <span>
+                Rewards {GAME_REWARD_AMOUNTS.bronze} / {GAME_REWARD_AMOUNTS.silver} / {GAME_REWARD_AMOUNTS.gold} MMK (Max {MAX_GAME_REWARD_MMK})
+              </span>
             </p>
           </div>
 
@@ -308,7 +312,7 @@ export function GamesHubView({
                       1 Ticket
                     </span>
                     <span className="font-mono-num font-bold text-emerald-700">
-                      25 · 50 · 100 MMK
+                      {GAME_REWARD_AMOUNTS.bronze} · {GAME_REWARD_AMOUNTS.silver} · {GAME_REWARD_AMOUNTS.gold} MMK
                     </span>
                   </div>
                 </div>

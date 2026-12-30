@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatMmk } from '../../data/catalog';
 import type { GameRewardTier, MiniGameConfig } from '../../types/store';
+import { GAME_REWARD_AMOUNTS, MAX_GAME_REWARD_MMK } from '../../utils/gamesHub';
 import type { ArcadeGamePhase, ArcadeSessionResult } from './gameTypes';
 
 interface GameShellProps {
@@ -45,19 +46,19 @@ function getTierMeta(tier: GameRewardTier): {
     case 'gold':
       return {
         label: 'GOLD TIER',
-        rewardText: '+100 MMK',
+        rewardText: `+${GAME_REWARD_AMOUNTS.gold} MMK`,
         className: 'bg-amber-500/20 text-amber-200 border-amber-400/50',
       };
     case 'silver':
       return {
         label: 'SILVER TIER',
-        rewardText: '+50 MMK',
+        rewardText: `+${GAME_REWARD_AMOUNTS.silver} MMK`,
         className: 'bg-slate-400/20 text-slate-100 border-slate-300/50',
       };
     case 'bronze':
       return {
         label: 'BRONZE TIER',
-        rewardText: '+25 MMK',
+        rewardText: `+${GAME_REWARD_AMOUNTS.bronze} MMK`,
         className: 'bg-orange-500/20 text-orange-200 border-orange-400/50',
       };
     default:
@@ -189,21 +190,27 @@ export function GameShell({
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-xl bg-orange-500/10 border border-orange-400/25 p-2">
                     <div className="text-[10px] font-bold text-orange-300">BRONZE</div>
-                    <div className="text-sm font-mono-num font-black text-white">25 MMK</div>
+                    <div className="text-sm font-mono-num font-black text-white">
+                      {GAME_REWARD_AMOUNTS.bronze} MMK
+                    </div>
                     <div className="text-[10px] font-mono-num text-white/65">
                       {config.tierThresholds.bronze}+ pts
                     </div>
                   </div>
                   <div className="rounded-xl bg-slate-400/10 border border-slate-300/30 p-2">
                     <div className="text-[10px] font-bold text-slate-200">SILVER</div>
-                    <div className="text-sm font-mono-num font-black text-white">50 MMK</div>
+                    <div className="text-sm font-mono-num font-black text-white">
+                      {GAME_REWARD_AMOUNTS.silver} MMK
+                    </div>
                     <div className="text-[10px] font-mono-num text-white/65">
                       {config.tierThresholds.silver}+ pts
                     </div>
                   </div>
                   <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 p-2">
                     <div className="text-[10px] font-bold text-amber-300">GOLD (MAX)</div>
-                    <div className="text-sm font-mono-num font-black text-amber-200">100 MMK</div>
+                    <div className="text-sm font-mono-num font-black text-amber-200">
+                      {GAME_REWARD_AMOUNTS.gold} MMK
+                    </div>
                     <div className="text-[10px] font-mono-num text-white/65">
                       {config.tierThresholds.gold}+ pts
                     </div>
@@ -212,7 +219,7 @@ export function GameShell({
 
                 <div className="flex items-center justify-between text-[11px] text-white/70 px-1 gap-2 flex-wrap">
                   <span>Cost: 1 Ticket / Play</span>
-                  <span>Unlimited plays · Max 100 MMK</span>
+                  <span>Unlimited plays · Max {MAX_GAME_REWARD_MMK} MMK (&lt;100)</span>
                 </div>
 
                 {startError && (

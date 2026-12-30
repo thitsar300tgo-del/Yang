@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Anchor,
   Crown,
   Flame,
   Gem,
@@ -8,6 +9,7 @@ import {
   Sparkles,
   Star,
   Swords,
+  Zap,
 } from 'lucide-react';
 import { gamesAudio } from '../../utils/gamesAudio';
 import type { InternalGameEngineProps } from './gameTypes';
@@ -29,6 +31,8 @@ const HERO_DEFS = [
   { pairId: 5, label: 'Star', color: 'text-yellow-200', Icon: Star },
   { pairId: 6, label: 'Heart', color: 'text-pink-300', Icon: Heart },
   { pairId: 7, label: 'Spark', color: 'text-emerald-300', Icon: Sparkles },
+  { pairId: 8, label: 'Bolt', color: 'text-violet-300', Icon: Zap },
+  { pairId: 9, label: 'Anchor', color: 'text-teal-300', Icon: Anchor },
 ];
 
 function buildShuffledDeck(): HeroCard[] {
@@ -46,7 +50,7 @@ function buildShuffledDeck(): HeroCard[] {
 }
 
 export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEngineProps) {
-  const durationSec = config.durationSec || 60;
+  const durationSec = config.durationSec || 42;
   const finishedRef = useRef(false);
   const [deck] = useState<HeroCard[]>(() => buildShuffledDeck());
   const [flipped, setFlipped] = useState<number[]>([]);
@@ -60,10 +64,11 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
   const timeLeftRef = useRef(durationSec);
 
   const computeScore = (pairsCount: number, totalMoves: number, remSec: number) => {
-    const pairScore = pairsCount * 22;
-    const allClearedBonus = pairsCount === 8 ? 40 : 0;
-    const timeBonus = pairsCount === 8 ? Math.max(0, Math.round(remSec * 2.2)) : 0;
-    const movePenalty = Math.max(0, totalMoves - 8) * 3;
+    const pairScore = pairsCount * 20;
+    const allClearedBonus = pairsCount === HERO_DEFS.length ? 55 : 0;
+    const timeBonus =
+      pairsCount === HERO_DEFS.length ? Math.max(0, Math.round(remSec * 2.5)) : 0;
+    const movePenalty = Math.max(0, totalMoves - HERO_DEFS.length) * 6;
     return Math.max(0, pairScore + allClearedBonus + timeBonus - movePenalty);
   };
 
@@ -118,7 +123,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
         window.setTimeout(() => {
           setFlipped([]);
           setLocked(false);
-        }, 650);
+        }, 430);
       }
     }
   };
@@ -129,7 +134,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
     <div className="flex-1 min-h-0 flex flex-col justify-between p-4 bg-gradient-to-b from-emerald-950 via-slate-900 to-slate-950">
       <div className="flex items-center justify-between gap-2 text-xs font-mono-num font-black">
         <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15">
-          Pairs: <span className="text-emerald-300">{matched.length}/8</span>
+          Pairs: <span className="text-emerald-300">{matched.length}/{HERO_DEFS.length}</span>
           <span className="ml-2 text-white/75">Moves: {moves}</span>
         </div>
         <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15 text-amber-200">
@@ -138,7 +143,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
       </div>
 
       <div className="flex-1 flex items-center justify-center my-2">
-        <div className="grid grid-cols-4 gap-2.5 w-full max-w-sm">
+        <div className="grid grid-cols-4 gap-2 w-full max-w-sm">
           {deck.map((card) => {
             const isMatched = matched.includes(card.pairId);
             const isOpen = isMatched || flipped.includes(card.uid);
@@ -149,7 +154,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
                 type="button"
                 onClick={() => handleFlip(card)}
                 disabled={isOpen || locked}
-                className={`aspect-square min-h-[64px] rounded-2xl border-2 flex flex-col items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                className={`aspect-square min-h-[56px] rounded-xl border-2 flex flex-col items-center justify-center transition-all cursor-pointer active:scale-95 ${
                   isMatched
                     ? 'bg-emerald-500/20 border-emerald-400/70'
                     : isOpen
@@ -160,13 +165,13 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
               >
                 {isOpen ? (
                   <>
-                    <IconComp className={`w-7 h-7 ${card.color}`} />
-                    <span className="text-[10px] font-bold text-white/80 mt-1">
+                    <IconComp className={`w-6 h-6 ${card.color}`} />
+                    <span className="text-[9px] font-bold text-white/80 mt-0.5">
                       {card.label}
                     </span>
                   </>
                 ) : (
-                  <span className="text-xl font-black text-emerald-400/60">?</span>
+                  <span className="text-lg font-black text-emerald-400/60">?</span>
                 )}
               </button>
             );
@@ -175,7 +180,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
       </div>
 
       <div className="text-center text-[11px] text-white/70">
-        Match all 8 hero pairs · Fewer moves &amp; more time left boost your tier score
+        Match all 10 hero pairs in 42s · Extra moves (-6) reduce score
       </div>
     </div>
   );

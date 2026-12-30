@@ -21,7 +21,7 @@ interface SplashRipple {
 }
 
 export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEngineProps) {
-  const durationSec = config.durationSec || 40;
+  const durationSec = config.durationSec || 34;
   const finishedRef = useRef(false);
   const nextIdRef = useRef(1);
   const scoreRef = useRef(0);
@@ -55,19 +55,22 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
       }
 
       spawnTimer -= dt;
-      if (spawnTimer <= 0 && activeTargets.length < 5) {
-        spawnTimer = Math.max(0.45, 0.9 - elapsed * 0.01);
+      if (spawnTimer <= 0 && activeTargets.length < 6) {
+        const speedScale = 1 + (elapsed / durationSec) * 0.65;
+        spawnTimer = Math.max(0.34, 0.78 - elapsed * 0.014);
         const r = Math.random();
         const kind: SplashTarget['kind'] =
-          r < 0.2 ? 'decoy' : r < 0.42 ? 'gold' : 'normal';
+          r < 0.3 ? 'decoy' : r < 0.48 ? 'gold' : 'normal';
+        const vxSign = Math.random() < 0.5 ? -1 : 1;
+        const vySign = Math.random() < 0.5 ? -1 : 1;
         activeTargets.push({
           id: nextIdRef.current++,
           x: 14 + Math.random() * 72,
           y: 22 + Math.random() * 58,
-          vx: (Math.random() - 0.5) * 26,
-          vy: (Math.random() - 0.5) * 18,
+          vx: vxSign * (24 + Math.random() * 14) * speedScale,
+          vy: vySign * (17 + Math.random() * 11) * speedScale,
           kind,
-          life: kind === 'gold' ? 2.4 : 3.2,
+          life: kind === 'gold' ? 1.55 : kind === 'decoy' ? 2.6 : 2.2,
         });
       }
 
@@ -123,12 +126,12 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
     rm?.(t.id);
 
     if (t.kind === 'decoy') {
-      scoreRef.current = Math.max(0, scoreRef.current - 12);
+      scoreRef.current = Math.max(0, scoreRef.current - 22);
       gamesAudio.loss();
-      spawnRipple(t.x, t.y, '-12', 'text-rose-200');
+      spawnRipple(t.x, t.y, '-22', 'text-rose-200');
     } else {
       hitsRef.current += 1;
-      const pts = t.kind === 'gold' ? 30 : 15;
+      const pts = t.kind === 'gold' ? 24 : 12;
       scoreRef.current += pts;
       gamesAudio.gem(t.kind === 'gold' ? 7 : 3);
       spawnRipple(t.x, t.y, `+${pts}`, t.kind === 'gold' ? 'text-amber-200' : 'text-cyan-100');
@@ -142,9 +145,20 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
   return (
     <div
       className="relative flex-1 min-h-0 overflow-hidden bg-gradient-to-b from-sky-500 via-cyan-600 to-teal-800"
-      onClick={() => {
+      onClick={(e) => {
         if (finishedRef.current) return;
         shotsRef.current += 1;
+        scoreRef.current = Math.max(0, scoreRef.current - 5);
+        setScore(scoreRef.current);
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          spawnRipple(
+            ((e.clientX - rect.left) / rect.width) * 100,
+            ((e.clientY - rect.top) / rect.height) * 100,
+            '-5',
+            'text-rose-200',
+          );
+        }
         setAccuracy(
           shotsRef.current > 0 ? Math.round((hitsRef.current / shotsRef.current) * 100) : 100,
         );
@@ -178,7 +192,7 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
               top: `${t.y}%`,
               transform: 'translate(-50%, -50%)',
             }}
-            className={`absolute w-16 h-16 sm:w-[70px] sm:h-[70px] rounded-full border-3 font-black text-xs shadow-xl active:scale-90 transition-transform cursor-pointer flex flex-col items-center justify-center ${
+            className={`absolute w-12 h-12 sm:w-[54px] sm:h-[54px] rounded-full border-2 font-black text-[10px] shadow-xl active:scale-90 transition-transform cursor-pointer flex flex-col items-center justify-center ${
               isGold
                 ? 'bg-amber-400 border-yellow-100 text-slate-950'
                 : isDecoy
@@ -186,11 +200,11 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
                   : 'bg-sky-200 border-white text-sky-950'
             }`}
           >
-            <span className="text-[11px] leading-none">
+            <span className="text-[9px] leading-none">
               {isGold ? 'GOLD' : isDecoy ? 'SKIP' : 'SPLASH'}
             </span>
-            <span className="text-[10px] font-mono-num opacity-85 mt-0.5">
-              {isGold ? '+30' : isDecoy ? '-12' : '+15'}
+            <span className="text-[9px] font-mono-num opacity-85 mt-0.5">
+              {isGold ? '+24' : isDecoy ? '-22' : '+12'}
             </span>
           </button>
         );
@@ -212,7 +226,7 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
       ))}
 
       <div className="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/85 pointer-events-none">
-        Tap SPLASH (+15) &amp; GOLD (+30) bowls · Avoid red SKIP decoys
+        Tap SPLASH (+12) &amp; GOLD (+24) · Avoid SKIP (-22) &amp; misses (-5)
       </div>
     </div>
   );

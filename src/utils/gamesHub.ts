@@ -16,13 +16,13 @@ export const MINI_GAME_ORDER: MiniGameId[] = [
 ];
 
 export const TICKET_COST_PER_PLAY = 1;
-export const MAX_GAME_REWARD_MMK = 100;
+export const MAX_GAME_REWARD_MMK = 99;
 
 export const GAME_REWARD_AMOUNTS: Record<GameRewardTier, number> = {
   none: 0,
-  bronze: 25,
-  silver: 50,
-  gold: 100,
+  bronze: 15,
+  silver: 40,
+  gold: 99,
 };
 
 export const GAME_TICKET_PACKS: TicketPackConfig[] = [
@@ -73,90 +73,95 @@ export const DEFAULT_MINI_GAME_CONFIGS: Record<MiniGameId, MiniGameConfig> = {
     id: 'diamondRainCatch',
     name: 'Diamond Rain Catch',
     myanmarName: 'စိန်မိုးဖမ်းပွဲ',
-    subtitle: 'Catch falling diamonds & dodge bombs',
-    howToPlay: 'Drag basket or use arrow keys to catch diamonds (45s). Avoid dark bombs.',
-    durationSec: 45,
+    subtitle: 'Fast falling diamonds & more bombs',
+    howToPlay:
+      'Drag the smaller basket or use arrow keys to catch diamonds (38s). Bombs (-25 pts) fall faster & more often.',
+    durationSec: 38,
     enabled: true,
     ticketCost: 1,
     tierThresholds: {
-      bronze: 60,
-      silver: 140,
-      gold: 240,
+      bronze: 160,
+      silver: 310,
+      gold: 480,
     },
-    maxPossibleScore: 1800,
-    minDurationMs: 4000,
+    maxPossibleScore: 1400,
+    minDurationMs: 6000,
     accentHex: '#0284c7',
   },
   lanternSkyRunner: {
     id: 'lanternSkyRunner',
     name: 'Lantern Sky Runner',
     myanmarName: 'မီးပုံးကောင်းကင်ပြေးပွဲ',
-    subtitle: 'Jump rooftop obstacles & collect lanterns',
-    howToPlay: 'Tap, click, or press Space to jump across clouds. Collect lanterns & survive.',
+    subtitle: 'Faster pace, 2 lives & taller hazards',
+    howToPlay:
+      'Tap, click, or press Space to jump (double jump supported). Faster rooftops, taller hazards, and only 2 HP!',
     durationSec: 0,
     enabled: true,
     ticketCost: 1,
     tierThresholds: {
-      bronze: 70,
-      silver: 160,
-      gold: 280,
+      bronze: 180,
+      silver: 360,
+      gold: 580,
     },
-    maxPossibleScore: 5000,
-    minDurationMs: 3000,
+    maxPossibleScore: 3500,
+    minDurationMs: 5000,
     accentHex: '#d97706',
   },
   lethweiComboClash: {
     id: 'lethweiComboClash',
     name: 'Lethwei Combo Clash',
     myanmarName: 'လက်ဝှေ့ ကွန်ဘိုတိုက်ပွဲ',
-    subtitle: 'Hit strike sequences fast for combo score',
-    howToPlay: 'Tap the prompted strike buttons (or press 1-4 / A-S-D-F) in order to build combos.',
-    durationSec: 45,
+    subtitle: 'Tight strike shot clock & 4–7 hit combos',
+    howToPlay:
+      'Hit the prompted strikes (1-4 / A-S-D-F) before the shot clock expires (38s). Wrong or late strikes lose 12 pts & reset combo.',
+    durationSec: 38,
     enabled: true,
     ticketCost: 1,
     tierThresholds: {
-      bronze: 75,
-      silver: 170,
-      gold: 290,
+      bronze: 180,
+      silver: 340,
+      gold: 520,
     },
-    maxPossibleScore: 3000,
-    minDurationMs: 4000,
+    maxPossibleScore: 2200,
+    minDurationMs: 6000,
     accentHex: '#dc2626',
   },
   thingyanSplashBattle: {
     id: 'thingyanSplashBattle',
     name: 'Thingyan Splash Battle',
     myanmarName: 'သင်္ကြန် ရေပက်ပြိုင်ပွဲ',
-    subtitle: 'Splash moving targets before time runs out',
-    howToPlay: 'Tap moving water targets & golden bowls (40s). Avoid smiling flower decoys.',
-    durationSec: 40,
+    subtitle: 'Smaller fast targets & miss penalties',
+    howToPlay:
+      'Tap fast-moving SPLASH (+12) & GOLD (+24) bowls (34s). Avoid SKIP decoys (-22) and missed background taps (-5).',
+    durationSec: 34,
     enabled: true,
     ticketCost: 1,
     tierThresholds: {
-      bronze: 70,
-      silver: 150,
-      gold: 260,
+      bronze: 160,
+      silver: 310,
+      gold: 480,
     },
-    maxPossibleScore: 2500,
-    minDurationMs: 4000,
+    maxPossibleScore: 1600,
+    minDurationMs: 6000,
     accentHex: '#0891b2',
   },
   heroMemoryMatch: {
     id: 'heroMemoryMatch',
     name: 'Hero Memory Match',
     myanmarName: 'သူရဲကောင်း မှတ်ဉာဏ်ကတ်',
-    subtitle: 'Match all 8 hero pairs with fewer moves',
-    howToPlay: 'Flip two cards to match pairs. Fewer moves & faster finish unlock Gold 100 MMK.',
-    durationSec: 60,
+    subtitle: 'Match all 10 hero pairs in 42s',
+    howToPlay:
+      'Match all 10 pairs (20 cards) within 42s. Shorter flip previews & steeper move penalties guard Gold (99 MMK).',
+    durationSec: 42,
     enabled: true,
     ticketCost: 1,
     tierThresholds: {
-      bronze: 70,
-      silver: 150,
-      gold: 230,
+      bronze: 180,
+      silver: 255,
+      gold: 310,
     },
-    maxPossibleScore: 1000,
-    minDurationMs: 3000,
+    maxPossibleScore: 420,
+    minDurationMs: 6000,
     accentHex: '#059669',
   },
 };
@@ -216,7 +221,7 @@ export function sanitizeGamesHubSettings(raw?: unknown): GamesHubSettings {
 /**
  * Pure, deterministic reward tier evaluator.
  * Server ALWAYS runs this independently on clamped score — never trusts client reward.
- * Hard cap is strictly 100 MMK per play.
+ * Hard cap is strictly <100 (99 MMK maximum) per play.
  */
 export function evaluateGameReward(
   gameId: MiniGameId,
@@ -240,6 +245,6 @@ export function evaluateGameReward(
     tier = 'bronze';
   }
 
-  const rewardMmk = Math.min(MAX_GAME_REWARD_MMK, Math.max(0, GAME_REWARD_AMOUNTS[tier]));
+  const rewardMmk = Math.min(99, MAX_GAME_REWARD_MMK, Math.max(0, GAME_REWARD_AMOUNTS[tier]));
   return { clampedScore, tier, rewardMmk };
 }

@@ -16,16 +16,21 @@ function makeSequence(len: number): StrikeKey[] {
   return Array.from({ length: len }, () => keys[Math.floor(Math.random() * keys.length)]);
 }
 
+function getStrikeWindowMs(roundNum: number): number {
+  return Math.max(1350, Math.round(2600 - (roundNum - 1) * 120));
+}
+
 export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngineProps) {
-  const durationSec = config.durationSec || 45;
+  const durationSec = config.durationSec || 38;
   const finishedRef = useRef(false);
   const [timeLeft, setTimeLeft] = useState(durationSec);
   const [score, setScore] = useState(0);
   const [combo, setCombo] = useState(0);
   const [roundNum, setRoundNum] = useState(1);
-  const [sequence, setSequence] = useState<StrikeKey[]>(() => makeSequence(3));
+  const [sequence, setSequence] = useState<StrikeKey[]>(() => makeSequence(4));
   const [stepIndex, setStepIndex] = useState(0);
-  const [feedback, setFeedback] = useState<'hit' | 'miss' | 'clear' | null>(null);
+  const [strikeProgress, setStrikeProgress] = useState(1);
+  const [feedback, setFeedback] = useState<'hit' | 'miss' | 'timeout' | 'clear' | null>(null);
   const [accuracy, setAccuracy] = useState({ hits: 0, total: 0 });
 
   const scoreRef = useRef(0);
@@ -33,21 +38,45 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
   const roundRef = useRef(1);
   const seqRef = useRef<StrikeKey[]>(sequence);
   const stepRef = useRef(0);
+  const strikeDeadlineRef = useRef(Date.now() + getStrikeWindowMs(1));
+
+  const applyPenalty = useCallback((kind: 'miss' | 'timeout') => {
+    comboRef.current = 0;
+    setCombo(0);
+    scoreRef.current = Math.max(0, scoreRef.current - 12);
+    setScore(scoreRef.current);
+    setAccuracy((a) => ({ hits: a.hits, total: a.total + 1 }));
+    gamesAudio.loss();
+    setFeedback(kind);
+    strikeDeadlineRef.current = Date.now() + getStrikeWindowMs(roundRef.current);
+    window.setTimeout(() => setFeedback(null), 240);
+  }, []);
 
   useEffect(() => {
     const startMs = Date.now();
+    strikeDeadlineRef.current = startMs + getStrikeWindowMs(1);
     const id = window.setInterval(() => {
-      const rem = Math.max(0, durationSec - (Date.now() - startMs) / 1000);
+      const now = Date.now();
+      const rem = Math.max(0, durationSec - (now - startMs) / 1000);
       setTimeLeft(Math.ceil(rem));
       if (rem <= 0 && !finishedRef.current) {
         finishedRef.current = true;
         window.clearInterval(id);
         gamesAudio.win();
         onFinish(scoreRef.current);
+        return;
       }
-    }, 100);
+      const winMs = getStrikeWindowMs(roundRef.current);
+      const strikeRem = strikeDeadlineRef.current - now;
+      if (strikeRem <= 0 && !finishedRef.current) {
+        applyPenalty('timeout');
+        setStrikeProgress(1);
+      } else {
+        setStrikeProgress(Math.max(0, Math.min(1, strikeRem / winMs)));
+      }
+    }, 60);
     return () => window.clearInterval(id);
-  }, [durationSec, onFinish]);
+  }, [applyPenalty, durationSec, onFinish]);
 
   const handleStrike = useCallback((key: StrikeKey) => {
     if (finishedRef.current) return;
@@ -58,20 +87,20 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
       setCombo(nextCombo);
       setAccuracy((a) => ({ hits: a.hits + 1, total: a.total + 1 }));
 
-      const pts = 8 + Math.min(12, nextCombo * 2);
+      const pts = 6 + Math.min(10, nextCombo);
       scoreRef.current += pts;
       setScore(scoreRef.current);
       gamesAudio.gem(nextCombo);
 
       if (stepRef.current + 1 >= seqRef.current.length) {
         // Combo cleared!
-        const bonus = 15 + roundRef.current * 2;
+        const bonus = 12 + roundRef.current * 2;
         scoreRef.current += bonus;
         setScore(scoreRef.current);
         const nextRound = roundRef.current + 1;
         roundRef.current = nextRound;
         setRoundNum(nextRound);
-        const nextLen = Math.min(6, 3 + Math.floor((nextRound - 1) / 3));
+        const nextLen = Math.min(7, 4 + Math.floor((nextRound - 1) / 2));
         const nextSeq = makeSequence(nextLen);
         seqRef.current = nextSeq;
         stepRef.current = 0;
@@ -83,15 +112,14 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
         setStepIndex(stepRef.current);
         setFeedback('hit');
       }
+      strikeDeadlineRef.current = Date.now() + getStrikeWindowMs(roundRef.current);
+      setStrikeProgress(1);
+      window.setTimeout(() => setFeedback(null), 200);
     } else {
-      comboRef.current = 0;
-      setCombo(0);
-      setAccuracy((a) => ({ hits: a.hits, total: a.total + 1 }));
-      gamesAudio.loss();
-      setFeedback('miss');
+      applyPenalty('miss');
+      setStrikeProgress(1);
     }
-    window.setTimeout(() => setFeedback(null), 220);
-  }, []);
+  }, [applyPenalty]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -121,20 +149,29 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
       </div>
 
       {/* Ring Arena & Prompted Strike Sequence */}
-      <div className="flex-1 flex flex-col items-center justify-center gap-5 my-2">
+      <div className="flex-1 flex flex-col items-center justify-center gap-4 my-2">
         <div
           className={`w-full max-w-md rounded-2xl border p-4 text-center transition-colors ${
             feedback === 'clear'
               ? 'bg-emerald-500/20 border-emerald-400'
               : feedback === 'hit'
                 ? 'bg-amber-500/20 border-amber-400'
-                : feedback === 'miss'
+                : feedback === 'miss' || feedback === 'timeout'
                   ? 'bg-rose-500/25 border-rose-400'
                   : 'bg-black/40 border-white/15'
           }`}
         >
-          <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300 mb-3">
-            Combo #{roundNum} — Hit in Order
+          <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300 mb-2">
+            Combo #{roundNum} — Hit in Order ({(getStrikeWindowMs(roundNum) / 1000).toFixed(2)}s / hit)
+          </div>
+          {/* Live shot-clock bar */}
+          <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden mb-3">
+            <div
+              className={`h-full transition-all duration-75 ${
+                strikeProgress < 0.35 ? 'bg-rose-500' : strikeProgress < 0.6 ? 'bg-amber-400' : 'bg-emerald-400'
+              }`}
+              style={{ width: `${Math.round(strikeProgress * 100)}%` }}
+            />
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {sequence.map((s, idx) => {
@@ -144,7 +181,7 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
               return (
                 <div
                   key={`${roundNum}-${idx}`}
-                  className={`min-w-[68px] px-3 py-2.5 rounded-xl border-2 text-xs font-black transition-transform ${
+                  className={`min-w-[60px] px-2.5 py-2 rounded-xl border-2 text-xs font-black transition-transform ${
                     done
                       ? 'bg-emerald-500/30 border-emerald-400 text-emerald-100 scale-95 opacity-60'
                       : active
@@ -162,9 +199,11 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
         <div className="text-xs font-bold text-white/70">
           {feedback === 'clear'
             ? 'COMBO BONUS!'
-            : feedback === 'miss'
-              ? 'Miss! Combo reset — try again'
-              : `Next strike: ${STRIKES.find((x) => x.key === sequence[stepIndex])?.label}`}
+            : feedback === 'timeout'
+              ? 'Too slow! -12 pts & combo reset'
+              : feedback === 'miss'
+                ? 'Miss! -12 pts & combo reset'
+                : `Next strike: ${STRIKES.find((x) => x.key === sequence[stepIndex])?.label}`}
         </div>
       </div>
 

@@ -14,7 +14,7 @@ interface RunnerEntity {
 export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const finishedRef = useRef(false);
-  const [hud, setHud] = useState({ score: 0, hearts: 3, lanterns: 0 });
+  const [hud, setHud] = useState({ score: 0, hearts: 2, lanterns: 0 });
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -25,20 +25,20 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
     let rafId = 0;
     let lastTs = performance.now();
     let elapsed = 0;
-    let spawnTimer = 0.85;
+    let spawnTimer = 0.72;
     let score = 0;
     let distance = 0;
     let lanterns = 0;
-    let hearts = 3;
+    let hearts = 2;
     let hitCooldown = 0;
     let hudTick = 0;
 
-    // Player physics (px relative to ground)
+    // Player physics (px relative to ground) — snappier arc, tighter dodge timing
     let py = 0;
     let pvy = 0;
     let jumpsLeft = 2;
-    const gravity = 1950;
-    const jumpVel = 690;
+    const gravity = 2250;
+    const jumpVel = 710;
 
     const entities: RunnerEntity[] = [];
 
@@ -89,10 +89,10 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
       const playerW = 30;
       const playerH = 44;
 
-      // Increasing pace
-      const speedNorm = Math.min(0.95, 0.44 + elapsed * 0.015);
-      distance += speedNorm * dt * 26;
-      score = Math.floor(distance) + lanterns * 20;
+      // Faster increasing pace & tighter distance scoring
+      const speedNorm = Math.min(1.18, 0.54 + elapsed * 0.022);
+      distance += speedNorm * dt * 22;
+      score = Math.floor(distance) + lanterns * 16;
 
       // Player physics
       pvy -= gravity * dt;
@@ -103,35 +103,36 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
         jumpsLeft = 2;
       }
 
-      // Spawn obstacles and lanterns
+      // Spawn obstacles (denser, taller, plus occasional sky hazard after 8s) and lanterns
       spawnTimer -= dt;
       if (spawnTimer <= 0) {
-        spawnTimer = Math.max(0.68, 1.35 - elapsed * 0.014);
-        if (Math.random() < 0.56) {
+        spawnTimer = Math.max(0.5, 1.12 - elapsed * 0.018);
+        const r = Math.random();
+        if (r < 0.68) {
+          const isSkyHazard = elapsed > 8 && Math.random() < 0.25;
           entities.push({
             x: 1.08,
-            y: 0,
-            w: 28 + Math.random() * 14,
-            h: 34 + Math.random() * 24,
+            y: isSkyHazard ? 72 + Math.random() * 44 : 0,
+            w: isSkyHazard ? 36 + Math.random() * 14 : 30 + Math.random() * 18,
+            h: isSkyHazard ? 24 + Math.random() * 10 : 40 + Math.random() * 32,
             kind: 'obstacle',
           });
-          // Often place a lantern right above obstacle to reward jumping
-          if (Math.random() < 0.72) {
+          if (!isSkyHazard && Math.random() < 0.62) {
             entities.push({
               x: 1.1,
-              y: 105 + Math.random() * 50,
-              w: 24,
-              h: 30,
-              kind: Math.random() < 0.25 ? 'goldLantern' : 'lantern',
+              y: 118 + Math.random() * 52,
+              w: 22,
+              h: 28,
+              kind: Math.random() < 0.22 ? 'goldLantern' : 'lantern',
             });
           }
         } else {
           entities.push({
             x: 1.08,
-            y: 65 + Math.random() * 115,
-            w: 24,
-            h: 30,
-            kind: Math.random() < 0.28 ? 'goldLantern' : 'lantern',
+            y: 70 + Math.random() * 120,
+            w: 22,
+            h: 28,
+            kind: Math.random() < 0.24 ? 'goldLantern' : 'lantern',
           });
         }
       }
@@ -174,16 +175,16 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
         const eTop = eBottom - en.h;
 
         const overlap =
-          pRight > ex - en.w / 2 + 4 &&
-          pLeft < ex + en.w / 2 - 4 &&
-          pBottom > eTop + 4 &&
-          pTop < eBottom - 4;
+          pRight > ex - en.w / 2 + 2 &&
+          pLeft < ex + en.w / 2 - 2 &&
+          pBottom > eTop + 2 &&
+          pTop < eBottom - 2;
 
         if (overlap && !en.collected) {
           if (en.kind === 'obstacle') {
             if (hitCooldown <= 0) {
               hearts -= 1;
-              hitCooldown = 1.05;
+              hitCooldown = 0.85;
               gamesAudio.loss();
               if (hearts <= 0 && !finishedRef.current) {
                 finishedRef.current = true;
@@ -195,7 +196,7 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
           } else {
             en.collected = true;
             lanterns += en.kind === 'goldLantern' ? 2 : 1;
-            score = Math.floor(distance) + lanterns * 20;
+            score = Math.floor(distance) + lanterns * 16;
             gamesAudio.gem(en.kind === 'goldLantern' ? 6 : 2);
           }
         }
@@ -279,7 +280,7 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
           <span className="ml-2 text-orange-300">Lanterns: {hud.lanterns}</span>
         </div>
         <div className="px-3 py-1.5 rounded-xl bg-slate-950/75 border border-white/15 text-xs font-mono-num font-black text-rose-300">
-          HP: {'●'.repeat(Math.max(0, hud.hearts))}{'○'.repeat(Math.max(0, 3 - hud.hearts))}
+          HP: {'●'.repeat(Math.max(0, hud.hearts))}{'○'.repeat(Math.max(0, 2 - hud.hearts))}
         </div>
       </div>
 
@@ -289,7 +290,7 @@ export function LanternSkyRunnerEngine({ onFinish }: InternalGameEngineProps) {
       />
 
       <div className="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/75 pointer-events-none">
-        Tap anywhere or press Space to jump (double jump supported!)
+        Tap / Space to jump (double jump) · 2 HP · Dodge ground &amp; sky hazards
       </div>
     </div>
   );

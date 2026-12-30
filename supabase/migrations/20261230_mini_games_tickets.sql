@@ -7,11 +7,11 @@
 --   1 ticket  = 200 MMK
 --   5 tickets = 950 MMK
 --   10 tickets = 1,800 MMK
--- Exact Per-Play Reward Tiers (Hard Max: 100 MMK):
+-- Exact Per-Play Reward Tiers (Hard Max: 99 MMK, strictly < 100):
 --   none   = 0 MMK
---   bronze = 25 MMK
---   silver = 50 MMK
---   gold   = 100 MMK
+--   bronze = 15 MMK
+--   silver = 40 MMK
+--   gold   = 99 MMK
 -- Unlimited plays: no daily play cap, no daily reward cap, no per-game cap.
 
 create table if not exists public.user_game_tickets (
@@ -50,7 +50,7 @@ create table if not exists public.game_play_sessions (
   status text not null default 'active' check (status in ('active', 'completed')),
   score integer check (score is null or score >= 0),
   reward_tier text check (reward_tier is null or reward_tier in ('none', 'bronze', 'silver', 'gold')),
-  reward_mmk integer not null default 0 check (reward_mmk >= 0 and reward_mmk <= 100),
+  reward_mmk integer not null default 0 check (reward_mmk >= 0 and reward_mmk <= 99),
   started_at timestamptz not null default now(),
   completed_at timestamptz,
   created_at timestamptz not null default now()
