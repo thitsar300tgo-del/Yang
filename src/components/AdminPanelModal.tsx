@@ -94,6 +94,9 @@ import type {
   SpinWheelSettings,
   TelegramWebhookStatus,
   TopReferrerSummary,
+  GiftCodeFormInput,
+  GiftCodeRecord,
+  GiftCodeRedemptionRecord,
   UserWarningLevel,
   UserWarningRecord,
   VipBadgeColor,
@@ -161,6 +164,9 @@ import { SpinWheelSvg } from './SpinWheelWidget';
 
 const AdminGamesHubPanel = lazy(() =>
   import('./AdminGamesHubPanel').then((m) => ({ default: m.AdminGamesHubPanel })),
+);
+const AdminGiftCodesPanel = lazy(() =>
+  import('./AdminGiftCodesPanel').then((m) => ({ default: m.AdminGiftCodesPanel })),
 );
 const SeasonalManagerPanel = lazy(() =>
   import('./SeasonalManagerPanel').then((m) => ({ default: m.SeasonalManagerPanel })),
@@ -360,6 +366,32 @@ interface AdminPanelModalProps {
   adminReferrals?: ReferralRecord[];
   adminTopReferrers?: TopReferrerSummary[];
   onSaveReferralSettings?: (next: ReferralSettings) => Promise<{ ok: boolean; error?: string }>;
+  onListGiftCodes?: () => Promise<{
+    ok: boolean;
+    giftCodes?: GiftCodeRecord[];
+    schemaNeedsMigration?: boolean;
+    error?: string;
+  }>;
+  onCreateGiftCode?: (input: GiftCodeFormInput) => Promise<{
+    ok: boolean;
+    giftCode?: GiftCodeRecord;
+    schemaNeedsMigration?: boolean;
+    error?: string;
+  }>;
+  onUpdateGiftCode?: (
+    id: string,
+    input: Partial<GiftCodeFormInput>,
+  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  onToggleGiftCode?: (
+    id: string,
+    isActive: boolean,
+  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  onDeleteGiftCode?: (id: string) => Promise<{ ok: boolean; deletedId?: string; error?: string }>;
+  onFetchGiftCodeRedemptions?: (id: string) => Promise<{
+    ok: boolean;
+    redemptions?: GiftCodeRedemptionRecord[];
+    error?: string;
+  }>;
 }
 
 type AdminTab =
@@ -374,6 +406,7 @@ type AdminTab =
   | 'seasonal'
   | 'avatars'
   | 'referrals'
+  | 'giftcodes'
   | 'gameshub'
   | 'wallets'
   | 'warnings'
@@ -489,6 +522,12 @@ export function AdminPanelModal({
   adminReferrals = [],
   adminTopReferrers = [],
   onSaveReferralSettings,
+  onListGiftCodes,
+  onCreateGiftCode,
+  onUpdateGiftCode,
+  onToggleGiftCode,
+  onDeleteGiftCode,
+  onFetchGiftCodeRedemptions,
   onUpdateAdminPin,
   onUpdateGame,
   onAddGameSlot,
@@ -3518,6 +3557,19 @@ export function AdminPanelModal({
               >
                 <Gift className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Referrals ({adminReferrals.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('giftcodes')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'giftcodes'
+                    ? 'bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] shadow-xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-main)]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Gift Codes</span>
               </button>
 
               <button
@@ -9410,6 +9462,37 @@ export function AdminPanelModal({
                 onRefresh={() => onRefreshCloud?.()}
                 onNotify={onNotify}
               />
+            )}
+
+            {activeTab === 'giftcodes' && (
+              <Suspense
+                fallback={
+                  <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                    Loading Gift Codes manager...
+                  </div>
+                }
+              >
+                {onListGiftCodes &&
+                onCreateGiftCode &&
+                onUpdateGiftCode &&
+                onToggleGiftCode &&
+                onDeleteGiftCode &&
+                onFetchGiftCodeRedemptions ? (
+                  <AdminGiftCodesPanel
+                    onListCodes={onListGiftCodes}
+                    onCreateCode={onCreateGiftCode}
+                    onUpdateCode={onUpdateGiftCode}
+                    onToggleCode={onToggleGiftCode}
+                    onDeleteCode={onDeleteGiftCode}
+                    onFetchRedemptions={onFetchGiftCodeRedemptions}
+                    onNotify={onNotify}
+                  />
+                ) : (
+                  <div className="py-8 text-center text-xs text-[var(--ink-muted)]">
+                    Gift Codes manager is unavailable.
+                  </div>
+                )}
+              </Suspense>
             )}
 
             {activeTab === 'gameshub' && (

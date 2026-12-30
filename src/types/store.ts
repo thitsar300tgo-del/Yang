@@ -233,6 +233,48 @@ export interface WalletHistoryRecord {
   createdAt: string;
 }
 
+export type GiftCodeStatus = 'Active' | 'Disabled' | 'Expired' | 'Exhausted';
+
+export interface GiftCodeRecord {
+  id: string;
+  code: string;
+  amountMmk: number;
+  maxUses: number;
+  usedCount: number;
+  remainingUses: number;
+  perUserLimit: number;
+  expiresAt: string | null;
+  note: string | null;
+  isActive: boolean;
+  status: GiftCodeStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GiftCodeRedemptionRecord {
+  id: string;
+  giftCodeId: string;
+  code: string;
+  userId: string;
+  userName?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+  amountMmk: number;
+  previousWallet: number;
+  newWallet: number;
+  createdAt: string;
+}
+
+export interface GiftCodeFormInput {
+  code: string;
+  amountMmk: number;
+  maxUses: number;
+  perUserLimit: number;
+  expiresAt?: string | null;
+  note?: string | null;
+  isActive: boolean;
+}
+
 export interface TopReferrerSummary {
   referrerId: string;
   referrerName: string;

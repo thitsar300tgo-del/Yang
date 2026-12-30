@@ -33,6 +33,9 @@ import type {
   VipClaimRecord,
   VipTier,
   WalletHistoryRecord,
+  GiftCodeFormInput,
+  GiftCodeRecord,
+  GiftCodeRedemptionRecord,
 } from '../types/store';
 import {
   DEFAULT_BAN_REASON,
@@ -4688,6 +4691,262 @@ export async function completeGameSessionOnServer(params: {
     return { ok: false, error: err instanceof Error ? err.message : 'Claim failed.' };
   }
 }
+
+export async function redeemGiftCodeOnServer(params: {
+  code: string;
+  requestId: string;
+}): Promise<{
+  ok: boolean;
+  code?: string;
+  redemptionId?: string;
+  amountMmk?: number;
+  walletBalance?: number;
+  walletHistory?: WalletHistoryRecord[];
+  duplicate?: boolean;
+  errorCode?: string;
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Server is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return {
+        ok: false,
+        errorCode: 'UNAUTHORIZED',
+        error: 'Gift code ထုတ်ယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
+      };
+    }
+    const res = await fetch('/api/customer/history?action=gift-code-redeem', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        code: params.code,
+        requestId: params.requestId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const wb =
+      typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+        ? Math.max(0, Math.round(data.walletBalance))
+        : undefined;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        walletBalance: wb,
+        errorCode: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+        schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
+        error:
+          typeof data.error === 'string'
+            ? data.error
+            : `Gift code ထုတ်ယူ၍မရပါ (${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      code: typeof data.code === 'string' ? data.code : undefined,
+      redemptionId:
+        typeof data.redemptionId === 'string' ? data.redemptionId : undefined,
+      amountMmk:
+        typeof data.amountMmk === 'number' && Number.isFinite(data.amountMmk)
+          ? Math.max(0, Math.round(data.amountMmk))
+          : 0,
+      walletBalance: wb,
+      walletHistory: Array.isArray(data.walletHistory)
+        ? (data.walletHistory as WalletHistoryRecord[])
+        : undefined,
+      duplicate: Boolean(data.duplicate),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error. ထပ်မံကြိုးစားပါ။',
+    };
+  }
+}
+
+async function postAdminGiftCodeRequest(
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+  try {
+    const res = await fetch('/api/admin/action', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return {
+      ...data,
+      ok: Boolean(res.ok && data.ok),
+      status: res.status,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: err instanceof Error ? err.message : 'Network error.',
+    };
+  }
+}
+
+export async function listGiftCodesAdminApi(adminPin: string): Promise<{
+  ok: boolean;
+  giftCodes?: GiftCodeRecord[];
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({ adminPin, action: 'gift_codes_list' });
+  if (!data.ok) {
+    return {
+      ok: false,
+      schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    giftCodes: Array.isArray(data.giftCodes) ? (data.giftCodes as GiftCodeRecord[]) : [],
+  };
+}
+
+export async function createGiftCodeAdminApi(
+  adminPin: string,
+  giftCode: GiftCodeFormInput,
+): Promise<{
+  ok: boolean;
+  giftCode?: GiftCodeRecord;
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'gift_code_create',
+    giftCode,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    giftCode: data.giftCode as GiftCodeRecord,
+  };
+}
+
+export async function updateGiftCodeAdminApi(
+  adminPin: string,
+  id: string,
+  giftCode: Partial<GiftCodeFormInput>,
+): Promise<{
+  ok: boolean;
+  giftCode?: GiftCodeRecord;
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'gift_code_update',
+    id,
+    giftCode,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    giftCode: data.giftCode as GiftCodeRecord,
+  };
+}
+
+export async function toggleGiftCodeAdminApi(
+  adminPin: string,
+  id: string,
+  isActive: boolean,
+): Promise<{
+  ok: boolean;
+  giftCode?: GiftCodeRecord;
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'gift_code_toggle',
+    id,
+    isActive,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    giftCode: data.giftCode as GiftCodeRecord,
+  };
+}
+
+export async function deleteGiftCodeAdminApi(
+  adminPin: string,
+  id: string,
+): Promise<{ ok: boolean; deletedId?: string; error?: string }> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'gift_code_delete',
+    id,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    deletedId: typeof data.deletedId === 'string' ? data.deletedId : id,
+  };
+}
+
+export async function fetchGiftCodeRedemptionsAdminApi(
+  adminPin: string,
+  id: string,
+): Promise<{
+  ok: boolean;
+  redemptions?: GiftCodeRedemptionRecord[];
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'gift_code_redemptions',
+    id,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    redemptions: Array.isArray(data.redemptions)
+      ? (data.redemptions as GiftCodeRedemptionRecord[])
+      : [],
+  };
+}
+
 
 
 

@@ -51,6 +51,18 @@ import {
   isValidTicketPackId,
   sanitizeGamesHubSettings,
 } from '../../src/utils/gamesHub.js';
+import type {
+  GiftCodeRecord,
+  GiftCodeRedemptionRecord,
+} from '../../src/types/store.js';
+import {
+  getGiftCodeRemainingUses,
+  getGiftCodeStatus,
+  mapGiftCodeErrorCode,
+  normalizeGiftCode,
+  validateGiftCodeFormat,
+  validateGiftCodeInput,
+} from '../../src/utils/giftCodes.js';
 
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
@@ -7454,6 +7466,286 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       };
     }
 
+    if (action === 'gift_codes_list') {
+      const { data, error } = await supabaseAdmin
+        .from('gift_codes')
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .order('created_at', { ascending: false })
+        .limit(500);
+      if (error) {
+        if (isGiftCodesSchemaMissing(error.message)) {
+          return {
+            statusCode: 503,
+            payload: {
+              ok: false,
+              schemaNeedsMigration: true,
+              error:
+                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+            },
+          };
+        }
+        return { statusCode: 500, payload: { ok: false, error: error.message } };
+      }
+      const giftCodes = ((data || []) as GiftCodeDbRow[]).map(mapGiftCodeRow);
+      return {
+        statusCode: 200,
+        payload: { ok: true, giftCodes },
+      };
+    }
+
+    if (action === 'gift_code_create') {
+      const rawInput =
+        body.giftCode && typeof body.giftCode === 'object'
+          ? (body.giftCode as Record<string, unknown>)
+          : body;
+      const validated = validateGiftCodeInput({
+        code: rawInput.code,
+        amountMmk: rawInput.amountMmk,
+        maxUses: rawInput.maxUses,
+        perUserLimit: rawInput.perUserLimit,
+        expiresAt: rawInput.expiresAt,
+        note: rawInput.note,
+        isActive: rawInput.isActive,
+        requireCode: true,
+      });
+      if (!validated.ok) {
+        return { statusCode: 400, payload: { ok: false, error: validated.error } };
+      }
+      const nowIso = new Date().toISOString();
+      const newId = `gc-${crypto.randomUUID().replace(/-/g, '')}`;
+      const insertPayload = {
+        id: newId,
+        code: validated.value.code!,
+        amount_mmk: validated.value.amountMmk,
+        max_uses: validated.value.maxUses,
+        used_count: 0,
+        per_user_limit: validated.value.perUserLimit,
+        expires_at: validated.value.expiresAt,
+        note: validated.value.note,
+        is_active: validated.value.isActive,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const { data, error } = await supabaseAdmin
+        .from('gift_codes')
+        .insert(insertPayload)
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .single();
+      if (error) {
+        if (isGiftCodesSchemaMissing(error.message)) {
+          return {
+            statusCode: 503,
+            payload: {
+              ok: false,
+              schemaNeedsMigration: true,
+              error:
+                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+            },
+          };
+        }
+        const errCode = (error as { code?: string }).code || '';
+        if (
+          errCode === '23505' ||
+          error.message.toLowerCase().includes('duplicate') ||
+          error.message.toLowerCase().includes('unique')
+        ) {
+          return {
+            statusCode: 409,
+            payload: {
+              ok: false,
+              error: `Gift code "${validated.value.code}" already exists.`,
+            },
+          };
+        }
+        return { statusCode: 500, payload: { ok: false, error: error.message } };
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, giftCode: mapGiftCodeRow(data as GiftCodeDbRow) },
+      };
+    }
+
+    if (action === 'gift_code_update') {
+      if (!targetId) {
+        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      }
+      const { data: existingRow, error: lookupErr } = await supabaseAdmin
+        .from('gift_codes')
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .eq('id', targetId)
+        .maybeSingle();
+      if (lookupErr) {
+        if (isGiftCodesSchemaMissing(lookupErr.message)) {
+          return {
+            statusCode: 503,
+            payload: {
+              ok: false,
+              schemaNeedsMigration: true,
+              error:
+                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+            },
+          };
+        }
+        return { statusCode: 500, payload: { ok: false, error: lookupErr.message } };
+      }
+      if (!existingRow) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
+      }
+      const existing = existingRow as GiftCodeDbRow;
+      const rawInput =
+        body.giftCode && typeof body.giftCode === 'object'
+          ? (body.giftCode as Record<string, unknown>)
+          : body;
+      const validated = validateGiftCodeInput({
+        code: existing.code,
+        amountMmk: rawInput.amountMmk ?? existing.amount_mmk,
+        maxUses: rawInput.maxUses ?? existing.max_uses,
+        perUserLimit: rawInput.perUserLimit ?? existing.per_user_limit,
+        expiresAt:
+          rawInput.expiresAt !== undefined ? rawInput.expiresAt : existing.expires_at,
+        note: rawInput.note !== undefined ? rawInput.note : existing.note,
+        isActive: rawInput.isActive !== undefined ? rawInput.isActive : existing.is_active,
+        requireCode: false,
+        currentUsedCount: existing.used_count,
+      });
+      if (!validated.ok) {
+        return { statusCode: 400, payload: { ok: false, error: validated.error } };
+      }
+      const { data: updated, error: updateErr } = await supabaseAdmin
+        .from('gift_codes')
+        .update({
+          amount_mmk: validated.value.amountMmk,
+          max_uses: validated.value.maxUses,
+          per_user_limit: validated.value.perUserLimit,
+          expires_at: validated.value.expiresAt,
+          note: validated.value.note,
+          is_active: validated.value.isActive,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', targetId)
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .single();
+      if (updateErr) {
+        return { statusCode: 500, payload: { ok: false, error: updateErr.message } };
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, giftCode: mapGiftCodeRow(updated as GiftCodeDbRow) },
+      };
+    }
+
+    if (action === 'gift_code_toggle') {
+      if (!targetId) {
+        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      }
+      const nextActive = typeof body.isActive === 'boolean' ? body.isActive : null;
+      if (nextActive === null) {
+        return { statusCode: 400, payload: { ok: false, error: 'Missing isActive boolean.' } };
+      }
+      const { data: updated, error: toggleErr } = await supabaseAdmin
+        .from('gift_codes')
+        .update({
+          is_active: nextActive,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', targetId)
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .maybeSingle();
+      if (toggleErr) {
+        return { statusCode: 500, payload: { ok: false, error: toggleErr.message } };
+      }
+      if (!updated) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, giftCode: mapGiftCodeRow(updated as GiftCodeDbRow) },
+      };
+    }
+
+    if (action === 'gift_code_delete') {
+      if (!targetId) {
+        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      }
+      const { data: existingRow, error: lookupErr } = await supabaseAdmin
+        .from('gift_codes')
+        .select('id, code, used_count')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (lookupErr) {
+        return { statusCode: 500, payload: { ok: false, error: lookupErr.message } };
+      }
+      if (!existingRow) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
+      }
+      if ((Number(existingRow.used_count) || 0) > 0) {
+        return {
+          statusCode: 409,
+          payload: {
+            ok: false,
+            error: 'Used gift codes cannot be deleted. Disable this code instead.',
+          },
+        };
+      }
+      const { error: delErr } = await supabaseAdmin
+        .from('gift_codes')
+        .delete()
+        .eq('id', targetId)
+        .eq('used_count', 0);
+      if (delErr) {
+        return { statusCode: 500, payload: { ok: false, error: delErr.message } };
+      }
+      return {
+        statusCode: 200,
+        payload: { ok: true, deletedId: targetId },
+      };
+    }
+
+    if (action === 'gift_code_redemptions') {
+      if (!targetId) {
+        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      }
+      const { data, error } = await supabaseAdmin
+        .from('gift_code_redemptions')
+        .select(
+          'id, gift_code_id, code, user_id, user_name, user_phone, user_email, amount_mmk, previous_wallet, new_wallet, created_at',
+        )
+        .eq('gift_code_id', targetId)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (error) {
+        if (isGiftCodesSchemaMissing(error.message)) {
+          return {
+            statusCode: 503,
+            payload: {
+              ok: false,
+              schemaNeedsMigration: true,
+              error:
+                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+            },
+          };
+        }
+        return { statusCode: 500, payload: { ok: false, error: error.message } };
+      }
+      const redemptions = ((data || []) as GiftCodeRedemptionDbRow[]).map(
+        mapGiftCodeRedemptionRow,
+      );
+      return {
+        statusCode: 200,
+        payload: { ok: true, redemptions },
+      };
+    }
+
     if (action === 'approve_recharge') {
       const res = await approveRechargeInDb(targetId, 'admin_panel', null, null);
       if (!res.row) {
@@ -11510,6 +11802,258 @@ export async function handleGameRoundSettle(
   };
 }
 
+interface GiftCodeDbRow {
+  id: string;
+  code: string;
+  amount_mmk: number;
+  max_uses: number;
+  used_count: number;
+  per_user_limit: number;
+  expires_at: string | null;
+  note: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface GiftCodeRedemptionDbRow {
+  id: string;
+  gift_code_id: string;
+  code: string;
+  user_id: string;
+  user_name: string | null;
+  user_phone: string | null;
+  user_email: string | null;
+  amount_mmk: number;
+  previous_wallet: number;
+  new_wallet: number;
+  created_at: string;
+}
+
+function isGiftCodesSchemaMissing(msg: string | undefined): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    lower.includes('gift_codes') ||
+    lower.includes('gift_code_redemptions') ||
+    lower.includes('redeem_gift_code_atomic')
+  ) && (
+    lower.includes('does not exist') ||
+    lower.includes('could not find') ||
+    lower.includes('schema cache')
+  );
+}
+
+function mapGiftCodeRow(row: GiftCodeDbRow): GiftCodeRecord {
+  const base = {
+    id: row.id,
+    code: normalizeGiftCode(row.code),
+    amountMmk: Math.max(0, Math.round(Number(row.amount_mmk) || 0)),
+    maxUses: Math.max(0, Math.floor(Number(row.max_uses) || 0)),
+    usedCount: Math.max(0, Math.floor(Number(row.used_count) || 0)),
+    perUserLimit: Math.max(1, Math.floor(Number(row.per_user_limit) || 1)),
+    expiresAt: row.expires_at || null,
+    note: row.note || null,
+    isActive: row.is_active !== false,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  return {
+    ...base,
+    remainingUses: getGiftCodeRemainingUses(base),
+    status: getGiftCodeStatus(base),
+  };
+}
+
+function mapGiftCodeRedemptionRow(row: GiftCodeRedemptionDbRow): GiftCodeRedemptionRecord {
+  return {
+    id: row.id,
+    giftCodeId: row.gift_code_id,
+    code: normalizeGiftCode(row.code),
+    userId: row.user_id,
+    userName: row.user_name,
+    userPhone: row.user_phone,
+    userEmail: row.user_email,
+    amountMmk: Math.max(0, Math.round(Number(row.amount_mmk) || 0)),
+    previousWallet: Math.max(0, Math.round(Number(row.previous_wallet) || 0)),
+    newWallet: Math.max(0, Math.round(Number(row.new_wallet) || 0)),
+    createdAt: row.created_at,
+  };
+}
+
+// Per-user in-memory rate limit for repeated invalid gift code attempts
+const giftCodeRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+const GIFT_CODE_RATE_LIMIT_MAX_FAILS = 10;
+const GIFT_CODE_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+
+function checkGiftCodeRateLimit(userId: string): boolean {
+  const now = Date.now();
+  const entry = giftCodeRateLimitMap.get(userId);
+  if (!entry || entry.resetAt <= now) return false;
+  return entry.count >= GIFT_CODE_RATE_LIMIT_MAX_FAILS;
+}
+
+function recordGiftCodeFailedAttempt(userId: string): void {
+  const now = Date.now();
+  const entry = giftCodeRateLimitMap.get(userId);
+  if (!entry || entry.resetAt <= now) {
+    giftCodeRateLimitMap.set(userId, {
+      count: 1,
+      resetAt: now + GIFT_CODE_RATE_LIMIT_WINDOW_MS,
+    });
+    return;
+  }
+  entry.count += 1;
+}
+
+function clearGiftCodeFailedAttempts(userId: string): void {
+  giftCodeRateLimitMap.delete(userId);
+}
+
+async function handleRedeemGiftCode(
+  authHeader: string,
+  rawBody: unknown,
+): Promise<HandlerResult> {
+  if (!HAS_SERVICE_ROLE_KEY) {
+    return {
+      statusCode: 503,
+      payload: {
+        ok: false,
+        error: 'Gift code redemption is temporarily unavailable. Server configuration missing.',
+      },
+    };
+  }
+
+  const auth = await resolveAuthenticatedArcadeUser(authHeader);
+  if (!auth.ok) {
+    const mapped = mapGiftCodeErrorCode('UNAUTHORIZED', auth.error);
+    return {
+      statusCode: auth.statusCode,
+      payload: { ok: false, error: mapped.message },
+    };
+  }
+
+  if (checkGiftCodeRateLimit(auth.resolvedUserId)) {
+    const mapped = mapGiftCodeErrorCode('RATE_LIMITED');
+    return {
+      statusCode: mapped.statusCode,
+      payload: { ok: false, error: mapped.message, errorCode: 'RATE_LIMITED' },
+    };
+  }
+
+  const body =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? (rawBody as Record<string, unknown>)
+      : {};
+  const codeCheck = validateGiftCodeFormat(body.code);
+  if (!codeCheck.ok) {
+    recordGiftCodeFailedAttempt(auth.resolvedUserId);
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: codeCheck.error || 'Gift code မှားယွင်းနေပါသည်။' },
+    };
+  }
+
+  const rawRequestId = normalizeTextField(body.requestId, 96);
+  const requestId =
+    rawRequestId && /^[A-Za-z0-9_-]{8,96}$/.test(rawRequestId) ? rawRequestId : null;
+
+  // Fetch display identifier for admin redemption history
+  const actLookup = await findCustomerActivityRow({
+    userId: auth.resolvedUserId,
+    userPhone: auth.resolvedPhone,
+    userEmail: auth.resolvedEmail,
+  });
+  const userName = actLookup.row?.account_name || auth.resolvedPhone || auth.resolvedEmail || null;
+
+  const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('redeem_gift_code_atomic', {
+    p_code: codeCheck.code,
+    p_user_id: auth.resolvedUserId,
+    p_user_name: userName,
+    p_user_phone: auth.resolvedPhone || null,
+    p_user_email: auth.resolvedEmail || null,
+    p_request_id: requestId,
+  });
+
+  if (rpcErr) {
+    if (isGiftCodesSchemaMissing(rpcErr.message)) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          schemaNeedsMigration: true,
+          error: 'Gift Code စနစ်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။ ခဏအကြာမှ ပြန်လည်ကြိုးစားပါ။',
+        },
+      };
+    }
+    return {
+      statusCode: 500,
+      payload: {
+        ok: false,
+        error: 'Gift code ထုတ်ယူရာတွင် အမှားအယွင်း ဖြစ်ပေါ်နေပါသည်။',
+      },
+    };
+  }
+
+  const result = (rpcRes && typeof rpcRes === 'object' ? rpcRes : {}) as Record<string, unknown>;
+  if (!result.ok) {
+    const errorCode = typeof result.error_code === 'string' ? result.error_code : '';
+    if (errorCode === 'INVALID_CODE' || errorCode === 'DISABLED' || errorCode === 'EXPIRED') {
+      recordGiftCodeFailedAttempt(auth.resolvedUserId);
+    }
+    const mapped = mapGiftCodeErrorCode(errorCode);
+    return {
+      statusCode: mapped.statusCode,
+      payload: {
+        ok: false,
+        errorCode: errorCode || undefined,
+        error: mapped.message,
+      },
+    };
+  }
+
+  clearGiftCodeFailedAttempts(auth.resolvedUserId);
+  const amountMmk = Math.max(0, Math.round(Number(result.amount_mmk) || 0));
+  const walletBalance = Math.max(0, Math.round(Number(result.wallet_balance) || 0));
+
+  // Best-effort refresh of recent wallet history so client ledger reflects the credit immediately
+  let walletHistory: WalletHistoryRecord[] | undefined;
+  try {
+    const { data: whData } = await supabaseAdmin
+      .from('wallet_history')
+      .select('id, user_id, amount_mmk, entry_type, description, reference_id, created_at')
+      .eq('user_id', auth.resolvedUserId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (Array.isArray(whData)) {
+      walletHistory = whData.map((row) => ({
+        id: String(row.id),
+        userId: String(row.user_id),
+        amountMmk: Number(row.amount_mmk) || 0,
+        entryType: String(row.entry_type || ''),
+        description: String(row.description || ''),
+        referenceId: row.reference_id ? String(row.reference_id) : undefined,
+        createdAt: String(row.created_at || ''),
+      }));
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return {
+    statusCode: 200,
+    payload: {
+      ok: true,
+      duplicate: Boolean(result.duplicate),
+      code: typeof result.code === 'string' ? result.code : codeCheck.code,
+      redemptionId:
+        typeof result.redemption_id === 'string' ? result.redemption_id : undefined,
+      amountMmk,
+      walletBalance,
+      ...(walletHistory ? { walletHistory } : {}),
+    },
+  };
+}
+
 export async function handleCustomerHistoryOrGamesDispatch(params: {
   method: string;
   authHeader: string;
@@ -11571,6 +12115,12 @@ export async function handleCustomerHistoryOrGamesDispatch(params: {
         return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
       }
       return handleSpinWheelPlay(params.authHeader, params.body);
+
+    case 'gift-code-redeem':
+      if (method !== 'POST') {
+        return { statusCode: 405, payload: { ok: false, error: 'Method Not Allowed' } };
+      }
+      return handleRedeemGiftCode(params.authHeader, params.body);
 
     default:
       return {

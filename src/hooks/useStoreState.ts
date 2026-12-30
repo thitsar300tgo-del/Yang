@@ -30,6 +30,13 @@ import {
   saveCustomerReferralCodeToCloud,
   startGameSessionOnServer,
   syncShopSettingsToCloud,
+  redeemGiftCodeOnServer,
+  listGiftCodesAdminApi,
+  createGiftCodeAdminApi,
+  updateGiftCodeAdminApi,
+  toggleGiftCodeAdminApi,
+  deleteGiftCodeAdminApi,
+  fetchGiftCodeRedemptionsAdminApi,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
@@ -69,6 +76,9 @@ import type {
   VipClaimRecord,
   VipTier,
   WalletHistoryRecord,
+  GiftCodeFormInput,
+  GiftCodeRecord,
+  GiftCodeRedemptionRecord,
 } from '../types/store';
 import {
   DEFAULT_REFERRAL_SETTINGS,
@@ -2451,6 +2461,142 @@ export function useStoreState() {
     [],
   );
 
+  const giftCodeRedeemInFlightRef = useRef(false);
+
+  const redeemGiftCode = useCallback(
+    async (
+      code: string,
+      requestId: string,
+    ): Promise<{
+      ok: boolean;
+      code?: string;
+      amountMmk?: number;
+      walletBalance?: number;
+      duplicate?: boolean;
+      errorCode?: string;
+      error?: string;
+    }> => {
+      if (giftCodeRedeemInFlightRef.current) {
+        return {
+          ok: false,
+          duplicate: true,
+          error: 'Gift code ကို စစ်ဆေးနေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
+        };
+      }
+      giftCodeRedeemInFlightRef.current = true;
+      try {
+        const res = await redeemGiftCodeOnServer({ code, requestId });
+        if (typeof res.walletBalance === 'number') {
+          setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+        }
+        if (Array.isArray(res.walletHistory)) {
+          setReferralWalletHistory(res.walletHistory);
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            errorCode: res.errorCode,
+            walletBalance: res.walletBalance,
+            error: res.error || 'Gift code ထုတ်ယူ၍မရပါ။',
+          };
+        }
+        return {
+          ok: true,
+          code: res.code,
+          amountMmk: res.amountMmk ?? 0,
+          walletBalance: res.walletBalance,
+          duplicate: res.duplicate,
+        };
+      } finally {
+        giftCodeRedeemInFlightRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const listAdminGiftCodes = useCallback(async (): Promise<{
+    ok: boolean;
+    giftCodes?: GiftCodeRecord[];
+    schemaNeedsMigration?: boolean;
+    error?: string;
+  }> => {
+    const adminPin = adminPinRef.current;
+    if (!adminPin) {
+      return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+    }
+    return listGiftCodesAdminApi(adminPin);
+  }, []);
+
+  const createAdminGiftCode = useCallback(
+    async (
+      input: GiftCodeFormInput,
+    ): Promise<{
+      ok: boolean;
+      giftCode?: GiftCodeRecord;
+      schemaNeedsMigration?: boolean;
+      error?: string;
+    }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return createGiftCodeAdminApi(adminPin, input);
+    },
+    [],
+  );
+
+  const updateAdminGiftCode = useCallback(
+    async (
+      id: string,
+      input: Partial<GiftCodeFormInput>,
+    ): Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return updateGiftCodeAdminApi(adminPin, id, input);
+    },
+    [],
+  );
+
+  const toggleAdminGiftCode = useCallback(
+    async (
+      id: string,
+      isActive: boolean,
+    ): Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return toggleGiftCodeAdminApi(adminPin, id, isActive);
+    },
+    [],
+  );
+
+  const deleteAdminGiftCode = useCallback(
+    async (id: string): Promise<{ ok: boolean; deletedId?: string; error?: string }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return deleteGiftCodeAdminApi(adminPin, id);
+    },
+    [],
+  );
+
+  const fetchAdminGiftCodeRedemptions = useCallback(
+    async (
+      id: string,
+    ): Promise<{ ok: boolean; redemptions?: GiftCodeRedemptionRecord[]; error?: string }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return fetchGiftCodeRedemptionsAdminApi(adminPin, id);
+    },
+    [],
+  );
+
   useEffect(() => {
     captureRefCodeFromUrl();
   }, []);
@@ -4407,6 +4553,13 @@ export function useStoreState() {
     applyReferralCodeForCurrentUser,
     claimReferralBonuses,
     saveReferralSettings,
+    redeemGiftCode,
+    listAdminGiftCodes,
+    createAdminGiftCode,
+    updateAdminGiftCode,
+    toggleAdminGiftCode,
+    deleteAdminGiftCode,
+    fetchAdminGiftCodeRedemptions,
     adminSyncError,
     adminServiceRoleConfigured,
     vipSummary,

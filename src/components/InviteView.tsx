@@ -22,8 +22,14 @@ import type {
   ReferralRecord,
   ReferralSettings,
   UserAccount,
+  WalletHistoryRecord,
 } from '../types/store';
 import { sanitizeMediaUrl } from '../utils/crypto';
+import {
+  formatGiftCodeDate,
+  normalizeGiftCode,
+  validateGiftCodeFormat,
+} from '../utils/giftCodes';
 import {
   buildReferralLink,
   buildTelegramShareUrl,
@@ -45,6 +51,7 @@ interface InviteViewProps {
   settings: ReferralSettings;
   referrals: ReferralRecord[];
   stats: CustomerReferralStats;
+  walletHistory?: WalletHistoryRecord[];
   isLoading: boolean;
   referralError?: string | null;
   onRefresh: () => Promise<{ ok: boolean; error?: string; referralCode: string } | void> | void;
@@ -55,6 +62,18 @@ interface InviteViewProps {
     claimedCount?: number;
     claimedAmountMmk?: number;
     walletBalance?: number;
+    error?: string;
+  }>;
+  onRedeemGiftCode: (
+    code: string,
+    requestId: string,
+  ) => Promise<{
+    ok: boolean;
+    code?: string;
+    amountMmk?: number;
+    walletBalance?: number;
+    duplicate?: boolean;
+    errorCode?: string;
     error?: string;
   }>;
   onOpenAuth: () => void;
@@ -69,11 +88,13 @@ export function InviteView({
   settings,
   referrals,
   stats,
+  walletHistory = [],
   isLoading,
   referralError = null,
   onRefresh,
   onApplyReferralCode,
   onClaimBonuses,
+  onRedeemGiftCode,
   onOpenAuth,
   onNotify,
 }: InviteViewProps) {
@@ -83,8 +104,17 @@ export function InviteView({
   const [applying, setApplying] = useState(false);
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [claimFeedbackError, setClaimFeedbackError] = useState<string | null>(null);
+  const [giftCodeInput, setGiftCodeInput] = useState('');
+  const [redeemingGiftCode, setRedeemingGiftCode] = useState(false);
+  const [giftCodeSuccess, setGiftCodeSuccess] = useState<{
+    code: string;
+    amountMmk: number;
+    walletBalance: number;
+  } | null>(null);
+  const [giftCodeError, setGiftCodeError] = useState<string | null>(null);
   const applyLockRef = useRef(false);
   const claimLockRef = useRef(false);
+  const giftRedeemLockRef = useRef(false);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
 
   const safeBannerUrl = sanitizeMediaUrl(settings.bannerImageUrl);
@@ -237,6 +267,65 @@ export function InviteView({
     }
   };
 
+  const recentGiftCodeHistory = useMemo(
+    () =>
+      walletHistory
+        .filter((h) => h.entryType === 'gift_code_redeem')
+        .slice(0, 5),
+    [walletHistory],
+  );
+
+  const handleRedeemGiftCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    if (giftRedeemLockRef.current || redeemingGiftCode) return;
+
+    setGiftCodeSuccess(null);
+    setGiftCodeError(null);
+
+    const check = validateGiftCodeFormat(giftCodeInput);
+    if (!check.ok) {
+      setGiftCodeError(check.error || 'Gift code ထည့်သွင်းပေးပါ။');
+      return;
+    }
+
+    const requestId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `gc_${crypto.randomUUID().replace(/-/g, '')}`
+        : `gc_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+
+    giftRedeemLockRef.current = true;
+    setRedeemingGiftCode(true);
+    try {
+      const res = await onRedeemGiftCode(check.code, requestId);
+      if (res.ok) {
+        const credited = res.amountMmk ?? 0;
+        const newBal =
+          typeof res.walletBalance === 'number' ? res.walletBalance : walletBalance;
+        setGiftCodeSuccess({
+          code: res.code || check.code,
+          amountMmk: credited,
+          walletBalance: newBal,
+        });
+        setGiftCodeInput('');
+        onNotify(
+          `Gift code (${res.code || check.code}) မှ +${formatMmk(credited)} Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ!`,
+          'success',
+        );
+      } else {
+        const msg = res.error || 'Gift code ထုတ်ယူ၍မရပါ။ ထပ်မံကြိုးစားပါ။';
+        setGiftCodeError(msg);
+        onNotify(msg, res.errorCode === 'RATE_LIMITED' ? 'warn' : 'error');
+      }
+    } finally {
+      giftRedeemLockRef.current = false;
+      setRedeemingGiftCode(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Hero Banner with optional Admin Background Image */}
@@ -291,6 +380,133 @@ export function InviteView({
           <div className="relative mt-3 rounded-xl border border-amber-400/30 bg-amber-500/20 px-3 py-2 text-[11px] font-medium text-amber-100 backdrop-blur-xs">
             Referral Bonus အစီအစဉ်ကို ယာယီပိတ်ထားပါသည်။
           </div>
+        )}
+      </section>
+
+      {/* Redeem Gift Code Card (visible to both logged-out and logged-in users) */}
+      <section className="rounded-2xl border border-amber-400/30 bg-[var(--bg-surface)]/95 p-4 backdrop-blur-md shadow-[0_6px_22px_rgba(245,158,11,0.08)] space-y-3">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-400/35 bg-gradient-to-br from-amber-400/20 to-purple-500/20 text-amber-300">
+            <Gift className="h-5 w-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[14px] font-extrabold text-[var(--ink-main)]">
+              Redeem Gift Code
+            </h2>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+              Gift code ရှိပါက ထည့်သွင်းပြီး MMK Wallet ထဲသို့ ချက်ချင်း ထည့်နိုင်ပါသည်။
+            </p>
+          </div>
+        </div>
+
+        {!user ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-soft)] bg-black/15 px-3 py-2.5">
+            <p className="text-[11px] text-[var(--ink-muted)]">
+              Gift code ထုတ်ယူရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။
+            </p>
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-400 px-4 text-xs font-extrabold text-[#1c102e] shadow-sm transition-all hover:brightness-105 active:scale-[0.98] cursor-pointer"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              <span>Login ဝင်မည်</span>
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={(e) => void handleRedeemGiftCode(e)} className="space-y-2.5">
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={giftCodeInput}
+                onChange={(e) => {
+                  setGiftCodeInput(normalizeGiftCode(e.target.value));
+                  if (giftCodeError) setGiftCodeError(null);
+                  if (giftCodeSuccess) setGiftCodeSuccess(null);
+                }}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData('text');
+                  if (typeof pasted === 'string') {
+                    e.preventDefault();
+                    setGiftCodeInput(normalizeGiftCode(pasted));
+                    if (giftCodeError) setGiftCodeError(null);
+                    if (giftCodeSuccess) setGiftCodeSuccess(null);
+                  }
+                }}
+                placeholder="ENTER CODE"
+                maxLength={32}
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={redeemingGiftCode}
+                aria-label="Gift code"
+                className="flex-1 min-h-[44px] rounded-xl border border-[var(--border-soft)] bg-black/20 px-3.5 font-mono text-sm font-bold tracking-widest uppercase text-[var(--ink-main)] placeholder:text-[var(--ink-muted)]/60 focus:border-amber-400/60 focus:outline-none disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={redeemingGiftCode || giftCodeInput.trim().length === 0}
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-400 px-5 text-xs font-extrabold text-[#1c102e] shadow-sm transition-all hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {redeemingGiftCode ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Checking...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    <span>Redeem</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {giftCodeSuccess && (
+              <div className="flex items-start gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-2.5 text-[11px] text-emerald-100">
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-300" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-emerald-200">
+                    +{formatMmk(giftCodeSuccess.amountMmk)} Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ!
+                  </div>
+                  <div className="text-emerald-100/90 font-mono-num">
+                    Code: {giftCodeSuccess.code} · Updated Wallet:{' '}
+                    {formatMmk(giftCodeSuccess.walletBalance)}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {giftCodeError && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2.5 text-[11px] font-medium text-rose-100">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-300" />
+                <span>{giftCodeError}</span>
+              </div>
+            )}
+
+            {recentGiftCodeHistory.length > 0 && (
+              <div className="rounded-xl border border-[var(--border-soft)] bg-black/15 px-3 py-2 space-y-1">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--ink-muted)]">
+                  Recent Gift Codes
+                </div>
+                {recentGiftCodeHistory.map((h) => (
+                  <div
+                    key={h.id}
+                    className="flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <span className="truncate text-[var(--ink-main)] font-medium">
+                      {h.description || 'Gift Code Redeemed'}
+                    </span>
+                    <span className="shrink-0 font-mono-num font-bold text-emerald-300">
+                      +{formatMmk(h.amountMmk)}
+                      <span className="ml-1.5 text-[10px] font-normal text-[var(--ink-muted)]">
+                        {formatGiftCodeDate(h.createdAt)}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </form>
         )}
       </section>
 

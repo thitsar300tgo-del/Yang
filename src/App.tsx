@@ -459,11 +459,13 @@ export default function App() {
               settings={store.shopSettings.referralSettings || DEFAULT_REFERRAL_SETTINGS}
               referrals={store.customerReferrals}
               stats={store.referralStats}
+              walletHistory={store.referralWalletHistory}
               isLoading={store.isLoadingReferrals}
               referralError={store.referralError}
               onRefresh={store.refreshCustomerReferrals}
               onApplyReferralCode={store.applyReferralCodeForCurrentUser}
               onClaimBonuses={store.claimReferralBonuses}
+              onRedeemGiftCode={store.redeemGiftCode}
               onOpenAuth={() => setAuthModalOpen(true)}
               onNotify={notify}
             />
@@ -595,6 +597,12 @@ export default function App() {
             adminReferrals={store.adminReferrals}
             adminTopReferrers={store.adminTopReferrers}
             onSaveReferralSettings={store.saveReferralSettings}
+            onListGiftCodes={store.listAdminGiftCodes}
+            onCreateGiftCode={store.createAdminGiftCode}
+            onUpdateGiftCode={store.updateAdminGiftCode}
+            onToggleGiftCode={store.toggleAdminGiftCode}
+            onDeleteGiftCode={store.deleteAdminGiftCode}
+            onFetchGiftCodeRedemptions={store.fetchAdminGiftCodeRedemptions}
             onUpdateAdminPin={store.updateAdminPin}
             onUpdateGame={store.updateGame}
             onAddGameSlot={store.addGameSlot}
