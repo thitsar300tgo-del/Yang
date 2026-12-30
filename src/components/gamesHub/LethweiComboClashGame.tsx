@@ -1,15 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Flame } from 'lucide-react';
 import { gamesAudio } from '../../utils/gamesAudio';
 import { GAME_DIFFICULTY_RAMP } from '../../utils/gamesHub';
+import {
+  AmbientMotes,
+  ConfettiBurst,
+  GameStartFlash,
+  GameTimerBar,
+  MilestoneToast,
+  usePrefersReducedMotion,
+  useTierMilestone,
+} from './gameEffects';
 import type { InternalGameEngineProps } from './gameTypes';
 
 type StrikeKey = 'jab' | 'hook' | 'elbow' | 'knee';
 
-const BASE_STRIKES: { key: StrikeKey; label: string; hotkey: string; color: string }[] = [
-  { key: 'jab', label: 'JAB', hotkey: '1 / A', color: 'bg-sky-600 border-sky-400' },
-  { key: 'hook', label: 'HOOK', hotkey: '2 / S', color: 'bg-amber-600 border-amber-400' },
-  { key: 'elbow', label: 'ELBOW', hotkey: '3 / D', color: 'bg-rose-600 border-rose-400' },
-  { key: 'knee', label: 'KNEE', hotkey: '4 / F', color: 'bg-emerald-600 border-emerald-400' },
+interface ImpactFx {
+  id: number;
+  label: string;
+  color: string;
+  ringColor: string;
+  isClear?: boolean;
+}
+
+const BASE_STRIKES: {
+  key: StrikeKey;
+  label: string;
+  hotkey: string;
+  color: string;
+  glow: string;
+}[] = [
+  { key: 'jab', label: 'JAB', hotkey: '1 / A', color: 'bg-sky-600 border-sky-300', glow: 'shadow-sky-400/50' },
+  { key: 'hook', label: 'HOOK', hotkey: '2 / S', color: 'bg-amber-600 border-amber-300', glow: 'shadow-amber-400/50' },
+  { key: 'elbow', label: 'ELBOW', hotkey: '3 / D', color: 'bg-rose-600 border-rose-300', glow: 'shadow-rose-400/50' },
+  { key: 'knee', label: 'KNEE', hotkey: '4 / F', color: 'bg-emerald-600 border-emerald-300', glow: 'shadow-emerald-400/50' },
 ];
 
 function shuffleStrikes() {
@@ -60,7 +84,11 @@ export function getLethweiParams(score: number) {
 
 export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngineProps) {
   const durationSec = config.durationSec || 65;
+  const reducedMotion = usePrefersReducedMotion();
   const finishedRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  const fxIdRef = useRef(1);
+
   const [timeLeft, setTimeLeft] = useState(durationSec);
   const [score, setScore] = useState(0);
   const [combo, setCombo] = useState(0);
@@ -72,6 +100,11 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
   const [feedback, setFeedback] = useState<'hit' | 'miss' | 'timeout' | 'clear' | null>(null);
   const [accuracy, setAccuracy] = useState({ hits: 0, total: 0 });
   const [lastPenalty, setLastPenalty] = useState(180);
+  const [impact, setImpact] = useState<ImpactFx | null>(null);
+  const [clearBurstKey, setClearBurstKey] = useState(0);
+  const [isShaking, setIsShaking] = useState(false);
+  const [flashKey, setFlashKey] = useState(0);
+  const [pressedPad, setPressedPad] = useState<StrikeKey | null>(null);
 
   const scoreRef = useRef(0);
   const comboRef = useRef(0);
@@ -79,20 +112,48 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
   const seqRef = useRef<StrikeKey[]>(sequence);
   const stepRef = useRef(0);
   const strikeDeadlineRef = useRef(Date.now() + getLethweiParams(0).windowMs);
+  const milestone = useTierMilestone(score);
 
-  const applyPenalty = useCallback((kind: 'miss' | 'timeout') => {
-    const params = getLethweiParams(scoreRef.current);
-    setLastPenalty(params.penalty);
-    comboRef.current = 0;
-    setCombo(0);
-    scoreRef.current = Math.max(0, scoreRef.current - params.penalty);
-    setScore(scoreRef.current);
-    setAccuracy((a) => ({ hits: a.hits, total: a.total + 1 }));
-    gamesAudio.loss();
-    setFeedback(kind);
-    strikeDeadlineRef.current = Date.now() + getLethweiParams(scoreRef.current).windowMs;
-    window.setTimeout(() => setFeedback(null), 220);
+  const schedule = useCallback((fn: () => void, ms: number) => {
+    const tid = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== tid);
+      fn();
+    }, ms);
+    timersRef.current.push(tid);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const tid of timersRef.current) window.clearTimeout(tid);
+      timersRef.current = [];
+    };
+  }, []);
+
+  const applyPenalty = useCallback(
+    (kind: 'miss' | 'timeout') => {
+      const params = getLethweiParams(scoreRef.current);
+      setLastPenalty(params.penalty);
+      comboRef.current = 0;
+      setCombo(0);
+      scoreRef.current = Math.max(0, scoreRef.current - params.penalty);
+      setScore(scoreRef.current);
+      setAccuracy((a) => ({ hits: a.hits, total: a.total + 1 }));
+      gamesAudio.loss();
+      setFeedback(kind);
+      setIsShaking(true);
+      schedule(() => setIsShaking(false), 320);
+      setFlashKey((k) => k + 1);
+      setImpact({
+        id: fxIdRef.current++,
+        label: `-${params.penalty}`,
+        color: 'text-rose-200',
+        ringColor: 'rgba(248, 113, 113, 0.85)',
+      });
+      strikeDeadlineRef.current = Date.now() + getLethweiParams(scoreRef.current).windowMs;
+      schedule(() => setFeedback(null), 240);
+    },
+    [schedule],
+  );
 
   useEffect(() => {
     const startMs = Date.now();
@@ -123,6 +184,9 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
   const handleStrike = useCallback(
     (key: StrikeKey) => {
       if (finishedRef.current) return;
+      setPressedPad(key);
+      schedule(() => setPressedPad((cur) => (cur === key ? null : cur)), 140);
+
       const expected = seqRef.current[stepRef.current];
       if (key === expected) {
         const nextCombo = comboRef.current + 1;
@@ -148,6 +212,14 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
           setSequence(nextSeq);
           setStepIndex(0);
           setFeedback('clear');
+          setClearBurstKey((k) => k + 1);
+          setImpact({
+            id: fxIdRef.current++,
+            label: `+${pts + bonus}`,
+            color: 'text-emerald-200',
+            ringColor: 'rgba(52, 211, 153, 0.9)',
+            isClear: true,
+          });
           if (afterBonusParams.shuffleMode !== 'none') {
             setPads(shuffleStrikes());
           } else {
@@ -157,6 +229,12 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
           stepRef.current += 1;
           setStepIndex(stepRef.current);
           setFeedback('hit');
+          setImpact({
+            id: fxIdRef.current++,
+            label: `+${pts}`,
+            color: 'text-amber-200',
+            ringColor: 'rgba(251, 191, 36, 0.85)',
+          });
           if (postParams.shuffleMode === 'every_hit') {
             setPads(shuffleStrikes());
           }
@@ -164,13 +242,13 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
         setScore(scoreRef.current);
         strikeDeadlineRef.current = Date.now() + getLethweiParams(scoreRef.current).windowMs;
         setStrikeProgress(1);
-        window.setTimeout(() => setFeedback(null), 180);
+        schedule(() => setFeedback(null), 200);
       } else {
         applyPenalty('miss');
         setStrikeProgress(1);
       }
     },
-    [applyPenalty],
+    [applyPenalty, schedule],
   );
 
   useEffect(() => {
@@ -186,24 +264,76 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
 
   const params = getLethweiParams(score);
   const accPct = accuracy.total > 0 ? Math.round((accuracy.hits / accuracy.total) * 100) : 100;
+  const expectedKey = sequence[stepIndex];
+  const flameHot = combo >= 10;
+  const flameWarm = combo >= 4;
 
   return (
     <div
-      className={`flex-1 min-h-0 flex flex-col justify-between p-4 bg-gradient-to-b ${
+      className={`relative flex-1 min-h-0 flex flex-col justify-between p-4 overflow-hidden bg-gradient-to-b yy-game-bg-shift ${
         params.tier === 'brutal'
           ? 'from-red-950 via-stone-950 to-black'
           : params.tier === 'extreme'
             ? 'from-rose-950 via-stone-900 to-slate-950'
             : 'from-amber-950 via-stone-900 to-slate-950'
-      }`}
+      } ${!reducedMotion && isShaking ? 'yy-shake-md' : ''}`}
     >
-      <div className="flex items-center justify-between gap-2 text-xs font-mono-num font-black">
-        <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15">
-          Score: <span className="text-amber-300">{score}</span>
-          {combo >= 2 && <span className="ml-2 text-rose-300">x{combo}</span>}
+      <GameTimerBar
+        current={timeLeft}
+        max={durationSec}
+        accentClass="from-amber-400 to-rose-400"
+      />
+      <AmbientMotes
+        color={params.tier === 'brutal' ? 'rgba(251, 113, 133, 0.55)' : 'rgba(251, 146, 60, 0.48)'}
+        count={11}
+      />
+      <GameStartFlash label="FIGHT!" />
+      <MilestoneToast milestone={milestone} />
+
+      {clearBurstKey > 0 && (
+        <ConfettiBurst
+          burstKey={`round-${clearBurstKey}`}
+          count={22}
+          originX={50}
+          originY={46}
+          colors={['#fbbf24', '#fb7185', '#34d399', '#fde68a', '#f97316']}
+        />
+      )}
+
+      {/* Damage vignette flash */}
+      {!reducedMotion && flashKey > 0 && (feedback === 'miss' || feedback === 'timeout') && (
+        <div
+          key={`fl-${flashKey}`}
+          className="pointer-events-none absolute inset-0 z-20 yy-flash-damage"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Top Glass HUD */}
+      <div className="relative z-10 flex items-center justify-between gap-2 text-xs font-mono-num font-black">
+        <div
+          className={`px-3 py-1.5 rounded-xl yy-glass-hud inline-flex items-center gap-1.5 ${
+            flameHot ? 'yy-combo-flame--hot' : flameWarm ? 'yy-combo-flame' : ''
+          }`}
+        >
+          <span>
+            Score: <span className="text-amber-300">{score.toLocaleString()}</span>
+          </span>
+          {combo >= 2 && (
+            <span className="inline-flex items-center gap-0.5 text-rose-300">
+              {flameWarm && (
+                <Flame
+                  className={`w-3.5 h-3.5 ${
+                    flameHot ? 'text-yellow-300' : 'text-orange-400'
+                  }`}
+                />
+              )}
+              x{combo}
+            </span>
+          )}
           {params.tier !== 'normal' && (
             <span
-              className={`ml-2 text-[10px] uppercase ${
+              className={`text-[10px] uppercase ${
                 params.tier === 'brutal' ? 'text-rose-400' : 'text-amber-400'
               }`}
             >
@@ -211,35 +341,72 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
             </span>
           )}
         </div>
-        <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15 text-amber-200">
+        <div
+          className={`px-3 py-1.5 rounded-xl yy-glass-hud ${
+            timeLeft <= 10 ? 'text-rose-300 animate-pulse' : 'text-amber-200'
+          }`}
+        >
           {timeLeft}s · {accPct}%
         </div>
       </div>
 
-      <div className="flex-1 flex flex-col items-center justify-center gap-4 my-2">
+      {/* Arena Center */}
+      <div className="relative z-10 flex-1 flex flex-col items-center justify-center gap-4 my-2">
+        {/* Impact burst ring, strike trail & floating score */}
+        {impact && (
+          <div
+            key={impact.id}
+            className="pointer-events-none absolute left-1/2 top-1/2 z-20"
+            aria-hidden="true"
+          >
+            {!reducedMotion && (
+              <>
+                <span
+                  className="yy-impact-ring block border-4"
+                  style={{
+                    width: impact.isClear ? '130px' : '84px',
+                    height: impact.isClear ? '130px' : '84px',
+                    borderColor: impact.ringColor,
+                  }}
+                />
+                {feedback !== 'miss' && feedback !== 'timeout' && (
+                  <span
+                    className="yy-strike-trail block absolute left-1/2 top-1/2 h-2 w-44 rounded-full bg-gradient-to-r from-transparent via-amber-200 to-transparent"
+                  />
+                )}
+              </>
+            )}
+            <div
+              className={`yy-float-pop absolute left-1/2 -top-10 whitespace-nowrap font-mono-num font-black text-2xl drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] ${impact.color}`}
+            >
+              {impact.label}
+            </div>
+          </div>
+        )}
+
         <div
-          className={`w-full max-w-md rounded-2xl border p-4 text-center transition-colors ${
+          className={`w-full max-w-md rounded-2xl border p-4 text-center backdrop-blur-md shadow-2xl transition-all duration-150 ${
             feedback === 'clear'
-              ? 'bg-emerald-500/20 border-emerald-400'
+              ? 'bg-emerald-500/22 border-emerald-300 shadow-emerald-500/30 scale-[1.02]'
               : feedback === 'hit'
-                ? 'bg-amber-500/20 border-amber-400'
+                ? 'bg-amber-500/22 border-amber-300 shadow-amber-500/30 scale-[1.01]'
                 : feedback === 'miss' || feedback === 'timeout'
-                  ? 'bg-rose-500/25 border-rose-400'
-                  : 'bg-black/40 border-white/15'
+                  ? 'bg-rose-500/28 border-rose-300 shadow-rose-500/35'
+                  : 'bg-black/45 border-white/15'
           }`}
         >
           <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300 mb-2">
             Combo #{roundNum} — {(params.windowMs / 1000).toFixed(2)}s / hit
             {params.shuffleMode !== 'none' ? ' · SHUFFLED' : ''}
           </div>
-          <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden mb-3">
+          <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden mb-3.5 p-[1px]">
             <div
-              className={`h-full transition-all duration-75 ${
+              className={`h-full rounded-full transition-all duration-75 ${
                 strikeProgress < 0.35
-                  ? 'bg-rose-500'
+                  ? 'bg-gradient-to-r from-rose-500 to-red-400'
                   : strikeProgress < 0.6
-                    ? 'bg-amber-400'
-                    : 'bg-emerald-400'
+                    ? 'bg-gradient-to-r from-amber-400 to-orange-400'
+                    : 'bg-gradient-to-r from-emerald-400 to-teal-300'
               }`}
               style={{ width: `${Math.round(strikeProgress * 100)}%` }}
             />
@@ -252,11 +419,11 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
               return (
                 <div
                   key={`${roundNum}-${idx}`}
-                  className={`min-w-[54px] px-2 py-2 rounded-xl border-2 text-xs font-black transition-transform ${
+                  className={`min-w-[54px] px-2.5 py-2 rounded-xl border-2 text-xs font-black transition-all duration-150 ${
                     done
                       ? 'bg-emerald-500/30 border-emerald-400 text-emerald-100 scale-95 opacity-60'
                       : active
-                        ? `${info.color} text-white scale-110 shadow-lg`
+                        ? `${info.color} ${info.glow} text-white scale-110 shadow-xl yy-pad-pulse`
                         : 'bg-white/10 border-white/20 text-white/70'
                   }`}
                 >
@@ -267,7 +434,15 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
           </div>
         </div>
 
-        <div className="text-xs font-bold text-white/75">
+        <div
+          className={`text-xs font-extrabold tracking-wide drop-shadow ${
+            feedback === 'clear'
+              ? 'text-emerald-300'
+              : feedback === 'timeout' || feedback === 'miss'
+                ? 'text-rose-300'
+                : 'text-white/85'
+          }`}
+        >
           {feedback === 'clear'
             ? 'COMBO BONUS!'
             : feedback === 'timeout'
@@ -278,18 +453,26 @@ export function LethweiComboClashEngine({ config, onFinish }: InternalGameEngine
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-2xl w-full mx-auto pb-2">
-        {pads.map((s) => (
-          <button
-            key={s.key}
-            type="button"
-            onClick={() => handleStrike(s.key)}
-            className={`min-h-[64px] rounded-2xl border-2 ${s.color} text-white font-black text-base active:scale-95 transition-transform cursor-pointer flex flex-col items-center justify-center`}
-          >
-            <span>{s.label}</span>
-            <span className="text-[10px] font-mono-num opacity-80">{s.hotkey}</span>
-          </button>
-        ))}
+      {/* Tactile Strike Pads */}
+      <div className="relative z-10 grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-2xl w-full mx-auto pb-2">
+        {pads.map((s, idx) => {
+          const isTarget = s.key === expectedKey;
+          const isPressed = pressedPad === s.key;
+          return (
+            <button
+              key={s.key}
+              type="button"
+              onClick={() => handleStrike(s.key)}
+              style={{ ['--yy-enter-delay' as string]: `${idx * 45}ms` }}
+              className={`min-h-[66px] rounded-2xl border-2 ${s.color} text-white font-black text-base transition-all duration-100 cursor-pointer flex flex-col items-center justify-center shadow-lg hover:brightness-110 active:scale-95 yy-pad-enter ${
+                isTarget ? `ring-2 ring-yellow-200/80 ${s.glow}` : 'opacity-90'
+              } ${isPressed ? 'scale-95 brightness-125' : ''}`}
+            >
+              <span>{s.label}</span>
+              <span className="text-[10px] font-mono-num opacity-85">{s.hotkey}</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );

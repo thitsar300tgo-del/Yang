@@ -235,7 +235,7 @@ export function GamesHubView({
                 type="button"
                 disabled={Boolean(buyingPackId)}
                 onClick={() => void handleBuyPack(pack.id)}
-                className="min-h-[76px] rounded-xl bg-[var(--bg-subtle)] hover:border-[var(--theme-accent-bg)] border border-[var(--border-soft)] p-3 text-left flex sm:flex-col items-center sm:items-start justify-between gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                className="min-h-[76px] rounded-xl bg-[var(--bg-subtle)] hover:border-[var(--theme-accent-bg)] border border-[var(--border-soft)] p-3 text-left flex sm:flex-col items-center sm:items-start justify-between gap-2 transition-all active:scale-[0.98] cursor-pointer disabled:opacity-60"
               >
                 <div>
                   <div className="text-sm font-black text-[var(--ink-main)]">
@@ -281,15 +281,16 @@ export function GamesHubView({
                   gamesAudio.click();
                   setActiveGameId(id);
                 }}
-                className="group rounded-2xl overflow-hidden bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--theme-accent-bg)] text-left flex flex-col transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed active:scale-[0.99]"
+                className="group yy-hub-card rounded-2xl overflow-hidden bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--theme-accent-bg)] text-left flex flex-col cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
               >
                 <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-900">
                   <img
                     src={MINI_GAME_ARTWORK[id]}
                     alt={game.name}
                     loading="lazy"
-                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                    className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-300"
                   />
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/55 via-transparent to-transparent" />
                 </div>
 
                 <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">

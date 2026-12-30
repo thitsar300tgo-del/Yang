@@ -633,9 +633,406 @@ body {
   }
 }
 
+/* ==========================================================================
+   Mini-Games Hub Visual Polish (GPU-Composited: transform / opacity / filter)
+   ========================================================================== */
+.yy-game-bg-shift {
+  background-size: 200% 200%;
+  animation: yyGameBgShift 12s ease-in-out infinite;
+}
+
+.yy-glass-hud {
+  background: rgba(9, 13, 28, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.yy-shell-enter {
+  animation: yyShellEnter 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.yy-countdown-pop {
+  animation: yyCountdownPop 650ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.yy-float-pop {
+  animation: yyFloatPop 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.yy-shake-sm {
+  animation: yyShakeSm 240ms ease-in-out;
+}
+
+.yy-shake-md {
+  animation: yyShakeMd 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+
+.yy-flash-damage {
+  background: radial-gradient(circle at center, rgba(239, 68, 68, 0.06) 35%, rgba(239, 68, 68, 0.52) 100%);
+  animation: yyFlashOut 300ms ease-out forwards;
+}
+
+.yy-combo-flame {
+  box-shadow: 0 0 14px rgba(251, 146, 60, 0.45), inset 0 0 8px rgba(254, 215, 170, 0.25);
+  animation: yyFlamePulse 900ms ease-in-out infinite alternate;
+}
+
+.yy-combo-flame--hot {
+  box-shadow: 0 0 22px rgba(244, 63, 94, 0.65), 0 0 10px rgba(251, 191, 36, 0.5), inset 0 0 10px rgba(254, 240, 138, 0.35);
+  animation: yyFlamePulse 520ms ease-in-out infinite alternate;
+}
+
+.yy-tier-shine {
+  position: relative;
+  overflow: hidden;
+}
+
+.yy-tier-shine::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(115deg, transparent 22%, rgba(255, 255, 255, 0.34) 50%, transparent 78%);
+  transform: translate3d(-120%, 0, 0);
+  animation: yyTierShineSweep 2.6s ease-in-out infinite;
+}
+
+.yy-confetti-piece {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 2px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyConfettiBurst var(--yy-c-dur, 1100ms) cubic-bezier(0.16, 0.84, 0.35, 1) var(--yy-c-delay, 0ms) forwards;
+}
+
+.yy-ambient-mote {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyAmbientMote var(--yy-m-dur, 7s) ease-in-out var(--yy-m-delay, 0s) infinite;
+}
+
+.yy-caustic-wave {
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 40% 24% at 24% 30%, rgba(186, 230, 253, 0.22) 0%, transparent 70%),
+    radial-gradient(ellipse 45% 28% at 76% 62%, rgba(103, 232, 249, 0.18) 0%, transparent 70%),
+    radial-gradient(ellipse 35% 22% at 52% 18%, rgba(255, 255, 255, 0.14) 0%, transparent 70%);
+  will-change: transform;
+  animation: yyCausticDrift 9s ease-in-out infinite alternate;
+}
+
+.yy-bubble-rise {
+  position: absolute;
+  bottom: -16px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  background: radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.45), rgba(186, 230, 253, 0.08));
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyBubbleRise var(--yy-b-dur, 6s) linear var(--yy-b-delay, 0s) infinite;
+}
+
+.yy-impact-ring {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyImpactRing 440ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.yy-droplet-burst {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyDropletFly 480ms cubic-bezier(0.16, 0.85, 0.32, 1) forwards;
+}
+
+.yy-strike-trail {
+  animation: yyStrikeTrail 260ms ease-out forwards;
+  will-change: transform, opacity;
+}
+
+.yy-pad-pulse {
+  animation: yyPadPulse 850ms ease-in-out infinite;
+}
+
+.yy-pad-enter {
+  animation: yyPadEnter 320ms cubic-bezier(0.16, 1, 0.3, 1) var(--yy-enter-delay, 0ms) both;
+}
+
+.yy-target-pop {
+  animation: yyTargetPop 220ms cubic-bezier(0.22, 1.35, 0.36, 1) both;
+}
+
+.yy-target-wobble {
+  animation: yyTargetWobble 1.6s ease-in-out infinite;
+}
+
+.yy-water-ripple {
+  position: absolute;
+  border-radius: 9999px;
+  border: 2px solid currentColor;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: yyWaterRipple 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Hero Memory Match 3D Cards */
+.yy-card-perspective {
+  perspective: 720px;
+}
+
+.yy-card-enter {
+  animation: yyCardEnter 300ms cubic-bezier(0.16, 1, 0.3, 1) var(--yy-enter-delay, 0ms) both;
+}
+
+.yy-card-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 340ms cubic-bezier(0.2, 0.85, 0.25, 1.08);
+  will-change: transform;
+}
+
+.yy-card-inner--flipped {
+  transform: rotateY(180deg);
+}
+
+.yy-card-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  border-radius: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.yy-card-back {
+  transform: rotateY(180deg);
+}
+
+.yy-card-shine::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(125deg, transparent 25%, rgba(255, 255, 255, 0.3) 50%, transparent 75%);
+  transform: translate3d(-120%, 0, 0);
+  animation: yyCardShineOnce 480ms ease-out 80ms forwards;
+}
+
+.yy-card-matched-glow {
+  animation: yyMatchedPop 420ms cubic-bezier(0.22, 1.4, 0.36, 1) forwards;
+  box-shadow: 0 0 18px rgba(52, 211, 153, 0.55), inset 0 0 10px rgba(254, 240, 138, 0.25);
+}
+
+.yy-card-mismatch {
+  animation: yyShakeSm 280ms ease-in-out;
+}
+
+.yy-milestone-pop {
+  animation: yyMilestonePop 1650ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.yy-hub-card {
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.yy-hub-card:hover:not(:disabled) {
+  transform: translate3d(0, -3px, 0);
+  box-shadow: 0 14px 28px rgba(15, 23, 42, 0.14);
+}
+
+.yy-hub-card:active:not(:disabled) {
+  transform: translate3d(0, -1px, 0) scale(0.99);
+}
+
+@keyframes yyGameBgShift {
+  0%, 100% { background-position: 0% 0%; }
+  50% { background-position: 100% 100%; }
+}
+
+@keyframes yyShellEnter {
+  from { opacity: 0; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes yyCountdownPop {
+  0% { opacity: 0; transform: scale(0.55); }
+  28% { opacity: 1; transform: scale(1.1); }
+  75% { opacity: 0.9; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1.45); }
+}
+
+@keyframes yyFloatPop {
+  0% { opacity: 0; transform: translate3d(-50%, -20%, 0) scale(0.72); }
+  20% { opacity: 1; transform: translate3d(-50%, -70%, 0) scale(1.1); }
+  100% { opacity: 0; transform: translate3d(-50%, -185%, 0) scale(0.92); }
+}
+
+@keyframes yyShakeSm {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-5px, 0, 0); }
+  45% { transform: translate3d(5px, 0, 0); }
+  70% { transform: translate3d(-3px, 0, 0); }
+  88% { transform: translate3d(2px, 0, 0); }
+}
+
+@keyframes yyShakeMd {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  15% { transform: translate3d(-7px, 2px, 0); }
+  32% { transform: translate3d(7px, -2px, 0); }
+  50% { transform: translate3d(-5px, -1px, 0); }
+  68% { transform: translate3d(4px, 2px, 0); }
+  84% { transform: translate3d(-2px, 0, 0); }
+}
+
+@keyframes yyFlashOut {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes yyFlamePulse {
+  from { transform: scale(1); filter: brightness(1); }
+  to { transform: scale(1.04); filter: brightness(1.18); }
+}
+
+@keyframes yyTierShineSweep {
+  0%, 28% { transform: translate3d(-120%, 0, 0); }
+  70%, 100% { transform: translate3d(130%, 0, 0); }
+}
+
+@keyframes yyConfettiBurst {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  70% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--yy-dx, 40px), var(--yy-dy, 160px), 0) rotate(var(--yy-rot, 420deg)) scale(0.7);
+  }
+}
+
+@keyframes yyAmbientMote {
+  0%, 100% {
+    opacity: 0.14;
+    transform: translate3d(0, 0, 0) scale(0.85);
+  }
+  50% {
+    opacity: 0.65;
+    transform: translate3d(var(--yy-m-dx, 14px), var(--yy-m-dy, -24px), 0) scale(1.2);
+  }
+}
+
+@keyframes yyCausticDrift {
+  0% { transform: translate3d(-3%, -2%, 0) scale(1); }
+  100% { transform: translate3d(3%, 3%, 0) scale(1.08); }
+}
+
+@keyframes yyBubbleRise {
+  0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.7); }
+  15% { opacity: 0.55; }
+  85% { opacity: 0.4; }
+  100% { opacity: 0; transform: translate3d(var(--yy-b-dx, 12px), -105vh, 0) scale(1.15); }
+}
+
+@keyframes yyImpactRing {
+  0% { opacity: 0.95; transform: translate(-50%, -50%) scale(0.35); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(2.4); }
+}
+
+@keyframes yyDropletFly {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--yy-d-dx, 24px)), calc(-50% + var(--yy-d-dy, -24px))) scale(0.35); }
+}
+
+@keyframes yyStrikeTrail {
+  0% { opacity: 0.95; transform: translate3d(-50%, -50%, 0) scaleX(0.25) rotate(-12deg); }
+  50% { opacity: 0.9; transform: translate3d(-50%, -50%, 0) scaleX(1.15) rotate(-12deg); }
+  100% { opacity: 0; transform: translate3d(-50%, -50%, 0) scaleX(1.4) rotate(-12deg); }
+}
+
+@keyframes yyPadPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.25); }
+  50% { box-shadow: 0 0 18px 2px rgba(253, 224, 71, 0.55); }
+}
+
+@keyframes yyPadEnter {
+  from { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.95); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes yyTargetPop {
+  0% { opacity: 0; transform: scale(0.35); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes yyTargetWobble {
+  0%, 100% { transform: scale(1, 1); }
+  35% { transform: scale(1.06, 0.94); }
+  70% { transform: scale(0.95, 1.05); }
+}
+
+@keyframes yyWaterRipple {
+  0% { opacity: 0.9; transform: translate(-50%, -50%) scale(0.3); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(2.8); }
+}
+
+@keyframes yyCardEnter {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.9); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes yyCardShineOnce {
+  0% { transform: translate3d(-120%, 0, 0); }
+  100% { transform: translate3d(130%, 0, 0); }
+}
+
+@keyframes yyMatchedPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.09); }
+  100% { transform: scale(1.01); }
+}
+
+@keyframes yyMilestonePop {
+  0% { opacity: 0; transform: translate3d(-50%, -18px, 0) scale(0.7); }
+  14% { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1.06); }
+  26% { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+  82% { opacity: 1; transform: translate3d(-50%, -4px, 0) scale(1); }
+  100% { opacity: 0; transform: translate3d(-50%, -20px, 0) scale(0.92); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .yy-spin-idle-wheel {
-    animation: none;
+  .yy-spin-idle-wheel,
+  .yy-game-bg-shift,
+  .yy-combo-flame,
+  .yy-combo-flame--hot,
+  .yy-tier-shine::after,
+  .yy-ambient-mote,
+  .yy-caustic-wave,
+  .yy-bubble-rise,
+  .yy-pad-pulse,
+  .yy-target-wobble {
+    animation: none !important;
   }
   *,
   *::before,

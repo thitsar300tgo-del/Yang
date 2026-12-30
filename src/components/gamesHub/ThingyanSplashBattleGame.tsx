@@ -1,6 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Flame } from 'lucide-react';
 import { gamesAudio } from '../../utils/gamesAudio';
 import { GAME_DIFFICULTY_RAMP } from '../../utils/gamesHub';
+import {
+  GameStartFlash,
+  GameTimerBar,
+  MilestoneToast,
+  usePrefersReducedMotion,
+  useTierMilestone,
+} from './gameEffects';
 import type { InternalGameEngineProps } from './gameTypes';
 
 interface SplashTarget {
@@ -19,6 +27,9 @@ interface SplashRipple {
   y: number;
   text: string;
   color: string;
+  ringColor: string;
+  dropColor: string;
+  isBig?: boolean;
 }
 
 /** Smooth below 2,000 pts -> sharp extreme escalation at 2,000+ and brutal at 5,000+. */
@@ -74,20 +85,66 @@ export function getThingyanParams(score: number) {
   };
 }
 
+const DROPLET_DIRS = [
+  { dx: '-34px', dy: '-30px' },
+  { dx: '0px', dy: '-44px' },
+  { dx: '34px', dy: '-28px' },
+  { dx: '42px', dy: '4px' },
+  { dx: '28px', dy: '30px' },
+  { dx: '-28px', dy: '30px' },
+  { dx: '-42px', dy: '2px' },
+];
+
 export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEngineProps) {
   const durationSec = config.durationSec || 55;
+  const reducedMotion = usePrefersReducedMotion();
   const finishedRef = useRef(false);
   const nextIdRef = useRef(1);
   const scoreRef = useRef(0);
   const streakRef = useRef(0);
   const hitsRef = useRef(0);
   const shotsRef = useRef(0);
+  const removeTargetRef = useRef<((id: number) => void) | null>(null);
+  const timersRef = useRef<number[]>([]);
+
   const [timeLeft, setTimeLeft] = useState(durationSec);
   const [score, setScore] = useState(0);
   const [streak, setStreak] = useState(0);
   const [accuracy, setAccuracy] = useState(100);
   const [targets, setTargets] = useState<SplashTarget[]>([]);
   const [ripples, setRipples] = useState<SplashRipple[]>([]);
+  const [isShaking, setIsShaking] = useState(false);
+  const [flashKey, setFlashKey] = useState(0);
+
+  const milestone = useTierMilestone(score);
+
+  const bubbles = useMemo(
+    () =>
+      Array.from({ length: 12 }, (_, idx) => ({
+        id: idx,
+        left: `${6 + ((idx * 17) % 88)}%`,
+        size: `${6 + (idx % 4) * 5}px`,
+        dur: `${5.5 + (idx % 4) * 1.4}s`,
+        delay: `${-(idx * 0.9)}s`,
+        dx: `${idx % 2 === 0 ? 16 : -14}px`,
+      })),
+    [],
+  );
+
+  const schedule = useCallback((fn: () => void, ms: number) => {
+    const tid = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== tid);
+      fn();
+    }, ms);
+    timersRef.current.push(tid);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const tid of timersRef.current) window.clearTimeout(tid);
+      timersRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     const startMs = Date.now();
@@ -161,42 +218,63 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
       rafId = requestAnimationFrame(tick);
     };
 
-    const removeTargetById = (id: number) => {
+    removeTargetRef.current = (id: number) => {
       activeTargets = activeTargets.filter((t) => t.id !== id);
       setTargets(activeTargets);
     };
 
-    (window as unknown as { __yyRemoveTarget?: (id: number) => void }).__yyRemoveTarget =
-      removeTargetById;
-
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
-      delete (window as unknown as { __yyRemoveTarget?: (id: number) => void }).__yyRemoveTarget;
+      removeTargetRef.current = null;
     };
   }, [durationSec, onFinish]);
 
-  const spawnRipple = (x: number, y: number, text: string, color: string) => {
-    const id = nextIdRef.current++;
-    setRipples((prev) => [...prev.slice(-6), { id, x, y, text, color }]);
-    window.setTimeout(() => {
-      setRipples((prev) => prev.filter((r) => r.id !== id));
-    }, 520);
-  };
+  const spawnRipple = useCallback(
+    (
+      x: number,
+      y: number,
+      text: string,
+      color: string,
+      ringColor: string,
+      dropColor: string,
+      isBig = false,
+    ) => {
+      const id = nextIdRef.current++;
+      setRipples((prev) => [
+        ...prev.slice(-7),
+        { id, x, y, text, color, ringColor, dropColor, isBig },
+      ]);
+      schedule(() => {
+        setRipples((prev) => prev.filter((r) => r.id !== id));
+      }, 680);
+    },
+    [schedule],
+  );
 
   const handleHit = (t: SplashTarget) => {
     if (finishedRef.current) return;
     shotsRef.current += 1;
     const params = getThingyanParams(scoreRef.current);
-    const rm = (window as unknown as { __yyRemoveTarget?: (id: number) => void }).__yyRemoveTarget;
-    rm?.(t.id);
+    removeTargetRef.current?.(t.id);
 
     if (t.kind === 'decoy') {
       streakRef.current = 0;
       setStreak(0);
       scoreRef.current = Math.max(0, scoreRef.current - params.decoyPenalty);
       gamesAudio.loss();
-      spawnRipple(t.x, t.y, `-${params.decoyPenalty}`, 'text-rose-200');
+      setIsShaking(true);
+      schedule(() => setIsShaking(false), 260);
+      setFlashKey((k) => k + 1);
+      spawnRipple(
+        t.x,
+        t.y,
+        `-${params.decoyPenalty}`,
+        'text-rose-200',
+        'text-rose-400',
+        '#fb7185',
+        true,
+      );
     } else {
       hitsRef.current += 1;
       streakRef.current += 1;
@@ -205,23 +283,29 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
       const pts = (t.kind === 'gold' ? 210 : 90) + streakBonus;
       scoreRef.current += pts;
       gamesAudio.gem(t.kind === 'gold' ? 7 : 3);
-      spawnRipple(t.x, t.y, `+${pts}`, t.kind === 'gold' ? 'text-amber-200' : 'text-cyan-100');
+      if (t.kind === 'gold') {
+        spawnRipple(t.x, t.y, `+${pts}`, 'text-amber-200', 'text-yellow-300', '#fde047', true);
+      } else {
+        spawnRipple(t.x, t.y, `+${pts}`, 'text-cyan-100', 'text-sky-200', '#7dd3fc', false);
+      }
     }
     setScore(scoreRef.current);
     setAccuracy(shotsRef.current > 0 ? Math.round((hitsRef.current / shotsRef.current) * 100) : 100);
   };
 
   const params = getThingyanParams(score);
+  const hotStreak = streak >= 7;
+  const warmStreak = streak >= 4;
 
   return (
     <div
-      className={`relative flex-1 min-h-0 overflow-hidden bg-gradient-to-b ${
+      className={`relative flex-1 min-h-0 overflow-hidden bg-gradient-to-b yy-game-bg-shift ${
         params.tier === 'brutal'
           ? 'from-rose-900 via-fuchsia-950 to-slate-950'
           : params.tier === 'extreme'
             ? 'from-indigo-700 via-cyan-800 to-slate-950'
             : 'from-sky-500 via-cyan-600 to-teal-800'
-      }`}
+      } ${!reducedMotion && isShaking ? 'yy-shake-sm' : ''}`}
       onClick={(e) => {
         if (finishedRef.current) return;
         const p = getThingyanParams(scoreRef.current);
@@ -230,6 +314,7 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
         setStreak(0);
         scoreRef.current = Math.max(0, scoreRef.current - p.missPenalty);
         setScore(scoreRef.current);
+        setFlashKey((k) => k + 1);
         const rect = e.currentTarget.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           spawnRipple(
@@ -237,18 +322,72 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
             ((e.clientY - rect.top) / rect.height) * 100,
             `-${p.missPenalty}`,
             'text-rose-200',
+            'text-rose-300/80',
+            '#fda4af',
+            false,
           );
         }
         setAccuracy(shotsRef.current > 0 ? Math.round((hitsRef.current / shotsRef.current) * 100) : 100);
       }}
     >
-      <div className="relative z-10 p-3 flex items-center justify-between text-xs font-mono-num font-black pointer-events-none">
-        <div className="px-3 py-1.5 rounded-xl bg-slate-950/60 border border-white/20">
-          Score: <span className="text-yellow-200">{score}</span>
-          {streak >= 3 && <span className="ml-2 text-amber-300">x{streak}</span>}
+      <GameTimerBar
+        current={timeLeft}
+        max={durationSec}
+        accentClass="from-sky-200 to-yellow-300"
+      />
+
+      {/* Water caustics & rising ambient bubbles */}
+      {!reducedMotion && (
+        <>
+          <div className="yy-caustic-wave" aria-hidden="true" />
+          <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+            {bubbles.map((b) => (
+              <span
+                key={b.id}
+                className="yy-bubble-rise"
+                style={{
+                  left: b.left,
+                  width: b.size,
+                  height: b.size,
+                  ['--yy-b-dur' as string]: b.dur,
+                  ['--yy-b-delay' as string]: b.delay,
+                  ['--yy-b-dx' as string]: b.dx,
+                }}
+              />
+            ))}
+          </div>
+        </>
+      )}
+
+      <GameStartFlash label="SPLASH!" />
+      <MilestoneToast milestone={milestone} />
+
+      {!reducedMotion && flashKey > 0 && (
+        <div
+          key={`fl-${flashKey}`}
+          className="pointer-events-none absolute inset-0 z-20 yy-flash-damage"
+          aria-hidden="true"
+        />
+      )}
+
+      <div className="relative z-10 p-3 flex items-center justify-between text-xs font-mono-num font-black pointer-events-none gap-2">
+        <div
+          className={`px-3 py-1.5 rounded-xl yy-glass-hud inline-flex items-center gap-1.5 ${
+            hotStreak ? 'yy-combo-flame--hot' : warmStreak ? 'yy-combo-flame' : ''
+          }`}
+        >
+          <span>
+            Score: <span className="text-yellow-200">{score.toLocaleString()}</span>
+          </span>
+          {streak >= 3 && (
+            <span className="inline-flex items-center gap-0.5 text-amber-300">
+              {warmStreak && <Flame className="w-3.5 h-3.5 text-yellow-300" />}
+              x{streak}
+            </span>
+          )}
           {params.tier !== 'normal' && (
             <span
-              className={`ml-2 text-[10px] uppercase ${
+              className={`text-[10px] uppercase ${
                 params.tier === 'brutal' ? 'text-rose-400' : 'text-fuchsia-300'
               }`}
             >
@@ -256,7 +395,11 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
             </span>
           )}
         </div>
-        <div className="px-3 py-1.5 rounded-xl bg-slate-950/60 border border-white/20 text-yellow-100">
+        <div
+          className={`px-3 py-1.5 rounded-xl yy-glass-hud ${
+            timeLeft <= 10 ? 'text-rose-200 animate-pulse' : 'text-yellow-100'
+          }`}
+        >
           {timeLeft}s · {accuracy}%
         </div>
       </div>
@@ -277,19 +420,25 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
               top: `${t.y}%`,
               transform: 'translate(-50%, -50%)',
             }}
-            className={`absolute ${params.sizeClass} rounded-full border-2 font-black text-[9px] shadow-xl active:scale-90 transition-transform cursor-pointer flex flex-col items-center justify-center ${
-              isGold
-                ? 'bg-amber-400 border-yellow-100 text-slate-950'
-                : isDecoy
-                  ? 'bg-rose-500/90 border-rose-200 text-white'
-                  : 'bg-sky-200 border-white text-sky-950'
-            }`}
+            className={`absolute ${params.sizeClass} cursor-pointer group active:scale-90 transition-transform`}
           >
-            <span className="text-[8px] leading-none">
-              {isGold ? 'GOLD' : isDecoy ? 'SKIP' : 'HIT'}
-            </span>
-            <span className="text-[8px] font-mono-num opacity-85 mt-0.5">
-              {isGold ? '+210' : isDecoy ? `-${params.decoyPenalty}` : '+90'}
+            <span
+              className={`yy-target-pop w-full h-full rounded-full border-2 font-black text-[9px] shadow-xl flex flex-col items-center justify-center relative ${
+                isGold
+                  ? 'bg-gradient-to-br from-yellow-200 via-amber-400 to-orange-400 border-yellow-100 text-slate-950 shadow-[0_0_20px_rgba(253,224,71,0.65)]'
+                  : isDecoy
+                    ? 'bg-gradient-to-br from-rose-400 to-rose-600 border-rose-100 text-white shadow-[0_0_16px_rgba(244,63,94,0.5)]'
+                    : 'bg-gradient-to-br from-white via-sky-200 to-cyan-300 border-white text-sky-950 shadow-[0_0_14px_rgba(125,211,252,0.5)]'
+              }`}
+            >
+              <span className={!reducedMotion ? 'yy-target-wobble flex flex-col items-center justify-center' : 'flex flex-col items-center justify-center'}>
+                <span className="text-[8px] leading-none">
+                  {isGold ? 'GOLD' : isDecoy ? 'SKIP' : 'HIT'}
+                </span>
+                <span className="text-[8px] font-mono-num opacity-85 mt-0.5 leading-none">
+                  {isGold ? '+210' : isDecoy ? `-${params.decoyPenalty}` : '+90'}
+                </span>
+              </span>
             </span>
           </button>
         );
@@ -298,18 +447,40 @@ export function ThingyanSplashBattleEngine({ config, onFinish }: InternalGameEng
       {ripples.map((r) => (
         <div
           key={r.id}
-          style={{
-            left: `${r.x}%`,
-            top: `${r.y}%`,
-            transform: 'translate(-50%, -50%)',
-          }}
-          className={`absolute pointer-events-none font-black text-lg font-mono-num animate-bounce ${r.color}`}
+          style={{ left: `${r.x}%`, top: `${r.y}%` }}
+          className="absolute pointer-events-none z-20"
+          aria-hidden="true"
         >
-          {r.text}
+          {!reducedMotion && (
+            <>
+              <span
+                className={`yy-water-ripple block ${r.ringColor}`}
+                style={{ width: r.isBig ? '48px' : '34px', height: r.isBig ? '48px' : '34px' }}
+              />
+              {DROPLET_DIRS.map((d, i) => (
+                <span
+                  key={i}
+                  className="yy-droplet-burst"
+                  style={{
+                    width: r.isBig ? '8px' : '6px',
+                    height: r.isBig ? '8px' : '6px',
+                    backgroundColor: r.dropColor,
+                    ['--yy-d-dx' as string]: d.dx,
+                    ['--yy-d-dy' as string]: d.dy,
+                  }}
+                />
+              ))}
+            </>
+          )}
+          <div
+            className={`yy-float-pop absolute left-1/2 -top-4 whitespace-nowrap font-black text-lg font-mono-num drop-shadow-[0_2px_8px_rgba(0,0,0,0.65)] ${r.color}`}
+          >
+            {r.text}
+          </div>
         </div>
       ))}
 
-      <div className="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/85 pointer-events-none">
+      <div className="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/90 pointer-events-none drop-shadow">
         SPLASH +90 · GOLD +210 · Streak x4+ bonus · Past 2,000 pts: tiny fast targets &amp; heavy penalties
       </div>
     </div>

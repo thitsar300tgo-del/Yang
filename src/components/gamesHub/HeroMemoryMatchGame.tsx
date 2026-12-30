@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Anchor,
   Crown,
@@ -15,6 +15,15 @@ import {
 } from 'lucide-react';
 import { gamesAudio } from '../../utils/gamesAudio';
 import { GAME_DIFFICULTY_RAMP } from '../../utils/gamesHub';
+import {
+  AmbientMotes,
+  ConfettiBurst,
+  GameStartFlash,
+  GameTimerBar,
+  MilestoneToast,
+  usePrefersReducedMotion,
+  useTierMilestone,
+} from './gameEffects';
 import type { InternalGameEngineProps } from './gameTypes';
 
 interface HeroCard {
@@ -93,23 +102,55 @@ function buildShuffledDeck(pairCount: number): HeroCard[] {
   return deck;
 }
 
+const SPARKLE_DIRS = [
+  { dx: '-20px', dy: '-18px' },
+  { dx: '20px', dy: '-18px' },
+  { dx: '-22px', dy: '14px' },
+  { dx: '22px', dy: '14px' },
+];
+
 export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEngineProps) {
   const startDuration = config.durationSec || 55;
+  const reducedMotion = usePrefersReducedMotion();
   const finishedRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+
   const [stage, setStage] = useState(1);
   const [score, setScore] = useState(0);
   const [deck, setDeck] = useState<HeroCard[]>(() => buildShuffledDeck(6));
   const [flipped, setFlipped] = useState<number[]>([]);
   const [matched, setMatched] = useState<number[]>([]);
+  const [justMatchedPair, setJustMatchedPair] = useState<number | null>(null);
+  const [mismatchUids, setMismatchUids] = useState<number[]>([]);
   const [timeLeft, setTimeLeft] = useState(startDuration);
   const [locked, setLocked] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
+  const [stageBurstKey, setStageBurstKey] = useState(0);
+  const [scorePop, setScorePop] = useState<{ id: number; text: string; color: string } | null>(null);
+  const [flashKey, setFlashKey] = useState(0);
 
   const stageRef = useRef(1);
   const scoreRef = useRef(0);
+  const popIdRef = useRef(1);
   const deadlineRef = useRef(Date.now() + startDuration * 1000);
   const missesInStageRef = useRef(0);
   const activePairCountRef = useRef(6);
+  const milestone = useTierMilestone(score);
+
+  const schedule = useCallback((fn: () => void, ms: number) => {
+    const tid = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== tid);
+      fn();
+    }, ms);
+    timersRef.current.push(tid);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const tid of timersRef.current) window.clearTimeout(tid);
+      timersRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     deadlineRef.current = Date.now() + startDuration * 1000;
@@ -145,15 +186,22 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
       const nextMatched = [...matched, first.pairId];
       scoreRef.current += params.pairPoints;
       setMatched(nextMatched);
+      setJustMatchedPair(first.pairId);
       setFlipped([]);
       setLocked(false);
       gamesAudio.gem(nextMatched.length);
+      schedule(() => setJustMatchedPair((p) => (p === first.pairId ? null : p)), 520);
 
       if (nextMatched.length >= activePairCountRef.current) {
         const remSec = Math.max(0, (deadlineRef.current - Date.now()) / 1000);
         const speedBonus = Math.min(240, Math.round(remSec * 8));
         scoreRef.current += params.clearBonus + speedBonus;
         setScore(scoreRef.current);
+        setScorePop({
+          id: popIdRef.current++,
+          text: `+${params.pairPoints + params.clearBonus + speedBonus}`,
+          color: 'text-amber-200',
+        });
 
         const nextStage = stageRef.current + 1;
         stageRef.current = nextStage;
@@ -168,13 +216,14 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
         );
         deadlineRef.current = Date.now() + nextRemMs;
         gamesAudio.jackpot();
+        setStageBurstKey((k) => k + 1);
         setBanner(
           `Stage ${nextStage}! +${params.timeBonusSec}s${
             nextParams.swapEveryMisses > 0 ? ' · CARDS SWAP!' : ''
           }`,
         );
-        window.setTimeout(() => setBanner(null), 1100);
-        window.setTimeout(() => {
+        schedule(() => setBanner(null), 1200);
+        schedule(() => {
           setStage(nextStage);
           setDeck(buildShuffledDeck(nextParams.pairCount));
           setMatched([]);
@@ -182,18 +231,30 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
         }, 280);
       } else {
         setScore(scoreRef.current);
+        setScorePop({
+          id: popIdRef.current++,
+          text: `+${params.pairPoints}`,
+          color: 'text-emerald-200',
+        });
       }
     } else {
       missesInStageRef.current += 1;
       scoreRef.current = Math.max(0, scoreRef.current - params.missPenalty);
       setScore(scoreRef.current);
+      setMismatchUids([first.uid, second.uid]);
+      setFlashKey((k) => k + 1);
+      setScorePop({
+        id: popIdRef.current++,
+        text: `-${params.missPenalty}`,
+        color: 'text-rose-200',
+      });
       gamesAudio.loss();
 
       const shouldSwap =
         params.swapEveryMisses > 0 &&
         missesInStageRef.current % params.swapEveryMisses === 0;
 
-      window.setTimeout(() => {
+      schedule(() => {
         if (shouldSwap) {
           setDeck((prev) => {
             const openIdxs = prev
@@ -208,6 +269,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
             return copy;
           });
         }
+        setMismatchUids([]);
         setFlipped([]);
         setLocked(false);
       }, params.flipDelayMs);
@@ -218,7 +280,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
 
   return (
     <div
-      className={`flex-1 min-h-0 flex flex-col justify-between p-3 bg-gradient-to-b ${
+      className={`relative flex-1 min-h-0 flex flex-col justify-between p-3 overflow-hidden bg-gradient-to-b yy-game-bg-shift ${
         params.tier === 'brutal'
           ? 'from-rose-950 via-slate-950 to-black'
           : params.tier === 'extreme'
@@ -226,13 +288,49 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
             : 'from-emerald-950 via-slate-900 to-slate-950'
       }`}
     >
-      <div className="flex items-center justify-between gap-2 text-xs font-mono-num font-black">
-        <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15">
-          S{stage}: <span className="text-emerald-300">{matched.length}/{activePairCountRef.current}</span>
-          <span className="ml-2 text-amber-300">{score} pts</span>
+      <GameTimerBar
+        current={timeLeft}
+        max={startDuration}
+        accentClass="from-emerald-400 to-amber-300"
+      />
+      <AmbientMotes
+        color={params.tier === 'brutal' ? 'rgba(251, 113, 133, 0.48)' : 'rgba(52, 211, 153, 0.48)'}
+        count={10}
+      />
+      <GameStartFlash label="MATCH!" />
+      <MilestoneToast milestone={milestone} />
+
+      {stageBurstKey > 0 && (
+        <ConfettiBurst
+          burstKey={`stage-${stageBurstKey}`}
+          count={26}
+          originX={50}
+          originY={36}
+          colors={['#34d399', '#fbbf24', '#38bdf8', '#fde68a', '#c084fc']}
+        />
+      )}
+
+      {!reducedMotion && flashKey > 0 && mismatchUids.length > 0 && (
+        <div
+          key={`fl-${flashKey}`}
+          className="pointer-events-none absolute inset-0 z-20 yy-flash-damage"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Glass HUD */}
+      <div className="relative z-10 flex items-center justify-between gap-2 text-xs font-mono-num font-black">
+        <div className="px-3 py-1.5 rounded-xl yy-glass-hud inline-flex items-center gap-2">
+          <span>
+            S{stage}:{' '}
+            <span className="text-emerald-300">
+              {matched.length}/{activePairCountRef.current}
+            </span>
+          </span>
+          <span className="text-amber-300">{score.toLocaleString()} pts</span>
           {params.tier !== 'normal' && (
             <span
-              className={`ml-2 text-[10px] uppercase ${
+              className={`text-[10px] uppercase ${
                 params.tier === 'brutal' ? 'text-rose-400' : 'text-fuchsia-300'
               }`}
             >
@@ -240,47 +338,95 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
             </span>
           )}
         </div>
-        <div className="px-3 py-1.5 rounded-xl bg-black/45 border border-white/15 text-amber-200">
+        <div
+          className={`px-3 py-1.5 rounded-xl yy-glass-hud ${
+            timeLeft <= 10 ? 'text-rose-300 animate-pulse' : 'text-amber-200'
+          }`}
+        >
           {timeLeft}s
         </div>
       </div>
 
+      {/* Floating score delta popup */}
+      {scorePop && (
+        <div
+          key={scorePop.id}
+          className={`pointer-events-none absolute left-1/2 top-16 z-30 yy-float-pop font-mono-num font-black text-xl drop-shadow-[0_2px_10px_rgba(0,0,0,0.8)] ${scorePop.color}`}
+          aria-hidden="true"
+        >
+          {scorePop.text}
+        </div>
+      )}
+
       {banner && (
-        <div className="text-center text-xs font-black text-amber-300 animate-pulse mt-1">
+        <div className="relative z-20 text-center text-xs font-black text-amber-200 drop-shadow mt-1 animate-pulse">
           {banner}
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center my-2">
-        <div className="grid grid-cols-4 gap-1.5 w-full max-w-sm">
-          {deck.map((card) => {
+      {/* 3D Card Board */}
+      <div className="relative z-10 flex-1 min-h-0 overflow-y-auto flex items-center justify-center my-2">
+        <div className="grid grid-cols-4 gap-2 w-full max-w-sm p-1">
+          {deck.map((card, idx) => {
             const isMatched = matched.includes(card.pairId);
             const isOpen = isMatched || flipped.includes(card.uid);
+            const isMismatch = mismatchUids.includes(card.uid);
+            const isFreshMatch = justMatchedPair === card.pairId;
             const IconComp = card.Icon;
+
             return (
               <button
                 key={card.uid}
                 type="button"
                 onClick={() => handleFlip(card)}
                 disabled={isOpen || locked}
-                className={`aspect-square min-h-[48px] rounded-xl border-2 flex flex-col items-center justify-center transition-all cursor-pointer active:scale-95 ${
-                  isMatched
-                    ? 'bg-emerald-500/20 border-emerald-400/70'
-                    : isOpen
-                      ? 'bg-slate-800 border-amber-400'
-                      : 'bg-slate-900 border-white/15 hover:border-emerald-400/60'
-                }`}
+                style={{ ['--yy-enter-delay' as string]: `${Math.min(idx, 16) * 22}ms` }}
+                className={`yy-card-perspective yy-card-enter aspect-square min-h-[50px] cursor-pointer disabled:cursor-default transition-transform duration-150 ${
+                  !isOpen && !locked ? 'hover:-translate-y-0.5 active:scale-95' : ''
+                } ${!reducedMotion && isMismatch ? 'yy-card-mismatch' : ''}`}
                 aria-label={isOpen ? card.label : 'Hidden hero card'}
               >
-                {isOpen ? (
-                  <>
-                    <IconComp className={`w-5 h-5 ${card.color}`} />
-                    <span className="text-[8px] font-bold text-white/80 mt-0.5 leading-none">
+                <div className={`yy-card-inner ${isOpen ? 'yy-card-inner--flipped' : ''}`}>
+                  {/* Front (Hidden) */}
+                  <div className="yy-card-face border-2 border-white/15 bg-gradient-to-br from-slate-800 via-slate-900 to-slate-950 hover:border-emerald-400/60 shadow-lg">
+                    <span className="text-lg font-black text-emerald-300/70 drop-shadow">?</span>
+                  </div>
+
+                  {/* Back (Revealed) */}
+                  <div
+                    className={`yy-card-face yy-card-back border-2 ${
+                      isMatched
+                        ? 'bg-gradient-to-br from-emerald-500/30 via-teal-900/80 to-emerald-950 border-emerald-300/85'
+                        : isMismatch
+                          ? 'bg-gradient-to-br from-rose-900/80 to-slate-900 border-rose-400'
+                          : 'bg-gradient-to-br from-slate-800 to-slate-900 border-amber-300/90'
+                    } ${isOpen && !reducedMotion ? 'yy-card-shine' : ''} ${
+                      isMatched && !reducedMotion ? 'yy-card-matched-glow' : ''
+                    }`}
+                  >
+                    <IconComp
+                      className={`w-5 h-5 ${card.color} drop-shadow-[0_0_8px_rgba(255,255,255,0.22)]`}
+                    />
+                    <span className="text-[8px] font-bold text-white/85 mt-0.5 leading-none">
                       {card.label}
                     </span>
-                  </>
-                ) : (
-                  <span className="text-base font-black text-emerald-400/60">?</span>
+                  </div>
+                </div>
+
+                {/* Tiny sparkle burst on fresh match */}
+                {!reducedMotion && isFreshMatch && (
+                  <span className="pointer-events-none absolute inset-0 z-20" aria-hidden="true">
+                    {SPARKLE_DIRS.map((d, si) => (
+                      <span
+                        key={si}
+                        className="yy-droplet-burst left-1/2 top-1/2 w-2 h-2 bg-amber-200 shadow-[0_0_8px_rgba(253,224,71,0.9)]"
+                        style={{
+                          ['--yy-d-dx' as string]: d.dx,
+                          ['--yy-d-dy' as string]: d.dy,
+                        }}
+                      />
+                    ))}
+                  </span>
                 )}
               </button>
             );
@@ -288,7 +434,7 @@ export function HeroMemoryMatchEngine({ config, onFinish }: InternalGameEnginePr
         </div>
       </div>
 
-      <div className="text-center text-[11px] text-white/75">
+      <div className="relative z-10 text-center text-[11px] text-white/75 drop-shadow">
         Endless stages (6→8→10→12 pairs) · Past 2,000 pts: fast flash, -{params.missPenalty} miss &amp; card swaps
       </div>
     </div>
