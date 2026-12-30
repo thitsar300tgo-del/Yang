@@ -19,9 +19,10 @@ export default async function handler(
     const result = await handleAdminSnapshot(body);
     sendJson(res, result.statusCode, result.payload);
   } catch (err) {
+    console.error('[api/admin/snapshot] Unexpected error:', err);
     sendJson(res, 500, {
       ok: false,
-      error: err instanceof Error ? err.message : 'Internal server error',
+      error: 'Internal server error',
     });
   }
 }

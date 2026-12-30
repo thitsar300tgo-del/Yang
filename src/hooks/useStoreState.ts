@@ -133,6 +133,7 @@ import {
 import { sanitizeAvatarPresets } from '../utils/avatars';
 import {
   DEFAULT_GAMES_HUB_SETTINGS,
+  MAX_GAME_REWARD_MMK,
   sanitizeGamesHubSettings,
 } from '../utils/gamesHub';
 import {
@@ -2500,6 +2501,7 @@ export function useStoreState() {
             error: res.error || 'Gift code ထုတ်ယူ၍မရပါ။',
           };
         }
+        void refreshCloudData(latestRef.current.user, { silent: true, force: true });
         return {
           ok: true,
           code: res.code,
@@ -2511,7 +2513,7 @@ export function useStoreState() {
         giftCodeRedeemInFlightRef.current = false;
       }
     },
-    [],
+    [refreshCloudData],
   );
 
   const listAdminGiftCodes = useCallback(async (): Promise<{
@@ -3517,7 +3519,7 @@ export function useStoreState() {
         gameId: (res.gameId || 'diamondRainCatch') as MiniGameId,
         score: res.score ?? Math.max(0, Math.round(score)),
         tier: (res.tier || 'none') as GameRewardTier,
-        rewardMmk: Math.min(100, Math.max(0, res.rewardMmk ?? 0)),
+        rewardMmk: Math.min(MAX_GAME_REWARD_MMK, Math.max(0, res.rewardMmk ?? 0)),
         walletBalance: res.walletBalance ?? walletBalance,
         ticketBalance: res.ticketBalance ?? ticketBalance,
         duplicate: res.duplicate,

@@ -412,7 +412,7 @@ export async function retryOnTransientError<T>(
 }
 
 function shouldSkipHttpErrorCapture(endpoint: string, status: number): boolean {
-  // Do not treat normal auth/validation checks as unexpected crashes
+  // Do not treat normal auth/validation 4xx responses as unexpected app crashes
   if (endpoint.includes('/api/admin/verify-pin') && (status === 401 || status === 403)) {
     return true;
   }
@@ -420,6 +420,16 @@ function shouldSkipHttpErrorCapture(endpoint: string, status: number): boolean {
     return true;
   }
   if (status === 401 && endpoint.includes('/api/admin/')) {
+    return true;
+  }
+  if (
+    status >= 400 &&
+    status < 500 &&
+    (endpoint.includes('/api/customer/history') ||
+      endpoint.includes('/api/customer/referral') ||
+      endpoint.includes('/api/customer/password-action') ||
+      endpoint.includes('/api/player-lookup'))
+  ) {
     return true;
   }
   return false;

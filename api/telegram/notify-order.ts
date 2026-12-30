@@ -19,9 +19,10 @@ export default async function handler(
     const result = await handleNotifyOrder(body);
     sendJson(res, result.statusCode, result.payload);
   } catch (err) {
+    console.error('[api/telegram/notify-order] Unexpected error:', err);
     sendJson(res, 500, {
       ok: false,
-      error: err instanceof Error ? err.message : 'Internal server error',
+      error: 'Internal server error',
     });
   }
 }

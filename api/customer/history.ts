@@ -50,7 +50,7 @@ export default async function handler(
     console.error('[api/customer/history] Unexpected error:', err);
     sendJson(res, 500, {
       ok: false,
-      error: err instanceof Error ? err.message : 'Internal server error',
+      error: 'Internal server error',
     });
   }
 }

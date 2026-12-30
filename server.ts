@@ -31,9 +31,10 @@ async function bootstrapServer() {
       const result = handleHealth();
       res.status(result.statusCode).json(result.payload);
     } catch (err) {
+      console.error('[server:/api/health] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Health check error',
+        error: 'Health check error',
       });
     }
   });
@@ -46,7 +47,7 @@ async function bootstrapServer() {
       console.error('[server:/api/telegram/notify-recharge] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -59,7 +60,7 @@ async function bootstrapServer() {
       console.error('[server:/api/telegram/notify-order] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -74,7 +75,7 @@ async function bootstrapServer() {
       res.status(200).json({
         ok: true,
         handled: false,
-        error: err instanceof Error ? err.message : 'Internal webhook error',
+        error: 'Internal webhook error',
       });
     }
   });
@@ -100,7 +101,7 @@ async function bootstrapServer() {
       console.error(`[server:${req.method} ${req.path}] Unexpected error:`, err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   };
@@ -113,7 +114,7 @@ async function bootstrapServer() {
       console.error('[server:/api/admin/snapshot] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -126,7 +127,7 @@ async function bootstrapServer() {
       console.error('[server:/api/admin/action] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -148,7 +149,7 @@ async function bootstrapServer() {
       console.error('[server:/api/customer/password-action] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -162,7 +163,7 @@ async function bootstrapServer() {
       console.error('[server:GET /api/customer/referral] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -176,7 +177,7 @@ async function bootstrapServer() {
       console.error('[server:POST /api/customer/referral] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -216,7 +217,7 @@ async function bootstrapServer() {
       console.error('[server:GET /api/player-lookup] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -229,7 +230,7 @@ async function bootstrapServer() {
       console.error('[server:POST /api/player-lookup] Unexpected error:', err);
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'Internal server error',
       });
     }
   });
@@ -244,20 +245,25 @@ async function bootstrapServer() {
         next(err);
         return;
       }
-      const status =
+      const rawStatus =
         typeof (err as { status?: unknown })?.status === 'number'
-          ? ((err as { status: number }).status)
+          ? (err as { status: number }).status
           : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
-            ? ((err as { statusCode: number }).statusCode)
+            ? (err as { statusCode: number }).statusCode
             : 500;
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Internal server error';
+      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+      const safeMessage =
+        status === 400
+          ? 'Invalid JSON request body.'
+          : status === 413
+            ? 'Request payload too large.'
+            : status >= 500
+              ? 'Internal server error'
+              : 'Request failed.';
       console.error(`[server:${req.method} ${req.path}] Middleware caught error:`, err);
-      res.status(status >= 400 && status < 600 ? status : 500).json({
+      res.status(status).json({
         ok: false,
-        error: message,
+        error: safeMessage,
       });
     },
   );

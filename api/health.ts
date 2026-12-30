@@ -17,9 +17,10 @@ export default async function handler(
     const result = handleHealth();
     sendJson(res, result.statusCode, result.payload);
   } catch (err) {
+    console.error('[api/health] Unexpected error:', err);
     sendJson(res, 500, {
       ok: false,
-      error: err instanceof Error ? err.message : 'Internal server error',
+      error: 'Internal server error',
     });
   }
 }

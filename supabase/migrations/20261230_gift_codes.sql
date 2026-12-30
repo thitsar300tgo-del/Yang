@@ -95,6 +95,7 @@ declare
   v_prev_wallet integer;
   v_new_wallet integer;
   v_redemption_id text;
+  v_recharge_code text;
 begin
   v_code := upper(btrim(coalesce(p_code, '')));
   v_request_id := nullif(btrim(coalesce(p_request_id, '')), '');
@@ -176,8 +177,9 @@ begin
 
   v_new_wallet := v_prev_wallet + v_code_row.amount_mmk;
   v_redemption_id := 'gcr-' || replace(gen_random_uuid()::text, '-', '');
+  v_recharge_code := 'GFT-' || upper(substr(replace(v_redemption_id, 'gcr-', ''), 1, 16));
 
-  -- Atomically increment usage, credit wallet, log redemption & wallet history
+  -- Atomically increment usage, credit wallet, log redemption & recharge credit history
   update public.gift_codes
   set
     used_count = used_count + 1,
@@ -214,22 +216,78 @@ begin
     v_request_id
   );
 
-  insert into public.wallet_history (
-    id,
-    user_id,
-    amount_mmk,
-    entry_type,
-    description,
-    reference_id
-  ) values (
-    'wh-gc-' || v_redemption_id,
-    p_user_id,
-    v_code_row.amount_mmk,
-    'gift_code_redeem',
-    'Gift Code: ' || v_code_row.code,
-    v_redemption_id
-  )
-  on conflict (id) do nothing;
+  begin
+    insert into public.recharges (
+      id,
+      recharge_code,
+      user_id,
+      user_name,
+      user_phone,
+      user_email,
+      payment_method,
+      account_number,
+      amount,
+      receipt_url,
+      receipt_name,
+      status,
+      admin_note,
+      reviewed_by,
+      reviewed_at
+    ) values (
+      'rec-gc-' || v_redemption_id,
+      v_recharge_code,
+      p_user_id,
+      nullif(btrim(coalesce(p_user_name, '')), ''),
+      nullif(btrim(coalesce(p_user_phone, '')), ''),
+      nullif(btrim(coalesce(p_user_email, '')), ''),
+      'Gift Code',
+      v_code_row.code,
+      v_code_row.amount_mmk,
+      null,
+      'Gift Code',
+      'အတည်ပြုပြီး',
+      'Gift Code Redeemed: ' || v_code_row.code,
+      'gift_code [WALLET_OK]',
+      now()
+    )
+    on conflict (id) do nothing;
+  exception
+    when check_violation then
+      insert into public.recharges (
+        id,
+        recharge_code,
+        user_id,
+        user_name,
+        user_phone,
+        user_email,
+        payment_method,
+        account_number,
+        amount,
+        receipt_url,
+        receipt_name,
+        status,
+        admin_note,
+        reviewed_by,
+        reviewed_at
+      ) values (
+        'rec-gc-' || v_redemption_id,
+        v_recharge_code,
+        p_user_id,
+        nullif(btrim(coalesce(p_user_name, '')), ''),
+        nullif(btrim(coalesce(p_user_phone, '')), ''),
+        nullif(btrim(coalesce(p_user_email, '')), ''),
+        'Gift Code',
+        v_code_row.code,
+        v_code_row.amount_mmk,
+        null,
+        'Gift Code',
+        'approved',
+        'Gift Code Redeemed: ' || v_code_row.code,
+        'gift_code [WALLET_OK]',
+        now()
+      )
+      on conflict (id) do nothing;
+  end;
 
   return jsonb_build_object(
     'ok', true,

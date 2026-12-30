@@ -58,7 +58,10 @@ import {
   normalizeReferralCode,
   sanitizeReferralSettings,
 } from '../utils/referral';
-import { sanitizeGamesHubSettings } from '../utils/gamesHub';
+import {
+  MAX_GAME_REWARD_MMK,
+  sanitizeGamesHubSettings,
+} from '../utils/gamesHub';
 import { getMyanmarDateKey, resolveSpinWheelSettings } from '../utils/spinWheel';
 import { normalizeStoreThemeHex } from '../utils/storeTheme';
 import { belongsToUser, sanitizeVipClaims, sanitizeVipTiers } from '../utils/vip';
@@ -4682,7 +4685,9 @@ export async function completeGameSessionOnServer(params: {
       score: typeof data.score === 'number' ? data.score : Math.round(params.score),
       tier: (data.tier as GameRewardTier) || 'none',
       rewardMmk:
-        typeof data.rewardMmk === 'number' ? Math.min(100, Math.max(0, data.rewardMmk)) : 0,
+        typeof data.rewardMmk === 'number'
+          ? Math.min(MAX_GAME_REWARD_MMK, Math.max(0, data.rewardMmk))
+          : 0,
       walletBalance: wb,
       ticketBalance: tb,
       duplicate: Boolean(data.duplicate),

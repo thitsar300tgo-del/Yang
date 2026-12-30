@@ -36,16 +36,14 @@ export default async function handler(
 
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
   } catch (err) {
+    console.error('[api/player-lookup] Unexpected error:', err);
     sendJson(res, 200, {
       ok: true,
       valid: false,
       found: false,
       unavailable: true,
       gameCode: 'none',
-      message:
-        err instanceof Error
-          ? err.message
-          : 'Player lookup is temporarily unavailable.',
+      message: 'Player lookup is temporarily unavailable.',
     });
   }
 }

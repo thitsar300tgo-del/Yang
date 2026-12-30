@@ -1957,34 +1957,14 @@ create index if not exists idx_referrals_referrer_id
 create index if not exists idx_referrals_status
   on public.referrals (status, created_at desc);
 
-create table if not exists public.wallet_history (
-  id text primary key,
-  user_id text not null,
-  amount_mmk integer not null,
-  entry_type text not null,
-  description text not null,
-  reference_id text,
-  created_at timestamptz not null default now()
-);
-
-create index if not exists idx_wallet_history_user_id
-  on public.wallet_history (user_id, created_at desc);
-
 alter table public.referrals enable row level security;
-alter table public.wallet_history enable row level security;
 
 grant select on public.referrals to authenticated;
-grant select on public.wallet_history to authenticated;
 
 drop policy if exists "Users read own referrals" on public.referrals;
 create policy "Users read own referrals"
   on public.referrals for select to authenticated
   using (referrer_id = auth.uid()::text or referred_user_id = auth.uid()::text);
-
-drop policy if exists "Users read own wallet history" on public.wallet_history;
-create policy "Users read own wallet history"
-  on public.wallet_history for select to authenticated
-  using (user_id = auth.uid()::text);
 
 -- Atomic helper RPC: Credit referral bonus when a referred user completes first qualifying order/recharge
 create or replace function public.credit_referral_bonus(
@@ -2034,17 +2014,6 @@ begin
     update public.users_activity
     set wallet_balance = wallet_balance + v_ref.reward_amount
     where user_id = v_ref.referrer_id;
-
-    insert into public.wallet_history (id, user_id, amount_mmk, entry_type, description, reference_id)
-    values (
-      'wh-ref-' || v_ref.id,
-      v_ref.referrer_id,
-      v_ref.reward_amount,
-      'referral_bonus',
-      'Referral Bonus (' || coalesce(v_ref.referred_user_name, 'Friend') || ')',
-      v_ref.id
-    )
-    on conflict (id) do nothing;
   end if;
 
   return jsonb_build_object(

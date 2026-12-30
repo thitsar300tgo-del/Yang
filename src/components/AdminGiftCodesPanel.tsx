@@ -180,9 +180,16 @@ export function AdminGiftCodesPanel({
     if (submitLockRef.current || submitting) return;
     setFormError(null);
 
-    const parsedExpiry = expiresAtInput.trim()
-      ? new Date(expiresAtInput.trim()).toISOString()
-      : null;
+    let parsedExpiry: string | null = null;
+    const rawExpiry = expiresAtInput.trim();
+    if (rawExpiry) {
+      const expiryDate = new Date(rawExpiry);
+      if (Number.isNaN(expiryDate.getTime())) {
+        setFormError('Expiry date/time is invalid.');
+        return;
+      }
+      parsedExpiry = expiryDate.toISOString();
+    }
 
     const validated = validateGiftCodeInput({
       code: editingCode ? editingCode.code : codeInput,
@@ -413,7 +420,11 @@ export function AdminGiftCodesPanel({
               <code className="font-mono text-[10px] bg-amber-100 px-1 py-0.5 rounded">
                 supabase/migrations/20261230_gift_codes.sql
               </code>{' '}
-              in Supabase SQL Editor to enable Gift Codes.
+              (and{' '}
+              <code className="font-mono text-[10px] bg-amber-100 px-1 py-0.5 rounded">
+                20261231_fix_gift_redeem_wallet_table.sql
+              </code>
+              ) in Supabase SQL Editor to enable Gift Codes.
             </div>
           </div>
         )}

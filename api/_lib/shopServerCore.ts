@@ -1756,9 +1756,10 @@ async function findCustomerActivityRow(params: {
 
     return { row: null, profileExists: Boolean(profileRow) };
   } catch (err) {
+    console.error('[findCustomerActivityRow] lookup failed:', err);
     return {
       row: null,
-      error: err instanceof Error ? err.message : 'Customer lookup failed',
+      error: 'Customer lookup failed',
     };
   }
 }
@@ -1828,7 +1829,8 @@ async function adjustUserWalletOnServer(params: {
           .maybeSingle();
 
         if (updErr) {
-          return { ok: false, error: updErr.message };
+          console.error('[adjustUserWalletOnServer] update failed:', updErr.message);
+          return { ok: false, error: 'Wallet balance update failed.' };
         }
 
         if (updated) {
@@ -1847,9 +1849,12 @@ async function adjustUserWalletOnServer(params: {
           .eq('user_id', currentRow.user_id)
           .maybeSingle();
         if (freshErr || !fresh) {
+          if (freshErr) {
+            console.error('[adjustUserWalletOnServer] reload failed:', freshErr.message);
+          }
           return {
             ok: false,
-            error: freshErr?.message || 'Concurrent wallet update failed',
+            error: 'Concurrent wallet update failed',
           };
         }
         currentRow = fresh as ActivityWalletRow;
@@ -1903,9 +1908,12 @@ async function adjustUserWalletOnServer(params: {
       if (retryLookup.row) {
         return await applyUpdate(retryLookup.row);
       }
+      if (insErr) {
+        console.error('[adjustUserWalletOnServer] insert failed:', insErr.message);
+      }
       return {
         ok: false,
-        error: insErr?.message || 'Customer wallet insert failed',
+        error: 'Customer wallet setup failed',
       };
     }
 
@@ -1924,9 +1932,10 @@ async function adjustUserWalletOnServer(params: {
       error: 'သက်ဆိုင်ရာ Customer Wallet အကောင့်ကို Supabase တွင် ရှာမတွေ့ပါ။',
     };
   } catch (err) {
+    console.error('[adjustUserWalletOnServer] unexpected error:', err);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Wallet balance update failed',
+      error: 'Wallet balance update failed',
     };
   }
 }
@@ -2393,7 +2402,6 @@ async function addCustomerBalanceOnServer(params: {
       ? rawAdjId
       : `adj-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const rechargeId = `rec-adm-${adjustmentId}`;
-  const ledgerId = `wh-adm-${adjustmentId}`;
 
   if (inFlightAdjustmentIds.has(adjustmentId)) {
     return {
@@ -2430,24 +2438,9 @@ async function addCustomerBalanceOnServer(params: {
       ? Math.max(0, Math.round(Number(canonicalLookup.row.wallet_balance) || 0))
       : 0;
 
-    // Strict idempotency check in memory + persistent ledger (wallet_history) + recharges row
+    // Strict idempotency check in memory + persistent recharges row
     let alreadyApplied = completedAdjustmentIds.has(adjustmentId);
     let existingRechargeRow: DbRechargeRow | undefined;
-
-    if (!alreadyApplied) {
-      try {
-        const { data: existingLedger } = await supabaseAdmin
-          .from('wallet_history')
-          .select('id')
-          .eq('id', ledgerId)
-          .maybeSingle();
-        if (existingLedger) {
-          alreadyApplied = true;
-        }
-      } catch {
-        // Non-fatal if wallet_history table is not migrated yet
-      }
-    }
 
     try {
       const { data: existingRec } = await supabaseAdmin
@@ -2504,23 +2497,6 @@ async function addCustomerBalanceOnServer(params: {
     if (completedAdjustmentIds.size > 1000) {
       const oldest = completedAdjustmentIds.values().next().value;
       if (oldest) completedAdjustmentIds.delete(oldest);
-    }
-
-    // Record single immutable ledger entry in wallet_history
-    try {
-      await supabaseAdmin.from('wallet_history').insert({
-        id: ledgerId,
-        user_id: matched.user_id,
-        amount_mmk: actualAdded,
-        entry_type: 'admin_adjustment',
-        description: cleanNote
-          ? `Admin Added · ${cleanNote}`
-          : 'Admin Added (Manual Wallet Credit)',
-        reference_id: adjustmentId,
-        created_at: nowIso,
-      });
-    } catch {
-      // Non-fatal if wallet_history table is not migrated yet
     }
 
     // Log display history row in recharges marked [WALLET_OK] so deposit approvals never touch it
@@ -2584,10 +2560,11 @@ async function addCustomerBalanceOnServer(params: {
       rechargeRow,
     };
   } catch (err) {
+    console.error('[adminAddBalance] unexpected error:', err);
     return {
       ok: false,
       adjustmentId,
-      error: err instanceof Error ? err.message : 'Admin add balance failed',
+      error: 'Admin add balance failed',
     };
   } finally {
     inFlightAdjustmentIds.delete(adjustmentId);
@@ -2764,9 +2741,10 @@ async function deleteCustomerAccountOnServer(params: {
       },
     };
   } catch (err) {
+    console.error('[deleteCustomerAccountOnServer] unexpected error:', err);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Account deletion failed',
+      error: 'Account deletion failed',
     };
   }
 }
@@ -2823,56 +2801,37 @@ async function hasRechargeWalletBeenCredited(row: DbRechargeRow): Promise<boolea
   if (creditedRechargeIds.has(row.id)) return true;
   const refKey = normalizeRechargeRefKey(row.recharge_code);
   if (refKey && creditedRechargeRefs.has(refKey)) return true;
+  if (
+    row.payment_method === 'Admin Added' ||
+    row.payment_method === 'Gift Code' ||
+    /^rec-(adm|gc)-/i.test((row.id || '').trim()) ||
+    /^(ADM|GFT)-/i.test((row.recharge_code || '').trim())
+  ) {
+    markRechargeCreditedInMemory(row);
+    return true;
+  }
   if (typeof row.reviewed_by === 'string' && row.reviewed_by.includes(WALLET_CREDITED_MARKER)) {
     markRechargeCreditedInMemory(row);
     return true;
   }
-  try {
-    const { data, error } = await supabaseAdmin
-      .from('wallet_history')
-      .select('id')
-      .eq('id', `wh-rec-${row.id}`)
-      .maybeSingle();
-    if (!error && data) {
-      markRechargeCreditedInMemory(row);
-      return true;
-    }
-    if (refKey) {
+  if (refKey) {
+    try {
       const { data: refData, error: refErr } = await supabaseAdmin
-        .from('wallet_history')
+        .from('recharges')
         .select('id')
-        .eq('entry_type', 'recharge_approved')
-        .eq('reference_id', refKey)
+        .eq('recharge_code', refKey)
+        .ilike('reviewed_by', `%${WALLET_CREDITED_MARKER}%`)
         .limit(1)
         .maybeSingle();
       if (!refErr && refData) {
         markRechargeCreditedInMemory(row);
         return true;
       }
+    } catch {
+      // ignore lookup fallback
     }
-  } catch {
-    // Non-fatal if wallet_history table is not migrated yet
   }
   return false;
-}
-
-async function recordRechargeWalletHistory(row: DbRechargeRow, nowIso: string): Promise<void> {
-  const amount = Math.round(Number(row.amount) || 0);
-  if (!row.user_id || amount <= 0) return;
-  try {
-    const provider = normalizeWalletProviderLabel(row.payment_method);
-    await supabaseAdmin.from('wallet_history').insert({
-      id: `wh-rec-${row.id}`,
-      user_id: row.user_id,
-      amount_mmk: amount,
-      entry_type: 'recharge_approved',
-      description: `Recharge Approved (${provider} · ${row.recharge_code || row.id})`,
-      reference_id: row.recharge_code || row.id,
-      created_at: nowIso,
-    });
-  } catch {
-    // Non-fatal if wallet_history table is not migrated yet
-  }
 }
 
 function withWalletCreditedMarker(reviewer: string): string {
@@ -2986,7 +2945,6 @@ async function annotateAndReconcileApprovedRecharges(
       const nowIso = new Date().toISOString();
       const nextReviewer = withWalletCreditedMarker(row.reviewed_by || 'Telegram');
       creditedRechargeIds.add(row.id);
-      await recordRechargeWalletHistory(row, nowIso);
       try {
         await supabaseAdmin
           .from('recharges')
@@ -3085,12 +3043,15 @@ async function approveRechargeInDb(
       };
     }
 
-    // Never allow deposit approval flow to touch manual Admin Added (ADM-) adjustments
+    // Never allow deposit approval flow to touch Admin Added (ADM-) or Gift Code (GFT-) credits
     if (
       existing &&
       (existing.payment_method === 'Admin Added' ||
+        existing.payment_method === 'Gift Code' ||
         /^ADM-/i.test((existing.recharge_code || '').trim()) ||
-        /^rec-adm-/i.test((existing.id || '').trim()))
+        /^rec-adm-/i.test((existing.id || '').trim()) ||
+        /^GFT-/i.test((existing.recharge_code || '').trim()) ||
+        /^rec-gc-/i.test((existing.id || '').trim()))
     ) {
       const currentBal = await readCurrentBalanceFor(existing);
       return {
@@ -3101,7 +3062,7 @@ async function approveRechargeInDb(
         previousBalance: currentBal,
         newBalance: currentBal,
         actualAdded: 0,
-        error: `Manual Admin Added record (${existing.recharge_code || existing.id}) ကို Recharge approve ဖြင့် ထပ်မံပေါင်း၍ မရပါ။`,
+        error: `Pre-credited record (${existing.recharge_code || existing.id}) ကို Recharge approve ဖြင့် ထပ်မံပေါင်း၍ မရပါ။`,
       };
     }
 
@@ -3155,7 +3116,6 @@ async function approveRechargeInDb(
         };
       }
       markRechargeCreditedInMemory(existing);
-      await recordRechargeWalletHistory(existing, nowIso);
       const stampPatch: Record<string, unknown> = {
         reviewed_by: withWalletCreditedMarker(existing.reviewed_by || reviewer),
         reviewed_at: existing.reviewed_at || nowIso,
@@ -3270,7 +3230,6 @@ async function approveRechargeInDb(
       }
 
       markRechargeCreditedInMemory(claimedRow);
-      await recordRechargeWalletHistory(claimedRow, nowIso);
 
       let finalizedRow: DbRechargeRow = {
         ...claimedRow,
@@ -3367,7 +3326,6 @@ async function approveRechargeInDb(
         finalNewBal = await readCurrentBalanceFor(rpcRow);
       }
       creditedRechargeIds.add(rpcRow.id);
-      await recordRechargeWalletHistory(rpcRow, nowIso);
       recentRechargePayloads.set(rpcRow.id, rpcRow);
       void tryCreditReferralBonusOnQualifyingActivity({
         referredUserId: rpcRow.user_id || '',
@@ -3435,7 +3393,6 @@ async function approveRechargeInDb(
         fallbackCreditRes = postCredit;
       }
       creditedRechargeIds.add(row.id);
-      await recordRechargeWalletHistory(row, nowIso);
       recentRechargePayloads.set(row.id, row);
       void tryCreditReferralBonusOnQualifyingActivity({
         referredUserId: row.user_id || '',
@@ -6584,11 +6541,12 @@ export async function handleNotifyRecharge(rawBody: unknown): Promise<HandlerRes
       },
     };
   } catch (err) {
+    console.error('[handleNotifyRecharge] error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Telegram notify error',
+        error: 'Telegram notify error',
       },
     };
   }
@@ -6704,7 +6662,7 @@ export async function handleNotifyOrder(rawBody: unknown): Promise<HandlerResult
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Telegram order notify error',
+        error: 'Telegram order notify error',
       },
     };
   }
@@ -7123,11 +7081,12 @@ async function _deprecatedSpinWheelUnused(
       },
     };
   } catch (err) {
+    console.error('[handleSpinWheelPlay] error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Spin Wheel error',
+        error: 'Spin Wheel request failed',
       },
     };
   } finally {
@@ -7227,12 +7186,16 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
     ]);
 
     if (ordersRes.error || rechargesRes.error) {
+      console.error(
+        '[handleAdminSnapshot] query failed:',
+        ordersRes.error?.message || rechargesRes.error?.message,
+      );
       return {
         statusCode: 500,
         payload: {
           ok: false,
           serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
-          error: ordersRes.error?.message || rechargesRes.error?.message || 'Admin query failed',
+          error: 'Admin snapshot query failed',
         },
       };
     }
@@ -7410,12 +7373,13 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
       },
     };
   } catch (err) {
+    console.error('[handleAdminSnapshot] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
-        error: err instanceof Error ? err.message : 'Admin snapshot failed',
+        error: 'Admin snapshot failed',
       },
     };
   }
@@ -7475,7 +7439,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .order('created_at', { ascending: false })
         .limit(500);
       if (error) {
-        if (isGiftCodesSchemaMissing(error.message)) {
+        if (isGiftCodesTablesMissing(error.message)) {
           return {
             statusCode: 503,
             payload: {
@@ -7486,7 +7450,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             },
           };
         }
-        return { statusCode: 500, payload: { ok: false, error: error.message } };
+        console.error('[handleAdminAction:gift_codes_list] db error:', error.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to load gift codes.' } };
       }
       const giftCodes = ((data || []) as GiftCodeDbRow[]).map(mapGiftCodeRow);
       return {
@@ -7536,7 +7501,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         )
         .single();
       if (error) {
-        if (isGiftCodesSchemaMissing(error.message)) {
+        if (isGiftCodesTablesMissing(error.message)) {
           return {
             statusCode: 503,
             payload: {
@@ -7561,7 +7526,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             },
           };
         }
-        return { statusCode: 500, payload: { ok: false, error: error.message } };
+        console.error('[handleAdminAction:gift_code_create] db error:', error.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to create gift code.' } };
       }
       return {
         statusCode: 200,
@@ -7581,7 +7547,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .eq('id', targetId)
         .maybeSingle();
       if (lookupErr) {
-        if (isGiftCodesSchemaMissing(lookupErr.message)) {
+        if (isGiftCodesTablesMissing(lookupErr.message)) {
           return {
             statusCode: 503,
             payload: {
@@ -7592,7 +7558,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             },
           };
         }
-        return { statusCode: 500, payload: { ok: false, error: lookupErr.message } };
+        console.error('[handleAdminAction:gift_code_update] lookup error:', lookupErr.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to load gift code.' } };
       }
       if (!existingRow) {
         return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
@@ -7634,7 +7601,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         )
         .single();
       if (updateErr) {
-        return { statusCode: 500, payload: { ok: false, error: updateErr.message } };
+        console.error('[handleAdminAction:gift_code_update] update error:', updateErr.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to update gift code.' } };
       }
       return {
         statusCode: 200,
@@ -7662,7 +7630,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         )
         .maybeSingle();
       if (toggleErr) {
-        return { statusCode: 500, payload: { ok: false, error: toggleErr.message } };
+        console.error('[handleAdminAction:gift_code_toggle] db error:', toggleErr.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to update gift code status.' } };
       }
       if (!updated) {
         return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
@@ -7683,7 +7652,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .eq('id', targetId)
         .maybeSingle();
       if (lookupErr) {
-        return { statusCode: 500, payload: { ok: false, error: lookupErr.message } };
+        console.error('[handleAdminAction:gift_code_delete] lookup error:', lookupErr.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to check gift code.' } };
       }
       if (!existingRow) {
         return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
@@ -7703,7 +7673,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .eq('id', targetId)
         .eq('used_count', 0);
       if (delErr) {
-        return { statusCode: 500, payload: { ok: false, error: delErr.message } };
+        console.error('[handleAdminAction:gift_code_delete] delete error:', delErr.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to delete gift code.' } };
       }
       return {
         statusCode: 200,
@@ -7724,7 +7695,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         .order('created_at', { ascending: false })
         .limit(200);
       if (error) {
-        if (isGiftCodesSchemaMissing(error.message)) {
+        if (isGiftCodesTablesMissing(error.message)) {
           return {
             statusCode: 503,
             payload: {
@@ -7735,7 +7706,8 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             },
           };
         }
-        return { statusCode: 500, payload: { ok: false, error: error.message } };
+        console.error('[handleAdminAction:gift_code_redemptions] db error:', error.message);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to load redemption logs.' } };
       }
       const redemptions = ((data || []) as GiftCodeRedemptionDbRow[]).map(
         mapGiftCodeRedemptionRow,
@@ -8438,11 +8410,12 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       payload: { ok: false, error: 'Unsupported admin action' },
     };
   } catch (err) {
+    console.error('[handleAdminAction] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Admin action failed',
+        error: 'Admin action failed',
       },
     };
   }
@@ -8686,15 +8659,16 @@ export async function handleCustomerHistory(authHeader: string): Promise<Handler
     ]);
 
     if (ordersRes.error || rechargesRes.error) {
+      console.error(
+        '[handleCustomerHistory] query failed:',
+        ordersRes.error?.message || rechargesRes.error?.message,
+      );
       return {
         statusCode: 500,
         payload: {
           ok: false,
           serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
-          error:
-            ordersRes.error?.message ||
-            rechargesRes.error?.message ||
-            'Failed to load customer history',
+          error: 'Failed to load customer history',
         },
       };
     }
@@ -8740,12 +8714,13 @@ export async function handleCustomerHistory(authHeader: string): Promise<Handler
       },
     };
   } catch (err) {
+    console.error('[handleCustomerHistory] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
-        error: err instanceof Error ? err.message : 'Customer history fetch failed',
+        error: 'Customer history fetch failed',
       },
     };
   }
@@ -9343,10 +9318,14 @@ async function saveReferralSettingsServer(
         );
       error = retry.error;
     }
-    if (error) return { ok: false, error: error.message };
+    if (error) {
+      console.error('[saveReferralSettingsServer] upsert error:', error.message);
+      return { ok: false, error: 'Failed to save referral settings' };
+    }
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Failed to save referral settings' };
+    console.error('[saveReferralSettingsServer] unexpected error:', err);
+    return { ok: false, error: 'Failed to save referral settings' };
   }
 }
 
@@ -9702,25 +9681,6 @@ async function applyReferralCodeServer(params: {
       };
     }
 
-    // Check immutable wallet_history claim ledger (one-time-per-user)
-    const claimLedgerId = `wh-ref-claim-${canonicalLockKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
-    try {
-      const { data: existingClaimLedger } = await supabaseAdmin
-        .from('wallet_history')
-        .select('id')
-        .eq('id', claimLedgerId)
-        .maybeSingle();
-      if (existingClaimLedger) {
-        return {
-          ok: false,
-          duplicate: true,
-          error: 'ဤအကောင့်သည် မိတ်ဆက်ကုတ် တစ်ကြိမ် အသုံးပြုပြီးသား ဖြစ်ပါသည်။',
-        };
-      }
-    } catch {
-      // ignore if wallet_history table is not migrated yet
-    }
-
     const directory = await resolveReferralCodeDirectoryServer();
     let referrer = directory.find((entry) => entry.referralCode === code);
 
@@ -9824,21 +9784,6 @@ async function applyReferralCodeServer(params: {
       }
     }
 
-    // Record persistent one-time claim marker in wallet_history (0 MMK audit marker)
-    try {
-      await supabaseAdmin.from('wallet_history').insert({
-        id: claimLedgerId,
-        user_id: record.referredUserId,
-        amount_mmk: 0,
-        entry_type: 'referral_claim',
-        description: `Referral Code Applied (${referrer.referralCode})`,
-        reference_id: record.id,
-        created_at: nowIso,
-      });
-    } catch {
-      // non-fatal if wallet_history table not migrated yet
-    }
-
     if (params.authUid) {
       void Promise.resolve(
         supabaseAdmin
@@ -9877,10 +9822,6 @@ function isReferralStatusConstraintOrColumnError(err: unknown): boolean {
   );
 }
 
-function buildReferralBonusLedgerId(referredUserId: string, fallbackId: string): string {
-  return `wh-ref-user-${(referredUserId || fallbackId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
-}
-
 async function loadCustomerWalletBalanceAuthoritative(params: {
   userId?: string | null;
   userPhone?: string | null;
@@ -9902,30 +9843,68 @@ async function loadCustomerWalletBalanceAuthoritative(params: {
 }
 
 async function loadCustomerReferralWalletHistory(
-  userId: string,
+  userIds: string | string[],
 ): Promise<WalletHistoryRecord[]> {
-  try {
-    const { data: whRows, error: whErr } = await supabaseAdmin
-      .from('wallet_history')
-      .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false })
-      .limit(50);
-    if (!whErr && Array.isArray(whRows)) {
-      return whRows.map((w: Record<string, unknown>) => ({
-        id: String(w.id || ''),
-        userId: String(w.user_id || userId),
-        amountMmk: Number(w.amount_mmk) || 0,
-        entryType: String(w.entry_type || 'referral_bonus'),
-        description: String(w.description || ''),
-        referenceId: typeof w.reference_id === 'string' ? w.reference_id : undefined,
-        createdAt: String(w.created_at || new Date().toISOString()),
-      }));
+  const idList = Array.from(
+    new Set((Array.isArray(userIds) ? userIds : [userIds]).map((v) => v.trim()).filter(Boolean)),
+  );
+  if (idList.length === 0) return [];
+  const primaryUserId = idList[0];
+  const entries: WalletHistoryRecord[] = [];
+  const [giftRes, refRes] = await Promise.all([
+    Promise.resolve(
+      supabaseAdmin
+        .from('gift_code_redemptions')
+        .select('id, user_id, code, amount_mmk, created_at')
+        .in('user_id', idList)
+        .order('created_at', { ascending: false })
+        .limit(30),
+    ).catch(() => ({ data: null, error: null })),
+    Promise.resolve(
+      supabaseAdmin
+        .from('referrals')
+        .select('id, referrer_id, referred_user_name, reward_amount, credited_at, created_at')
+        .in('referrer_id', idList)
+        .eq('status', 'credited')
+        .order('credited_at', { ascending: false })
+        .limit(30),
+    ).catch(() => ({ data: null, error: null })),
+  ]);
+
+  if (!giftRes?.error && Array.isArray(giftRes?.data)) {
+    for (const row of giftRes.data as Array<Record<string, unknown>>) {
+      const code = String(row.code || '').trim();
+      entries.push({
+        id: String(row.id || ''),
+        userId: String(row.user_id || primaryUserId),
+        amountMmk: Math.max(0, Math.round(Number(row.amount_mmk) || 0)),
+        entryType: 'gift_code_redeem',
+        description: code ? `Gift Code: ${code}` : 'Gift Code Redeemed',
+        referenceId: typeof row.id === 'string' ? row.id : undefined,
+        createdAt: String(row.created_at || new Date().toISOString()),
+      });
     }
-  } catch {
-    // ignore if wallet_history table not migrated yet
   }
-  return [];
+
+  if (!refRes?.error && Array.isArray(refRes?.data)) {
+    for (const row of refRes.data as Array<Record<string, unknown>>) {
+      const amount = Math.max(0, Math.round(Number(row.reward_amount) || 0));
+      if (amount <= 0) continue;
+      const friendName = String(row.referred_user_name || 'Friend').trim() || 'Friend';
+      entries.push({
+        id: `ref-${String(row.id || '')}`,
+        userId: String(row.referrer_id || primaryUserId),
+        amountMmk: amount,
+        entryType: 'referral_bonus',
+        description: `Referral Bonus (${friendName})`,
+        referenceId: typeof row.id === 'string' ? row.id : undefined,
+        createdAt: String(row.credited_at || row.created_at || new Date().toISOString()),
+      });
+    }
+  }
+
+  entries.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return entries.slice(0, 50);
 }
 
 async function tryCreditReferralBonusOnQualifyingActivity(params: {
@@ -9983,18 +9962,6 @@ async function tryCreditReferralBonusOnQualifyingActivity(params: {
     // Never allow self-referral bonus even if a corrupt row existed
     if (pending.referrerId === pending.referredUserId || candidateIds.includes(pending.referrerId)) {
       return;
-    }
-
-    const userBonusLedgerId = buildReferralBonusLedgerId(pending.referredUserId, lockKey);
-    try {
-      const { data: existingBonus } = await supabaseAdmin
-        .from('wallet_history')
-        .select('id')
-        .eq('id', userBonusLedgerId)
-        .maybeSingle();
-      if (existingBonus) return;
-    } catch {
-      // non-fatal if wallet_history table not migrated yet
     }
 
     // Instant per-member bonus: 1 friend = claimable immediately, NO milestone wait.
@@ -10134,7 +10101,7 @@ async function claimInstantReferralBonusesForUser(params: {
           userPhone: params.phone || null,
           userEmail: params.email || null,
         }),
-        loadCustomerReferralWalletHistory(params.userId),
+        loadCustomerReferralWalletHistory([params.userId, params.authUid]),
       ]);
       const targetAlreadyCredited =
         Boolean(targetId) &&
@@ -10187,24 +10154,24 @@ async function claimInstantReferralBonusesForUser(params: {
         if (rewardAmount <= 0) continue;
 
         const nowIso = new Date().toISOString();
-        const userBonusLedgerId = buildReferralBonusLedgerId(rec.referredUserId, rec.id);
 
-        // Persistent one-time ledger check per referred user
-        let ledgerAlreadyExists = false;
+        // Persistent one-time-per-referred-user check on referrals table
+        let alreadyCreditedForUser = false;
         try {
-          const { data: existingBonus } = await supabaseAdmin
-            .from('wallet_history')
+          const { data: existingCredited } = await supabaseAdmin
+            .from('referrals')
             .select('id')
-            .eq('id', userBonusLedgerId)
+            .eq('referred_user_id', rec.referredUserId)
+            .eq('status', 'credited')
+            .limit(1)
             .maybeSingle();
-          if (existingBonus) ledgerAlreadyExists = true;
+          if (existingCredited) alreadyCreditedForUser = true;
         } catch {
-          // non-fatal if wallet_history table not migrated yet
+          // non-fatal lookup fallback
         }
 
-        if (ledgerAlreadyExists) {
+        if (alreadyCreditedForUser) {
           skippedDuplicate += 1;
-          // Ensure stale status is synced to credited without double-crediting wallet
           await supabaseAdmin
             .from('referrals')
             .update({ status: 'credited', credited_at: nowIso })
@@ -10299,21 +10266,6 @@ async function claimInstantReferralBonusesForUser(params: {
           latestWalletBalance = Math.max(0, Math.round(creditRes.newBalance));
         }
 
-        // Insert persistent one-time wallet history entry keyed by referred user
-        try {
-          await supabaseAdmin.from('wallet_history').insert({
-            id: userBonusLedgerId,
-            user_id: canonicalReferrerId,
-            amount_mmk: rewardAmount,
-            entry_type: 'referral_bonus',
-            description: `Instant Referral Bonus (${rec.referredUserName || 'Friend'})`,
-            reference_id: rec.id,
-            created_at: nowIso,
-          });
-        } catch {
-          // non-fatal if wallet_history table not migrated yet
-        }
-
         claimedReferralIds.push(rec.id);
         claimedAmountMmk += rewardAmount;
       } finally {
@@ -10328,7 +10280,7 @@ async function claimInstantReferralBonusesForUser(params: {
         userPhone: params.phone || null,
         userEmail: params.email || null,
       }),
-      loadCustomerReferralWalletHistory(params.userId),
+      loadCustomerReferralWalletHistory([params.userId, params.authUid]),
     ]);
     const updatedMine = updatedAll.filter(belongsToCaller);
     const updatedStats = computeReferralStats(updatedMine, settings.minOrderAmountMmk);
@@ -10491,7 +10443,7 @@ export async function handleCustomerReferral(
     const [settings, allReferrals, walletHistory] = await Promise.all([
       loadReferralSettingsServer(),
       loadAllReferralsServer(),
-      loadCustomerReferralWalletHistory(userId),
+      loadCustomerReferralWalletHistory([userId, authUid]),
     ]);
 
     const myReferrals = allReferrals.filter(
@@ -10520,11 +10472,12 @@ export async function handleCustomerReferral(
       },
     };
   } catch (err) {
+    console.error('[handleCustomerReferral] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Referral request failed',
+        error: 'Referral request failed',
       },
     };
   }
@@ -10600,8 +10553,11 @@ async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
       ok: true;
       authUid: string;
       resolvedUserId: string;
+      candidateUserIds: string[];
       resolvedPhone: string;
       resolvedEmail: string;
+      resolvedName: string;
+      hasActivityRow: boolean;
       walletBalance: number;
     }
   | { ok: false; statusCode: number; error: string }
@@ -10626,30 +10582,66 @@ async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
   }
 
   const authUid = authData.user.id;
-  const verifiedEmail = (authData.user.email || '').trim().toLowerCase();
+  const meta = (authData.user.user_metadata || {}) as Record<string, unknown>;
+  const verifiedEmail =
+    normalizeTextField(authData.user.email, 160)?.toLowerCase() ||
+    normalizeTextField(meta.email, 160)?.toLowerCase() ||
+    '';
 
-  const profileRes = await supabaseAdmin
-    .from('user_profiles')
-    .select('user_id, phone, email')
-    .eq('id', authUid)
-    .maybeSingle();
-  const profileRow = (profileRes.data || null) as {
-    user_id?: string | null;
-    phone?: string | null;
+  const profileRes = await Promise.resolve(
+    supabaseAdmin
+      .from('profiles')
+      .select('name, phone_number, email')
+      .eq('id', authUid)
+      .maybeSingle(),
+  ).catch(() => ({ data: null, error: null }));
+  const profileRow = (profileRes?.data || null) as {
+    name?: string | null;
+    phone_number?: string | null;
     email?: string | null;
   } | null;
 
-  const resolvedUserId = profileRow?.user_id || authUid;
-  const resolvedPhone = profileRow?.phone ? normalizePhone(profileRow.phone) : '';
-  const resolvedEmail = (profileRow?.email || verifiedEmail || '').trim().toLowerCase();
+  const resolvedPhone = normalizePhone(
+    profileRow?.phone_number ??
+      meta.normalized_phone ??
+      meta.phone_number ??
+      meta.phone ??
+      authData.user.phone ??
+      '',
+  );
+  const resolvedEmail = (
+    verifiedEmail ||
+    profileRow?.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const fallbackUserId = resolvedPhone ? deriveUserIdFromPhone(resolvedPhone) : authUid;
 
   const actLookup = await findCustomerActivityRow({
-    userId: resolvedUserId,
+    userId: fallbackUserId,
     userPhone: resolvedPhone,
     userEmail: resolvedEmail,
   });
 
-  const canonicalUserId = actLookup.row?.user_id || resolvedUserId;
+  const canonicalUserId = actLookup.row?.user_id || fallbackUserId;
+  const candidateUserIds = Array.from(
+    new Set(
+      [
+        canonicalUserId,
+        fallbackUserId,
+        authUid,
+        ...(resolvedPhone ? [deriveUserIdFromPhone(resolvedPhone), `usr-${resolvedPhone}`] : []),
+      ].filter(Boolean),
+    ),
+  );
+  const resolvedName =
+    normalizeTextField(actLookup.row?.account_name, 100) ||
+    normalizeTextField(profileRow?.name, 100) ||
+    normalizeTextField(meta.name ?? meta.full_name, 100) ||
+    (resolvedEmail ? resolvedEmail.split('@')[0] : '') ||
+    resolvedPhone ||
+    'Customer';
   const walletBalance = actLookup.row
     ? Math.max(0, Math.round(Number(actLookup.row.wallet_balance) || 0))
     : 0;
@@ -10658,8 +10650,11 @@ async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
     ok: true,
     authUid,
     resolvedUserId: canonicalUserId,
+    candidateUserIds,
     resolvedPhone,
     resolvedEmail,
+    resolvedName,
+    hasActivityRow: Boolean(actLookup.row),
     walletBalance,
   };
 }
@@ -10960,11 +10955,12 @@ export async function handleGamesStatus(authHeader: string): Promise<HandlerResu
       },
     };
   } catch (err) {
+    console.error('[handleGamesStatus] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to load games status',
+        error: 'Failed to load games status',
       },
     };
   }
@@ -11018,9 +11014,10 @@ export async function handlePurchaseGameTickets(
     const useFallback = Boolean(existingRes.error && isMissingArcadeRelationError(existingRes.error));
 
     if (!useFallback && existingRes.error) {
+      console.error('[handlePurchaseGameTickets] verify error:', existingRes.error.message);
       return {
         statusCode: 500,
-        payload: { ok: false, error: existingRes.error.message || 'Could not verify purchase.' },
+        payload: { ok: false, error: 'Could not verify purchase.' },
       };
     }
 
@@ -11135,20 +11132,6 @@ export async function handlePurchaseGameTickets(
           throw writeErr;
         }
 
-        try {
-          await supabaseAdmin.from('wallet_history').insert({
-            id: `wh-tkt-${requestId}`,
-            user_id: walletRes.matchedRow?.user_id || freshAuth.resolvedUserId,
-            amount_mmk: -pack.priceMmk,
-            entry_type: 'game_ticket_purchase',
-            description: `Arcade Tickets x${pack.tickets}`,
-            reference_id: requestId,
-            created_at: new Date().toISOString(),
-          });
-        } catch {
-          // Non-fatal if wallet_history not migrated
-        }
-
         return {
           statusCode: 200,
           payload: {
@@ -11230,20 +11213,6 @@ export async function handlePurchaseGameTickets(
       created_at: nowIso,
     });
 
-    try {
-      await supabaseAdmin.from('wallet_history').insert({
-        id: `wh-tkt-${requestId}`,
-        user_id: walletRes.matchedRow?.user_id || auth.resolvedUserId,
-        amount_mmk: -pack.priceMmk,
-        entry_type: 'game_ticket_purchase',
-        description: `Arcade Tickets x${pack.tickets}`,
-        reference_id: requestId,
-        created_at: nowIso,
-      });
-    } catch {
-      // Non-fatal if wallet_history not migrated
-    }
-
     return {
       statusCode: 200,
       payload: {
@@ -11258,11 +11227,12 @@ export async function handlePurchaseGameTickets(
       },
     };
   } catch (err) {
+    console.error('[handlePurchaseGameTickets] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Ticket purchase failed.',
+        error: 'Ticket purchase failed.',
       },
     };
   } finally {
@@ -11321,9 +11291,10 @@ export async function handleStartGameSession(
 
     const useFallback = Boolean(existingRes.error && isMissingArcadeRelationError(existingRes.error));
     if (!useFallback && existingRes.error) {
+      console.error('[handleStartGameSession] verify error:', existingRes.error.message);
       return {
         statusCode: 500,
-        payload: { ok: false, error: existingRes.error.message || 'Could not verify session.' },
+        payload: { ok: false, error: 'Could not verify session.' },
       };
     }
 
@@ -11442,6 +11413,7 @@ export async function handleStartGameSession(
     });
 
     if (insertSessionRes.error) {
+      console.error('[handleStartGameSession] insert error:', insertSessionRes.error.message);
       // Refund the ticket immediately if session insert failed
       await adjustUserTicketBalanceAtomic(auth.resolvedUserId, TICKET_COST_PER_PLAY);
       return {
@@ -11450,7 +11422,7 @@ export async function handleStartGameSession(
           ok: false,
           walletBalance: auth.walletBalance,
           ticketBalance: decRes.previousTickets,
-          error: insertSessionRes.error.message || 'Could not start game session.',
+          error: 'Could not start game session.',
         },
       };
     }
@@ -11468,11 +11440,12 @@ export async function handleStartGameSession(
       },
     };
   } catch (err) {
+    console.error('[handleStartGameSession] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to start game session.',
+        error: 'Failed to start game session.',
       },
     };
   } finally {
@@ -11517,9 +11490,10 @@ export async function handleCompleteGameSession(
 
     const useFallback = Boolean(sessionRes.error && isMissingArcadeRelationError(sessionRes.error));
     if (!useFallback && sessionRes.error) {
+      console.error('[handleCompleteGameSession] load error:', sessionRes.error.message);
       return {
         statusCode: 500,
-        payload: { ok: false, error: sessionRes.error.message || 'Could not load session.' },
+        payload: { ok: false, error: 'Could not load session.' },
       };
     }
 
@@ -11600,19 +11574,6 @@ export async function handleCompleteGameSession(
             };
           }
           newWallet = creditRes.newBalance ?? freshAuth.walletBalance + rewardMmk;
-          try {
-            await supabaseAdmin.from('wallet_history').insert({
-              id: `wh-grw-${sessionId}`,
-              user_id: creditRes.matchedRow?.user_id || freshAuth.resolvedUserId,
-              amount_mmk: rewardMmk,
-              entry_type: 'game_reward',
-              description: `${config.name} (${evaluated.tier.toUpperCase()} · ${evaluated.clampedScore} pts)`,
-              reference_id: sessionId,
-              created_at: nowIso,
-            });
-          } catch {
-            // Non-fatal
-          }
         }
 
         return {
@@ -11694,9 +11655,10 @@ export async function handleCompleteGameSession(
       .maybeSingle();
 
     if (completeRes.error) {
+      console.error('[handleCompleteGameSession] finalize error:', completeRes.error.message);
       return {
         statusCode: 500,
-        payload: { ok: false, error: completeRes.error.message || 'Could not finalize session.' },
+        payload: { ok: false, error: 'Could not finalize session.' },
       };
     }
     if (!completeRes.data) {
@@ -11745,20 +11707,6 @@ export async function handleCompleteGameSession(
         };
       }
       newWallet = creditRes.newBalance ?? auth.walletBalance + rewardMmk;
-
-      try {
-        await supabaseAdmin.from('wallet_history').insert({
-          id: `wh-grw-${sessionId}`,
-          user_id: creditRes.matchedRow?.user_id || auth.resolvedUserId,
-          amount_mmk: rewardMmk,
-          entry_type: 'game_reward',
-          description: `${config.name} (${evaluated.tier.toUpperCase()} · ${evaluated.clampedScore} pts)`,
-          reference_id: sessionId,
-          created_at: nowIso,
-        });
-      } catch {
-        // Non-fatal
-      }
     }
 
     return {
@@ -11776,11 +11724,12 @@ export async function handleCompleteGameSession(
       },
     };
   } catch (err) {
+    console.error('[handleCompleteGameSession] unexpected error:', err);
     return {
       statusCode: 500,
       payload: {
         ok: false,
-        error: err instanceof Error ? err.message : 'Reward claim failed.',
+        error: 'Reward claim failed.',
       },
     };
   } finally {
@@ -11830,16 +11779,13 @@ interface GiftCodeRedemptionDbRow {
   created_at: string;
 }
 
-function isGiftCodesSchemaMissing(msg: string | undefined): boolean {
+function isGiftCodesTablesMissing(msg: string | undefined): boolean {
   const lower = (msg || '').toLowerCase();
   return (
-    lower.includes('gift_codes') ||
-    lower.includes('gift_code_redemptions') ||
-    lower.includes('redeem_gift_code_atomic')
-  ) && (
-    lower.includes('does not exist') ||
-    lower.includes('could not find') ||
-    lower.includes('schema cache')
+    (lower.includes('gift_codes') || lower.includes('gift_code_redemptions')) &&
+    (lower.includes('does not exist') ||
+      lower.includes('could not find') ||
+      lower.includes('schema cache'))
   );
 }
 
@@ -11909,6 +11855,446 @@ function clearGiftCodeFailedAttempts(userId: string): void {
   giftCodeRateLimitMap.delete(userId);
 }
 
+const giftCodeFallbackLocks = new Map<string, Promise<unknown>>();
+
+function withGiftCodeFallbackLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = giftCodeFallbackLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  giftCodeFallbackLocks.set(key, cleanup);
+  void cleanup.then(() => {
+    if (giftCodeFallbackLocks.get(key) === cleanup) {
+      giftCodeFallbackLocks.delete(key);
+    }
+  });
+  return next;
+}
+
+async function ensureCustomerActivityRowForArcade(params: {
+  userId: string;
+  userPhone: string;
+  userEmail: string;
+  userName: string;
+}): Promise<{ userId: string; walletBalance: number } | null> {
+  const existing = await findCustomerActivityRow({
+    userId: params.userId,
+    userPhone: params.userPhone,
+    userEmail: params.userEmail,
+  });
+  if (existing.row) {
+    return {
+      userId: existing.row.user_id,
+      walletBalance: Math.max(0, Math.round(Number(existing.row.wallet_balance) || 0)),
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: inserted, error: insErr } = await supabaseAdmin
+    .from('users_activity')
+    .insert({
+      user_id: params.userId,
+      account_name: params.userName || 'Customer',
+      phone_number: params.userPhone || params.userId,
+      email: params.userEmail || null,
+      password_hash: 'supabase_auth_managed',
+      wallet_balance: 0,
+      last_login_at: nowIso,
+      created_at: nowIso,
+    })
+    .select('user_id, wallet_balance')
+    .maybeSingle();
+
+  if (!insErr && inserted) {
+    return {
+      userId: String(inserted.user_id || params.userId),
+      walletBalance: Math.max(0, Math.round(Number(inserted.wallet_balance) || 0)),
+    };
+  }
+
+  // Handle race/unique phone/email conflict by re-fetching existing row
+  const retried = await findCustomerActivityRow({
+    userId: params.userId,
+    userPhone: params.userPhone,
+    userEmail: params.userEmail,
+  });
+  if (retried.row) {
+    return {
+      userId: retried.row.user_id,
+      walletBalance: Math.max(0, Math.round(Number(retried.row.wallet_balance) || 0)),
+    };
+  }
+  return null;
+}
+
+async function releaseReservedGiftCodeSlot(codeId: string): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const { data: cur } = await supabaseAdmin
+      .from('gift_codes')
+      .select('used_count')
+      .eq('id', codeId)
+      .maybeSingle();
+    const curCount = Math.max(0, Math.floor(Number(cur?.used_count) || 0));
+    if (curCount <= 0) return;
+    const { data: updated, error } = await supabaseAdmin
+      .from('gift_codes')
+      .update({
+        used_count: curCount - 1,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', codeId)
+      .eq('used_count', curCount)
+      .select('id')
+      .maybeSingle();
+    if (error || updated) return;
+  }
+}
+
+async function recordGiftCodeCreditInRecharges(params: {
+  redemptionId: string;
+  code: string;
+  userId: string;
+  userName: string | null;
+  userPhone: string | null;
+  userEmail: string | null;
+  amountMmk: number;
+}): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const rechargeId = `rec-gc-${params.redemptionId}`;
+  const rechargeCode = `GFT-${params.redemptionId.replace(/^gcr-/, '').slice(0, 16).toUpperCase()}`;
+  const basePayload = {
+    id: rechargeId,
+    recharge_code: rechargeCode,
+    user_id: params.userId,
+    user_name: params.userName,
+    user_phone: params.userPhone,
+    user_email: params.userEmail,
+    payment_method: 'Gift Code',
+    account_number: params.code,
+    amount: params.amountMmk,
+    receipt_url: null,
+    receipt_name: 'Gift Code',
+    admin_note: `Gift Code Redeemed: ${params.code}`,
+    reviewed_by: 'gift_code [WALLET_OK]',
+    reviewed_at: nowIso,
+  };
+
+  const firstTry = await supabaseAdmin.from('recharges').insert({
+    ...basePayload,
+    status: 'အတည်ပြုပြီး',
+  });
+  if (!firstTry.error) return;
+
+  const firstCode = String((firstTry.error as { code?: string }).code || '');
+  const firstMsg = (firstTry.error.message || '').toLowerCase();
+  if (firstCode === '23505') return;
+
+  if (firstCode === '23514' || firstMsg.includes('check')) {
+    const secondTry = await supabaseAdmin.from('recharges').insert({
+      ...basePayload,
+      status: 'approved',
+    });
+    if (!secondTry.error) return;
+  }
+
+  // Schema fallback if older project lacks reviewed_by / reviewed_at
+  const { reviewed_by: _rb, reviewed_at: _ra, ...minimalPayload } = basePayload;
+  await supabaseAdmin
+    .from('recharges')
+    .insert({ ...minimalPayload, status: 'အတည်ပြုပြီး' })
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+}
+
+async function redeemGiftCodeFallbackOnServer(params: {
+  code: string;
+  userId: string;
+  candidateUserIds: string[];
+  userName: string | null;
+  userPhone: string;
+  userEmail: string;
+  requestId: string | null;
+  initialWalletBalance: number;
+}): Promise<
+  | {
+      ok: true;
+      duplicate: boolean;
+      redemptionId: string;
+      code: string;
+      amountMmk: number;
+      walletBalance: number;
+    }
+  | {
+      ok: false;
+      errorCode?: string;
+      schemaNeedsMigration?: boolean;
+      internalError?: boolean;
+    }
+> {
+  return withGiftCodeFallbackLock(`gc:${params.code}`, async () => {
+    const candidateIds = Array.from(
+      new Set([params.userId, ...params.candidateUserIds].filter(Boolean)),
+    );
+
+    // 1. Idempotency check by request_id
+    if (params.requestId) {
+      const existingReqRes = await supabaseAdmin
+        .from('gift_code_redemptions')
+        .select('id, user_id, code, amount_mmk, new_wallet')
+        .eq('request_id', params.requestId)
+        .maybeSingle();
+
+      if (existingReqRes.error) {
+        if (isGiftCodesTablesMissing(existingReqRes.error.message)) {
+          return { ok: false, schemaNeedsMigration: true };
+        }
+        console.error(
+          '[gift-code:fallback] request_id check error:',
+          existingReqRes.error.message,
+        );
+        return { ok: false, internalError: true };
+      }
+
+      if (existingReqRes.data) {
+        if (!candidateIds.includes(existingReqRes.data.user_id)) {
+          return { ok: false, errorCode: 'INVALID_REQUEST' };
+        }
+        const liveBal = await loadCustomerWalletBalanceAuthoritative({
+          userId: params.userId,
+          userPhone: params.userPhone,
+          userEmail: params.userEmail,
+        });
+        return {
+          ok: true,
+          duplicate: true,
+          redemptionId: existingReqRes.data.id,
+          code: existingReqRes.data.code,
+          amountMmk: Math.max(0, Math.round(Number(existingReqRes.data.amount_mmk) || 0)),
+          walletBalance:
+            typeof liveBal === 'number'
+              ? liveBal
+              : Math.max(0, Math.round(Number(existingReqRes.data.new_wallet) || 0)),
+        };
+      }
+    }
+
+    // 2. Validate & CAS-reserve one slot on gift_codes (retry up to 4x on concurrent CAS conflict)
+    let reservedRow: GiftCodeDbRow | null = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const codeRes = await supabaseAdmin
+        .from('gift_codes')
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .eq('code', params.code)
+        .maybeSingle();
+
+      if (codeRes.error) {
+        if (isGiftCodesTablesMissing(codeRes.error.message)) {
+          return { ok: false, schemaNeedsMigration: true };
+        }
+        console.error('[gift-code:fallback] code lookup error:', codeRes.error.message);
+        return { ok: false, internalError: true };
+      }
+
+      const codeRow = codeRes.data as GiftCodeDbRow | null;
+      if (!codeRow) {
+        return { ok: false, errorCode: 'INVALID_CODE' };
+      }
+      if (!codeRow.is_active) {
+        return { ok: false, errorCode: 'DISABLED' };
+      }
+      if (codeRow.expires_at) {
+        const expMs = Date.parse(codeRow.expires_at);
+        if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+          return { ok: false, errorCode: 'EXPIRED' };
+        }
+      }
+      const curUsed = Math.max(0, Math.floor(Number(codeRow.used_count) || 0));
+      const maxUses = Math.max(0, Math.floor(Number(codeRow.max_uses) || 0));
+      if (curUsed >= maxUses) {
+        return { ok: false, errorCode: 'EXHAUSTED' };
+      }
+
+      const perUserLimit = Math.max(1, Math.floor(Number(codeRow.per_user_limit) || 1));
+      const countRes = await supabaseAdmin
+        .from('gift_code_redemptions')
+        .select('id', { count: 'exact', head: true })
+        .eq('gift_code_id', codeRow.id)
+        .in('user_id', candidateIds);
+
+      if (countRes.error) {
+        if (isGiftCodesTablesMissing(countRes.error.message)) {
+          return { ok: false, schemaNeedsMigration: true };
+        }
+        console.error('[gift-code:fallback] user count error:', countRes.error.message);
+        return { ok: false, internalError: true };
+      }
+
+      if ((countRes.count ?? 0) >= perUserLimit) {
+        return { ok: false, errorCode: 'ALREADY_REDEEMED' };
+      }
+
+      const reserveRes = await supabaseAdmin
+        .from('gift_codes')
+        .update({
+          used_count: curUsed + 1,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', codeRow.id)
+        .eq('used_count', curUsed)
+        .eq('is_active', true)
+        .lt('used_count', maxUses)
+        .select(
+          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+        )
+        .maybeSingle();
+
+      if (reserveRes.error) {
+        const msg = (reserveRes.error.message || '').toLowerCase();
+        if (msg.includes('used_count') || msg.includes('check')) {
+          return { ok: false, errorCode: 'EXHAUSTED' };
+        }
+        console.error('[gift-code:fallback] reserve CAS error:', reserveRes.error.message);
+        return { ok: false, internalError: true };
+      }
+
+      if (reserveRes.data) {
+        reservedRow = reserveRes.data as GiftCodeDbRow;
+        break;
+      }
+      // CAS contention — retry with fresh read
+    }
+
+    if (!reservedRow) {
+      return { ok: false, errorCode: 'CONFLICT' };
+    }
+
+    const amountMmk = Math.max(0, Math.round(Number(reservedRow.amount_mmk) || 0));
+    if (amountMmk <= 0) {
+      await releaseReservedGiftCodeSlot(reservedRow.id);
+      return { ok: false, errorCode: 'INVALID_CODE' };
+    }
+
+    const redemptionId = `gcr-${crypto.randomUUID().replace(/-/g, '')}`;
+    const provisionalPrevWallet = Math.max(0, Math.round(params.initialWalletBalance));
+    const provisionalNewWallet = provisionalPrevWallet + amountMmk;
+
+    // 3. Record redemption BEFORE wallet credit (one-time claim & idempotency guard)
+    const insertRes = await supabaseAdmin.from('gift_code_redemptions').insert({
+      id: redemptionId,
+      gift_code_id: reservedRow.id,
+      code: reservedRow.code,
+      user_id: params.userId,
+      user_name: params.userName || null,
+      user_phone: params.userPhone || null,
+      user_email: params.userEmail || null,
+      amount_mmk: amountMmk,
+      previous_wallet: provisionalPrevWallet,
+      new_wallet: provisionalNewWallet,
+      request_id: params.requestId,
+    });
+
+    if (insertRes.error) {
+      await releaseReservedGiftCodeSlot(reservedRow.id);
+      const errCode = String((insertRes.error as { code?: string }).code || '');
+      if (errCode === '23505' && params.requestId) {
+        const dupRes = await supabaseAdmin
+          .from('gift_code_redemptions')
+          .select('id, user_id, code, amount_mmk, new_wallet')
+          .eq('request_id', params.requestId)
+          .maybeSingle();
+        if (dupRes.data && candidateIds.includes(dupRes.data.user_id)) {
+          return {
+            ok: true,
+            duplicate: true,
+            redemptionId: dupRes.data.id,
+            code: dupRes.data.code,
+            amountMmk: Math.max(0, Math.round(Number(dupRes.data.amount_mmk) || 0)),
+            walletBalance: Math.max(0, Math.round(Number(dupRes.data.new_wallet) || 0)),
+          };
+        }
+        return { ok: false, errorCode: 'CONFLICT' };
+      }
+      console.error('[gift-code:fallback] redemption insert error:', insertRes.error.message);
+      return { ok: false, internalError: true };
+    }
+
+    // 4. Multi-instance double-redeem guard after insert
+    const postCountRes = await supabaseAdmin
+      .from('gift_code_redemptions')
+      .select('id', { count: 'exact', head: true })
+      .eq('gift_code_id', reservedRow.id)
+      .in('user_id', candidateIds);
+
+    const perUserLimit = Math.max(1, Math.floor(Number(reservedRow.per_user_limit) || 1));
+    if (!postCountRes.error && (postCountRes.count ?? 0) > perUserLimit) {
+      await supabaseAdmin.from('gift_code_redemptions').delete().eq('id', redemptionId);
+      await releaseReservedGiftCodeSlot(reservedRow.id);
+      return { ok: false, errorCode: 'ALREADY_REDEEMED' };
+    }
+
+    // 5. Credit wallet atomically via adjustUserWalletOnServer
+    const creditRes = await adjustUserWalletOnServer({
+      userId: params.userId,
+      userPhone: params.userPhone || null,
+      userEmail: params.userEmail || null,
+      userName: params.userName || null,
+      deltaMmk: amountMmk,
+    });
+
+    if (!creditRes.ok) {
+      console.error('[gift-code:fallback] wallet credit failed:', creditRes.error);
+      await supabaseAdmin.from('gift_code_redemptions').delete().eq('id', redemptionId);
+      await releaseReservedGiftCodeSlot(reservedRow.id);
+      return { ok: false, internalError: true };
+    }
+
+    const actualPrevWallet = creditRes.previousBalance ?? provisionalPrevWallet;
+    const actualNewWallet = creditRes.newBalance ?? provisionalNewWallet;
+    if (
+      actualPrevWallet !== provisionalPrevWallet ||
+      actualNewWallet !== provisionalNewWallet
+    ) {
+      await supabaseAdmin
+        .from('gift_code_redemptions')
+        .update({
+          previous_wallet: actualPrevWallet,
+          new_wallet: actualNewWallet,
+        })
+        .eq('id', redemptionId)
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+    }
+
+    // 6. Best-effort log into public.recharges wallet credit history
+    await recordGiftCodeCreditInRecharges({
+      redemptionId,
+      code: reservedRow.code,
+      userId: params.userId,
+      userName: params.userName,
+      userPhone: params.userPhone || null,
+      userEmail: params.userEmail || null,
+      amountMmk,
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      duplicate: false,
+      redemptionId,
+      code: reservedRow.code,
+      amountMmk,
+      walletBalance: actualNewWallet,
+    };
+  });
+}
+
 async function handleRedeemGiftCode(
   authHeader: string,
   rawBody: unknown,
@@ -11957,17 +12343,42 @@ async function handleRedeemGiftCode(
   const requestId =
     rawRequestId && /^[A-Za-z0-9_-]{8,96}$/.test(rawRequestId) ? rawRequestId : null;
 
-  // Fetch display identifier for admin redemption history
-  const actLookup = await findCustomerActivityRow({
-    userId: auth.resolvedUserId,
-    userPhone: auth.resolvedPhone,
-    userEmail: auth.resolvedEmail,
-  });
-  const userName = actLookup.row?.account_name || auth.resolvedPhone || auth.resolvedEmail || null;
+  // Ensure customer has a users_activity wallet row before RPC/fallback (handles fresh signups)
+  let targetUserId = auth.resolvedUserId;
+  let currentWallet = auth.walletBalance;
+  if (!auth.hasActivityRow) {
+    const ensuredRow = await ensureCustomerActivityRowForArcade({
+      userId: auth.resolvedUserId,
+      userPhone: auth.resolvedPhone,
+      userEmail: auth.resolvedEmail,
+      userName: auth.resolvedName,
+    });
+    if (ensuredRow) {
+      targetUserId = ensuredRow.userId;
+      currentWallet = ensuredRow.walletBalance;
+    }
+  }
+  const userName = auth.resolvedName || auth.resolvedPhone || auth.resolvedEmail || null;
+
+  let finalOutcome:
+    | {
+        ok: true;
+        duplicate: boolean;
+        redemptionId?: string;
+        code: string;
+        amountMmk: number;
+        walletBalance: number;
+      }
+    | {
+        ok: false;
+        errorCode?: string;
+        schemaNeedsMigration?: boolean;
+        internalError?: boolean;
+      };
 
   const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('redeem_gift_code_atomic', {
     p_code: codeCheck.code,
-    p_user_id: auth.resolvedUserId,
+    p_user_id: targetUserId,
     p_user_name: userName,
     p_user_phone: auth.resolvedPhone || null,
     p_user_email: auth.resolvedEmail || null,
@@ -11975,7 +12386,7 @@ async function handleRedeemGiftCode(
   });
 
   if (rpcErr) {
-    if (isGiftCodesSchemaMissing(rpcErr.message)) {
+    if (isGiftCodesTablesMissing(rpcErr.message)) {
       return {
         statusCode: 503,
         payload: {
@@ -11985,18 +12396,64 @@ async function handleRedeemGiftCode(
         },
       };
     }
-    return {
-      statusCode: 500,
-      payload: {
+
+    // Fallback handles legacy RPC referencing missing wallet_history OR missing RPC function on live DB
+    console.warn(
+      '[gift-code] redeem_gift_code_atomic RPC error; using server fallback:',
+      rpcErr.code,
+      rpcErr.message,
+    );
+    finalOutcome = await redeemGiftCodeFallbackOnServer({
+      code: codeCheck.code,
+      userId: targetUserId,
+      candidateUserIds: auth.candidateUserIds,
+      userName,
+      userPhone: auth.resolvedPhone,
+      userEmail: auth.resolvedEmail,
+      requestId,
+      initialWalletBalance: currentWallet,
+    });
+  } else {
+    const result = (rpcRes && typeof rpcRes === 'object' ? rpcRes : {}) as Record<string, unknown>;
+    if (!result.ok) {
+      finalOutcome = {
         ok: false,
-        error: 'Gift code ထုတ်ယူရာတွင် အမှားအယွင်း ဖြစ်ပေါ်နေပါသည်။',
-      },
-    };
+        errorCode: typeof result.error_code === 'string' ? result.error_code : '',
+      };
+    } else {
+      finalOutcome = {
+        ok: true,
+        duplicate: Boolean(result.duplicate),
+        redemptionId:
+          typeof result.redemption_id === 'string' ? result.redemption_id : undefined,
+        code: typeof result.code === 'string' ? result.code : codeCheck.code,
+        amountMmk: Math.max(0, Math.round(Number(result.amount_mmk) || 0)),
+        walletBalance: Math.max(0, Math.round(Number(result.wallet_balance) || 0)),
+      };
+    }
   }
 
-  const result = (rpcRes && typeof rpcRes === 'object' ? rpcRes : {}) as Record<string, unknown>;
-  if (!result.ok) {
-    const errorCode = typeof result.error_code === 'string' ? result.error_code : '';
+  if (!finalOutcome.ok) {
+    if (finalOutcome.schemaNeedsMigration) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          schemaNeedsMigration: true,
+          error: 'Gift Code စနစ်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။ ခဏအကြာမှ ပြန်လည်ကြိုးစားပါ။',
+        },
+      };
+    }
+    if (finalOutcome.internalError) {
+      return {
+        statusCode: 500,
+        payload: {
+          ok: false,
+          error: 'Gift code ထုတ်ယူရာတွင် အမှားအယွင်း ဖြစ်ပေါ်နေပါသည်။',
+        },
+      };
+    }
+    const errorCode = finalOutcome.errorCode || '';
     if (errorCode === 'INVALID_CODE' || errorCode === 'DISABLED' || errorCode === 'EXPIRED') {
       recordGiftCodeFailedAttempt(auth.resolvedUserId);
     }
@@ -12012,29 +12469,14 @@ async function handleRedeemGiftCode(
   }
 
   clearGiftCodeFailedAttempts(auth.resolvedUserId);
-  const amountMmk = Math.max(0, Math.round(Number(result.amount_mmk) || 0));
-  const walletBalance = Math.max(0, Math.round(Number(result.wallet_balance) || 0));
 
-  // Best-effort refresh of recent wallet history so client ledger reflects the credit immediately
+  // Refresh recent gift code & referral credit history from real tables
   let walletHistory: WalletHistoryRecord[] | undefined;
   try {
-    const { data: whData } = await supabaseAdmin
-      .from('wallet_history')
-      .select('id, user_id, amount_mmk, entry_type, description, reference_id, created_at')
-      .eq('user_id', auth.resolvedUserId)
-      .order('created_at', { ascending: false })
-      .limit(50);
-    if (Array.isArray(whData)) {
-      walletHistory = whData.map((row) => ({
-        id: String(row.id),
-        userId: String(row.user_id),
-        amountMmk: Number(row.amount_mmk) || 0,
-        entryType: String(row.entry_type || ''),
-        description: String(row.description || ''),
-        referenceId: row.reference_id ? String(row.reference_id) : undefined,
-        createdAt: String(row.created_at || ''),
-      }));
-    }
+    walletHistory = await loadCustomerReferralWalletHistory([
+      targetUserId,
+      ...auth.candidateUserIds,
+    ]);
   } catch {
     // non-fatal
   }
@@ -12043,12 +12485,11 @@ async function handleRedeemGiftCode(
     statusCode: 200,
     payload: {
       ok: true,
-      duplicate: Boolean(result.duplicate),
-      code: typeof result.code === 'string' ? result.code : codeCheck.code,
-      redemptionId:
-        typeof result.redemption_id === 'string' ? result.redemption_id : undefined,
-      amountMmk,
-      walletBalance,
+      duplicate: finalOutcome.duplicate,
+      code: finalOutcome.code,
+      redemptionId: finalOutcome.redemptionId,
+      amountMmk: finalOutcome.amountMmk,
+      walletBalance: finalOutcome.walletBalance,
       ...(walletHistory ? { walletHistory } : {}),
     },
   };

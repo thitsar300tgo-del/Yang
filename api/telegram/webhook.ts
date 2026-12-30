@@ -29,7 +29,7 @@ export default async function handler(
     sendJson(res, 200, {
       ok: true,
       handled: false,
-      error: err instanceof Error ? err.message : 'Internal webhook error',
+      error: 'Internal webhook error',
     });
   }
 }

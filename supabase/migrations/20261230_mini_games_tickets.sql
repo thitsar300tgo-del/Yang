@@ -175,17 +175,6 @@ begin
     v_prev_wallet, v_new_wallet, v_prev_tickets, v_new_tickets
   );
 
-  insert into public.wallet_history (id, user_id, amount_mmk, entry_type, description, reference_id)
-  values (
-    'wh-tkt-' || p_purchase_id,
-    p_user_id,
-    -p_cost_mmk,
-    'game_ticket_purchase',
-    'Arcade Tickets x' || p_tickets_added::text,
-    p_purchase_id
-  )
-  on conflict (id) do nothing;
-
   return jsonb_build_object(
     'ok', true,
     'duplicate', false,
