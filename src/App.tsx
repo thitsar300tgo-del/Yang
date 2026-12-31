@@ -15,6 +15,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { TopHeader } from './components/TopHeader';
 import { useStoreState } from './hooks/useStoreState';
 import type {
+  ActiveMiniGameId,
   GameItem,
   GamePackage,
   NavTab,
@@ -84,6 +85,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  const [pendingHubGameId, setPendingHubGameId] = useState<ActiveMiniGameId | null>(null);
   const [ordersSubView, setOrdersSubView] = useState<OrdersSubView>('orders');
   const [rechargeHistoryOpen, setRechargeHistoryOpen] = useState(false);
 
@@ -188,6 +190,7 @@ export default function App() {
 
   const handleNavigateTab = useCallback((tab: NavTab) => {
     setActiveTab(tab);
+    setPendingHubGameId(null);
     if (tab !== 'home') {
       setSelectedGameId(null);
     }
@@ -203,6 +206,14 @@ export default function App() {
         force: tab === 'recharge' || tab === 'orders',
       });
     }
+  }, []);
+
+  const handleOpenSpinWheelFromHome = useCallback(() => {
+    setSelectedGameId(null);
+    setPendingHubGameId('spinWheel');
+    setActiveTab('games');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    void refreshCloudRef.current(userRef.current, { silent: true });
   }, []);
 
   const handleForceRefresh = useCallback(() => {
@@ -358,7 +369,11 @@ export default function App() {
             promoSlides={safePromoSlides}
             shopSettings={store.shopSettings}
             unreadCount={store.unreadCount}
+            spinChanceBalance={store.spinChanceBalance}
+            ticketBalance={store.ticketBalance}
+            isLoggedIn={Boolean(store.user)}
             onSelectGame={handleSelectGame}
+            onOpenSpinWheel={handleOpenSpinWheelFromHome}
             onOpenGuide={() => setGuideModalOpen(true)}
             onOpenSupport={() => setSupportModalOpen(true)}
             onOpenNewsEvents={() => setNewsModalOpen(true)}
@@ -444,6 +459,8 @@ export default function App() {
               recentSpins={store.hubSpinHistory}
               spinSegments={store.hubSpinSegments || []}
               isLoadingGames={store.isLoadingGames}
+              initialActiveGameId={pendingHubGameId}
+              onConsumeInitialActiveGame={() => setPendingHubGameId(null)}
               onRefreshGames={store.refreshGamesStatus}
               onBuyTickets={store.purchaseGameTickets}
               onPlaySpinWheel={store.playHubSpinWheel}

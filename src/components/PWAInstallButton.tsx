@@ -143,6 +143,7 @@ export function DailyPWAInstallPrompt({
   const {
     isInstallable,
     isInstalled,
+    isEmbeddedPreview,
     isIOS,
     isDismissedToday,
     dismissDailyPrompt,
@@ -158,17 +159,37 @@ export function DailyPWAInstallPrompt({
   }, [shopLogo]);
 
   useEffect(() => {
-    if (isInstalled || isDismissedToday) {
+    if (isInstalled || isDismissedToday || isEmbeddedPreview) {
       setReadyToShow(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      setReadyToShow(true);
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [isInstalled, isDismissedToday]);
+    let timer: number | null = null;
+    let triggered = false;
 
-  if (isInstalled || isDismissedToday || !readyToShow) {
+    const scheduleAfterInteraction = () => {
+      if (triggered) return;
+      triggered = true;
+      window.removeEventListener('pointerdown', scheduleAfterInteraction);
+      window.removeEventListener('keydown', scheduleAfterInteraction);
+      window.removeEventListener('scroll', scheduleAfterInteraction);
+      timer = window.setTimeout(() => {
+        setReadyToShow(true);
+      }, 12000);
+    };
+
+    window.addEventListener('pointerdown', scheduleAfterInteraction, { passive: true });
+    window.addEventListener('keydown', scheduleAfterInteraction, { passive: true });
+    window.addEventListener('scroll', scheduleAfterInteraction, { passive: true });
+
+    return () => {
+      window.removeEventListener('pointerdown', scheduleAfterInteraction);
+      window.removeEventListener('keydown', scheduleAfterInteraction);
+      window.removeEventListener('scroll', scheduleAfterInteraction);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [isInstalled, isDismissedToday, isEmbeddedPreview]);
+
+  if (isInstalled || isDismissedToday || isEmbeddedPreview || !readyToShow) {
     return null;
   }
 

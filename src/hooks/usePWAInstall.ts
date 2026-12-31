@@ -23,6 +23,24 @@ function detectStandaloneMode(): boolean {
   );
 }
 
+function detectEmbeddedPreview(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.self !== window.top) return true;
+  } catch {
+    return true;
+  }
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.includes('ais-dev') ||
+    host.includes('ais-pre') ||
+    host.includes('scf.usercontent') ||
+    host.includes('aistudio')
+  );
+}
+
 function readDismissedDate(): string {
   if (typeof window === 'undefined') return '';
   try {
@@ -36,6 +54,7 @@ export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState<boolean>(() => detectStandaloneMode());
+  const [isEmbeddedPreview] = useState<boolean>(() => detectEmbeddedPreview());
   const [isIOS, setIsIOS] = useState<boolean>(false);
   const [isDismissedToday, setIsDismissedToday] = useState<boolean>(
     () => readDismissedDate() === getLocalCalendarDateKey(),
@@ -115,6 +134,7 @@ export function usePWAInstall() {
   return {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
+    isEmbeddedPreview,
     isIOS,
     isDismissedToday,
     dismissDailyPrompt,
