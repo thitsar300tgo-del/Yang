@@ -11,6 +11,7 @@ import { DEFAULT_REFERRAL_SETTINGS } from './utils/referral';
 import { DailyPWAInstallPrompt } from './components/PWAInstallButton';
 import { GlobalErrorBanner } from './components/ErrorFixHelper';
 import { SeasonalAmbientOverlay } from './components/SeasonalStorefrontLayer';
+import { SpinWheelFloatingWidget } from './components/SpinWheelWidget';
 import { ToastContainer } from './components/ToastContainer';
 import { TopHeader } from './components/TopHeader';
 import { useStoreState } from './hooks/useStoreState';
@@ -25,6 +26,7 @@ import type {
   ToastItem,
 } from './types/store';
 import { resolveGameInputConfig } from './utils/gameInput';
+import { sanitizeGamesHubSettings } from './utils/gamesHub';
 import { formatAccountBannedMessage } from './utils/ban';
 import { applyStoreThemeToDocument } from './utils/storeTheme';
 
@@ -86,6 +88,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [pendingHubGameId, setPendingHubGameId] = useState<ActiveMiniGameId | null>(null);
+  const [activeHubGameId, setActiveHubGameId] = useState<ActiveMiniGameId | null>(null);
+  const [spinWidgetDismissed, setSpinWidgetDismissed] = useState(false);
   const [ordersSubView, setOrdersSubView] = useState<OrdersSubView>('orders');
   const [rechargeHistoryOpen, setRechargeHistoryOpen] = useState(false);
 
@@ -369,13 +373,7 @@ export default function App() {
             promoSlides={safePromoSlides}
             shopSettings={store.shopSettings}
             unreadCount={store.unreadCount}
-            spinChanceBalance={
-              store.spinEligibility?.remainingSpinsToday ?? store.spinChanceBalance
-            }
-            ticketBalance={store.ticketBalance}
-            isLoggedIn={Boolean(store.user)}
             onSelectGame={handleSelectGame}
-            onOpenSpinWheel={handleOpenSpinWheelFromHome}
             onOpenGuide={() => setGuideModalOpen(true)}
             onOpenSupport={() => setSupportModalOpen(true)}
             onOpenNewsEvents={() => setNewsModalOpen(true)}
@@ -467,6 +465,7 @@ export default function App() {
               isLoadingGames={store.isLoadingGames}
               initialActiveGameId={pendingHubGameId}
               onConsumeInitialActiveGame={() => setPendingHubGameId(null)}
+              onActiveGameChange={setActiveHubGameId}
               onRefreshGames={store.refreshGamesStatus}
               onBuyTickets={store.purchaseGameTickets}
               onPlaySpinWheel={store.playHubSpinWheel}
@@ -677,6 +676,37 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {(() => {
+        const gamesHubCfg = sanitizeGamesHubSettings(store.shopSettings?.gamesHubSettings);
+        const anyModalOpen =
+          adminModalOpen ||
+          authModalOpen ||
+          Boolean(purchaseTarget) ||
+          guideModalOpen ||
+          supportModalOpen ||
+          newsModalOpen ||
+          Boolean(paymentGuideAccount);
+        const onActiveHubGame =
+          activeTab === 'games' &&
+          (activeHubGameId !== null || pendingHubGameId !== null);
+        const canShowSpinWidget =
+          !spinWidgetDismissed &&
+          !anyModalOpen &&
+          !onActiveHubGame &&
+          store.spinWheelSettings.enabled !== false &&
+          gamesHubCfg.globalEnabled &&
+          gamesHubCfg.games.spinWheel.enabled !== false;
+
+        return canShowSpinWidget ? (
+          <SpinWheelFloatingWidget
+            settings={store.spinWheelSettings}
+            eligibility={store.spinEligibility}
+            onOpen={handleOpenSpinWheelFromHome}
+            onDismiss={() => setSpinWidgetDismissed(true)}
+          />
+        ) : null;
+      })()}
 
       <DailyPWAInstallPrompt
         shopName={store.shopSettings?.shopName}

@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Clock,
   Disc3,
-  Gift,
   Loader2,
   RefreshCw,
   RotateCw,
@@ -194,14 +193,6 @@ export function SpinWheelGame({
   const activeDepositRules = useMemo(
     () => getActiveSpinDepositRules(resolvedSettings),
     [resolvedSettings],
-  );
-  const totalWeight = useMemo(
-    () =>
-      Math.max(
-        1,
-        wheelSegments.reduce((sum, seg) => sum + Math.max(0, Number(seg.weight) || 0), 0),
-      ),
-    [wheelSegments],
   );
 
   const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() => {
@@ -540,7 +531,7 @@ export function SpinWheelGame({
 
       {/* Scrollable Workspace */}
       <div className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 py-4 pb-8">
-        <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] gap-4 items-start">
+        <div className="mx-auto w-full max-w-4xl grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] gap-4 items-start">
           {/* LEFT STAGE: Balances + Interactive Wheel */}
           <div className="rounded-3xl bg-[#1d0d42]/88 backdrop-blur-md border border-purple-300/25 p-4 sm:p-5 space-y-4 shadow-2xl">
             {/* Live 3-Metric Lucky Spin Summary */}
@@ -830,65 +821,8 @@ export function SpinWheelGame({
             )}
           </div>
 
-          {/* RIGHT COLUMN: Prize Table + Spin History */}
+          {/* RIGHT COLUMN: Recent Spin History */}
           <div className="space-y-4">
-            {/* Prize & Odds Table */}
-            <div className="rounded-3xl bg-[#1d0d42]/88 backdrop-blur-md border border-purple-300/25 p-4 space-y-3 shadow-xl">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-sm font-black text-white">
-                  <Gift className="w-4 h-4 text-amber-300 shrink-0" />
-                  <span>Prizes &amp; Clear Odds</span>
-                </div>
-                <span className="text-[11px] text-purple-200/80">
-                  Max {maxPrizeMmk.toLocaleString()} MMK
-                </span>
-              </div>
-
-              <div className="space-y-1.5">
-                {wheelSegments.map((seg) => {
-                  const pct = ((Math.max(0, seg.weight) / totalWeight) * 100).toFixed(1);
-                  const badge = getSpinOutcomeBadge(seg);
-                  return (
-                    <div
-                      key={seg.id}
-                      className="rounded-xl bg-white/6 border border-white/10 px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className="w-3.5 h-3.5 rounded-md shrink-0 border border-white/40"
-                          style={{ backgroundColor: seg.color }}
-                          aria-hidden="true"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-bold text-white truncate">{seg.label}</div>
-                          <div className="text-[10px] text-purple-200/80 truncate">
-                            {seg.myanmarLabel}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className={`px-2 py-0.5 rounded-md border text-[10px] font-mono-num font-bold ${badge.toneClass}`}
-                        >
-                          {badge.text}
-                        </span>
-                        <span className="w-12 text-right font-mono-num font-black text-purple-100 tabular-nums">
-                          {pct}%
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <p className="text-[11px] text-purple-200/75 leading-relaxed">
-                Approved wallet recharges earn daily spins: 10,000 MMK = 1, 30,000 MMK = 3,
-                50,000 MMK = 5 (max {maxSpinsPerDay}/day, resets 12:00 AM MMT). Winning MMK
-                credits directly to your Wallet balance.
-              </p>
-            </div>
-
             {/* Recent Spin History */}
             <div className="rounded-3xl bg-[#1d0d42]/88 backdrop-blur-md border border-purple-300/25 p-4 space-y-2.5 shadow-xl">
               <div className="flex items-center justify-between gap-2">
@@ -913,7 +847,7 @@ export function SpinWheelGame({
                   {maxPrizeMmk.toLocaleString()} MMK.
                 </div>
               ) : (
-                <div className="divide-y divide-white/10 max-h-[280px] overflow-y-auto pr-1">
+                <div className="divide-y divide-white/10 max-h-[420px] overflow-y-auto pr-1">
                   {recentSpins.slice(0, 15).map((item) => {
                     const badge = getSpinOutcomeBadge(item);
                     return (

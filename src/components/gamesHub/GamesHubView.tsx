@@ -62,6 +62,7 @@ interface GamesHubViewProps {
   isLoadingGames: boolean;
   initialActiveGameId?: ActiveMiniGameId | null;
   onConsumeInitialActiveGame?: () => void;
+  onActiveGameChange?: (gameId: ActiveMiniGameId | null) => void;
   onRefreshGames: () => void | Promise<void>;
   onBuyTickets: (packId: TicketPackId) => Promise<{
     ok: boolean;
@@ -200,6 +201,7 @@ export function GamesHubView({
   isLoadingGames,
   initialActiveGameId = null,
   onConsumeInitialActiveGame,
+  onActiveGameChange,
   onRefreshGames,
   onBuyTickets,
   onPlaySpinWheel,
@@ -243,6 +245,16 @@ export function GamesHubView({
     }
     onConsumeInitialActiveGame?.();
   }, [initialActiveGameId, onConsumeInitialActiveGame, safeSettings]);
+
+  useEffect(() => {
+    onActiveGameChange?.(activeGameId);
+  }, [activeGameId, onActiveGameChange]);
+
+  useEffect(() => {
+    return () => {
+      onActiveGameChange?.(null);
+    };
+  }, [onActiveGameChange]);
 
   useEffect(() => {
     if (user) {

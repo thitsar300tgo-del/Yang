@@ -11,12 +11,6 @@ import {
 } from 'lucide-react';
 import type { GameItem, NavTab, PromoSlide, ShopSettings } from '../types/store';
 import { resolveMainBannerSettings } from '../utils/newsAndBanner';
-import { sanitizeGamesHubSettings } from '../utils/gamesHub';
-import {
-  LUCKY_SPIN_MAX_PRIZE_MMK,
-  getActiveSpinDepositRules,
-  resolveSpinWheelSettings,
-} from '../utils/spinWheel';
 import { detectBannerSeason } from '../utils/seasonalOverlay';
 import { GameArtwork } from './GameArtwork';
 import { SeasonalBannerOverlay } from './SeasonalBannerOverlay';
@@ -27,11 +21,7 @@ interface HomeViewProps {
   promoSlides: PromoSlide[];
   shopSettings: ShopSettings;
   unreadCount: number;
-  spinChanceBalance?: number;
-  ticketBalance?: number;
-  isLoggedIn?: boolean;
   onSelectGame: (game: GameItem) => void;
-  onOpenSpinWheel: () => void;
   onOpenGuide: () => void;
   onOpenSupport: () => void;
   onOpenNewsEvents: () => void;
@@ -44,11 +34,7 @@ export function HomeView({
   promoSlides,
   shopSettings,
   unreadCount,
-  spinChanceBalance = 0,
-  ticketBalance = 0,
-  isLoggedIn = false,
   onSelectGame,
-  onOpenSpinWheel,
   onOpenGuide,
   onOpenSupport,
   onOpenNewsEvents,
@@ -69,35 +55,6 @@ export function HomeView({
   const safePromoSlides = Array.isArray(promoSlides) ? promoSlides : [];
   const safeGames = Array.isArray(games) ? games : [];
   const mainBanner = resolveMainBannerSettings(shopSettings?.mainBanner);
-  const gamesHubSettings = useMemo(
-    () => sanitizeGamesHubSettings(shopSettings?.gamesHubSettings),
-    [shopSettings?.gamesHubSettings],
-  );
-  const spinWheelSettings = useMemo(
-    () => resolveSpinWheelSettings(shopSettings?.spinWheel),
-    [shopSettings?.spinWheel],
-  );
-  const spinRules = useMemo(
-    () => getActiveSpinDepositRules(spinWheelSettings),
-    [spinWheelSettings],
-  );
-  const spinMaxPrizeMmk = useMemo(() => {
-    const activeMax = spinWheelSettings.segments
-      .filter((s) => s.enabled !== false)
-      .reduce((max, s) => Math.max(max, Math.round(Number(s.bonusAmountMmk) || 0)), 0);
-    return activeMax > 0 ? activeMax : LUCKY_SPIN_MAX_PRIZE_MMK;
-  }, [spinWheelSettings]);
-  const spinRulesCopy = useMemo(() => {
-    if (!spinWheelSettings.depositRulesEnabled) {
-      return `Max ${spinWheelSettings.dailyLimitPerUser || spinWheelSettings.maxSpinsPerDay || 5}/day`;
-    }
-    if (spinRules.length === 0) return `Max ${spinWheelSettings.maxSpinsPerDay || 5}/day`;
-    return `${spinRules.map((r) => `${r.minDailyDepositMmk.toLocaleString()}=${r.spinCount}`).join(' · ')} (Max ${spinWheelSettings.maxSpinsPerDay || 5}/day)`;
-  }, [spinRules, spinWheelSettings]);
-  const isSpinWheelVisibleOnHome =
-    gamesHubSettings.globalEnabled &&
-    gamesHubSettings.games.spinWheel.enabled &&
-    spinWheelSettings.enabled !== false;
 
   const visibleMainCards = useMemo(
     () => (mainBanner.cards || []).filter((card) => card && card.enabled !== false),
@@ -523,68 +480,6 @@ export function HomeView({
           );
         })}
       </section>
-
-      {/* Prominent Spin Wheel Spotlight Card (Direct Entry into Spin Wheel) */}
-      {isSpinWheelVisibleOnHome && (
-        <section aria-label="Spin Wheel featured spotlight">
-          <button
-            type="button"
-            onClick={onOpenSpinWheel}
-            className="group w-full text-left rounded-2xl overflow-hidden bg-gradient-to-r from-[#2e1065] via-[#4c1d95] to-[#6d28d9] border border-purple-300/45 shadow-[0_10px_26px_rgba(76,29,149,0.28)] px-3.5 py-3 md:px-5 md:py-3.5 flex items-center justify-between gap-3 hover:brightness-105 active:scale-[0.99] transition-all cursor-pointer"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="relative w-12 h-12 md:w-14 md:h-14 rounded-2xl bg-[#1e0b4b]/90 border border-amber-300/50 flex items-center justify-center shrink-0 shadow-inner">
-                <svg
-                  viewBox="0 0 48 48"
-                  className="w-9 h-9 md:w-10 md:h-10 yy-spin-idle-wheel"
-                  aria-hidden="true"
-                >
-                  <circle cx="24" cy="24" r="21" fill="#3b0764" stroke="#fbbf24" strokeWidth="2.5" />
-                  <path d="M24 24 L24 4 A20 20 0 0 1 41.3 14 Z" fill="#9333ea" />
-                  <path d="M24 24 L41.3 14 A20 20 0 0 1 41.3 34 Z" fill="#d97706" />
-                  <path d="M24 24 L41.3 34 A20 20 0 0 1 24 44 Z" fill="#6d28d9" />
-                  <path d="M24 24 L24 44 A20 20 0 0 1 6.7 34 Z" fill="#a21caf" />
-                  <path d="M24 24 L6.7 34 A20 20 0 0 1 6.7 14 Z" fill="#4f46e5" />
-                  <path d="M24 24 L6.7 14 A20 20 0 0 1 24 4 Z" fill="#7e22ce" />
-                  <circle cx="24" cy="24" r="6" fill="#fef3c7" stroke="#f59e0b" strokeWidth="2" />
-                </svg>
-                <span
-                  className="absolute -top-1 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[5px] border-r-[5px] border-t-[7px] border-l-transparent border-r-transparent border-t-amber-300"
-                  aria-hidden="true"
-                />
-              </div>
-
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-1.5 text-sm md:text-base font-black text-white leading-tight truncate">
-                  <span>Lucky Spin Wheel</span>
-                  <span aria-hidden="true" className="text-purple-200/75">·</span>
-                  <span className="text-amber-200 truncate">ကံစမ်းမဲ လှည့်စက်</span>
-                </div>
-                <div className="text-[11px] md:text-xs text-purple-100/90 leading-snug flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                  <span className="font-semibold text-amber-200">
-                    Win up to {spinMaxPrizeMmk.toLocaleString()} MMK
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{spinRulesCopy}</span>
-                  {isLoggedIn && spinChanceBalance > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-num font-bold text-emerald-300">
-                        {spinChanceBalance} Spin{spinChanceBalance > 1 ? 's' : ''} Left Today
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <span className="min-h-[40px] px-3.5 py-2 rounded-xl bg-gradient-to-r from-amber-300 to-amber-400 text-slate-950 text-xs font-black inline-flex items-center gap-1 shrink-0 whitespace-nowrap shadow-md group-hover:brightness-105">
-              <span>Spin Now</span>
-              <ChevronRight className="w-3.5 h-3.5 stroke-[2.6]" />
-            </span>
-          </button>
-        </section>
-      )}
 
       {/* 3-Column Game Grid */}
       <section aria-label="Games catalog">

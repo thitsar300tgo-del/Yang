@@ -256,16 +256,20 @@ export function SpinWheelFloatingWidget({
     return null;
   }
 
-  const remainingBadge =
+  const remainingSpins =
     eligibility &&
     eligibility.remainingSpinsToday !== null &&
     eligibility.remainingSpinsToday > 0
-      ? `Spin (${eligibility.remainingSpinsToday})`
-      : 'Spin & Win';
+      ? eligibility.remainingSpinsToday
+      : 0;
+  const openAriaLabel =
+    remainingSpins > 0
+      ? `Open Lucky Spin Wheel — ${remainingSpins} spin${remainingSpins > 1 ? 's' : ''} left today`
+      : `Open ${settings.title || 'Lucky Spin Wheel'} — Spin & Win`;
 
   return (
     <div
-      className="fixed bottom-[70px] right-3 md:bottom-6 md:right-6 z-30 flex flex-col items-center"
+      className="fixed bottom-[calc(70px+env(safe-area-inset-bottom,0px))] right-3 md:bottom-6 md:right-6 z-40 flex flex-col items-end"
       aria-label="Spin Wheel shortcut"
     >
       <div className="relative">
@@ -277,19 +281,36 @@ export function SpinWheelFloatingWidget({
           }}
           aria-label="Close Spin Wheel"
           title="ပိတ်မည်"
-          className="absolute -top-2 -right-2 z-30 w-7 h-7 rounded-full bg-[#292012] text-[#fef3c7] border-2 border-white shadow-md flex items-center justify-center hover:bg-red-600 transition-colors cursor-pointer"
+          className="absolute -top-2 -right-1.5 z-40 w-5 h-5 md:w-6 md:h-6 rounded-full bg-[#292012] text-[#fef3c7] border-2 border-white shadow-md flex items-center justify-center hover:bg-red-600 transition-colors cursor-pointer"
         >
-          <X className="w-3.5 h-3.5 stroke-[2.6]" />
+          <X className="w-2.5 h-2.5 md:w-3 md:h-3 stroke-[2.8]" />
         </button>
+
+        {remainingSpins > 0 && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-2 -left-1.5 z-40 min-w-[20px] h-[20px] md:min-w-[22px] md:h-[22px] px-1 rounded-full bg-emerald-500 text-white border-2 border-white shadow-md flex items-center justify-center text-[10px] font-black font-mono-num leading-none"
+          >
+            {remainingSpins}
+          </span>
+        )}
 
         <button
           type="button"
           onClick={onOpen}
-          aria-label={`Open ${settings.title}`}
-          className="group flex flex-col items-center p-1.5 rounded-2xl bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[0_8px_24px_rgba(0,0,0,0.22)] hover:border-[var(--ink-main)] active:scale-[0.96] transition-all cursor-pointer"
+          aria-label={openAriaLabel}
+          className="group flex flex-row md:flex-col items-center gap-1.5 md:gap-0 pl-1 pr-2.5 py-1 md:p-1.5 rounded-full md:rounded-2xl bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[0_8px_24px_rgba(0,0,0,0.24)] hover:border-[var(--ink-main)] active:scale-[0.96] transition-all cursor-pointer"
         >
-          <div className="transition-transform duration-300 group-hover:scale-105">
-            <div className="yy-spin-idle-wheel">
+          <div className="transition-transform duration-300 group-hover:scale-105 shrink-0">
+            <div className="yy-spin-idle-wheel md:hidden">
+              <SpinWheelSvg
+                segments={activeSegments}
+                size={34}
+                rotation={0}
+                mini
+              />
+            </div>
+            <div className="yy-spin-idle-wheel hidden md:block">
               <SpinWheelSvg
                 segments={activeSegments}
                 size={60}
@@ -298,8 +319,8 @@ export function SpinWheelFloatingWidget({
               />
             </div>
           </div>
-          <span className="mt-1 px-1.5 py-0.5 rounded-lg bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-[10px] font-extrabold font-mono-num tracking-tight whitespace-nowrap leading-none">
-            {remainingBadge}
+          <span className="md:mt-1 px-1.5 py-0.5 rounded-full md:rounded-lg bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-[10px] font-extrabold font-mono-num tracking-tight whitespace-nowrap leading-none">
+            Spin &amp; Win
           </span>
         </button>
       </div>
