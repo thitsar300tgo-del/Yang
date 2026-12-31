@@ -54,12 +54,15 @@ import {
 import type {
   GiftCodeRecord,
   GiftCodeRedemptionRecord,
+  GiftCodeType,
 } from '../../src/types/store.js';
 import {
+  generateRandomSplitSlices,
   getGiftCodeRemainingUses,
   getGiftCodeStatus,
   mapGiftCodeErrorCode,
   normalizeGiftCode,
+  normalizeGiftCodeType,
   validateGiftCodeFormat,
   validateGiftCodeInput,
 } from '../../src/utils/giftCodes.js';
@@ -7431,29 +7434,30 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
     }
 
     if (action === 'gift_codes_list') {
-      const { data, error } = await supabaseAdmin
-        .from('gift_codes')
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
-        .order('created_at', { ascending: false })
-        .limit(500);
-      if (error) {
-        if (isGiftCodesTablesMissing(error.message)) {
-          return {
-            statusCode: 503,
-            payload: {
-              ok: false,
-              schemaNeedsMigration: true,
-              error:
-                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
-            },
-          };
-        }
-        console.error('[handleAdminAction:gift_codes_list] db error:', error.message);
+      const listRes = await selectGiftCodesRows({
+        limit: 500,
+        orderDesc: true,
+      });
+      if (listRes.schemaNeedsMigration) {
+        return {
+          statusCode: 503,
+          payload: {
+            ok: false,
+            schemaNeedsMigration: true,
+            error:
+              'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+          },
+        };
+      }
+      if (listRes.error) {
+        console.error('[handleAdminAction:gift_codes_list] db error:', listRes.error);
         return { statusCode: 500, payload: { ok: false, error: 'Failed to load gift codes.' } };
       }
-      const giftCodes = ((data || []) as GiftCodeDbRow[]).map(mapGiftCodeRow);
+
+      const giftCodes = listRes.rows
+        .filter((row) => !isInternalSplitMetaRow(row))
+        .map((row) => mapGiftCodeRow(row, listRes.metaByParentId.get(row.id) || null));
+
       return {
         statusCode: 200,
         payload: { ok: true, giftCodes },
@@ -7465,9 +7469,12 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         body.giftCode && typeof body.giftCode === 'object'
           ? (body.giftCode as Record<string, unknown>)
           : body;
+      const requestedType = normalizeGiftCodeType(rawInput.codeType);
       const validated = validateGiftCodeInput({
         code: rawInput.code,
+        codeType: requestedType,
         amountMmk: rawInput.amountMmk,
+        totalPoolMmk: rawInput.totalPoolMmk,
         maxUses: rawInput.maxUses,
         perUserLimit: rawInput.perUserLimit,
         expiresAt: rawInput.expiresAt,
@@ -7478,11 +7485,239 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       if (!validated.ok) {
         return { statusCode: 400, payload: { ok: false, error: validated.error } };
       }
+
+      const codeStr = validated.value.code!;
+      if (codeStr.startsWith(GIFT_CODE_INTERNAL_CODE_PREFIX)) {
+        return {
+          statusCode: 400,
+          payload: { ok: false, error: 'Gift code cannot start with reserved prefix SYS-.' },
+        };
+      }
+
       const nowIso = new Date().toISOString();
       const newId = `gc-${crypto.randomUUID().replace(/-/g, '')}`;
+
+      if (validated.value.codeType === 'random_split') {
+        let generatedSlices: number[];
+        try {
+          generatedSlices = generateRandomSplitSlices(
+            validated.value.totalPoolMmk,
+            validated.value.maxUses,
+          );
+        } catch (err) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Invalid random split pool configuration.',
+            },
+          };
+        }
+
+        // Attempt native split-schema creation first
+        const nativeRes = await supabaseAdmin
+          .from('gift_codes')
+          .insert({
+            id: newId,
+            code: codeStr,
+            code_type: 'random_split',
+            amount_mmk: validated.value.totalPoolMmk,
+            total_pool_mmk: validated.value.totalPoolMmk,
+            paid_out_mmk: 0,
+            max_uses: validated.value.maxUses,
+            used_count: 0,
+            per_user_limit: 1,
+            expires_at: validated.value.expiresAt,
+            note: validated.value.note,
+            is_active: validated.value.isActive,
+            created_at: nowIso,
+            updated_at: nowIso,
+          })
+          .select(GIFT_CODE_SELECT_WITH_SPLIT)
+          .single();
+
+        if (!nativeRes.error && nativeRes.data) {
+          const sliceRows = generatedSlices.map((sliceAmt, idx) => ({
+            id: `${newId}_s${idx}`,
+            gift_code_id: newId,
+            slice_index: idx,
+            amount_mmk: sliceAmt,
+          }));
+          const slicesRes = await supabaseAdmin.from('gift_code_slices').insert(sliceRows);
+          if (!slicesRes.error) {
+            return {
+              statusCode: 200,
+              payload: {
+                ok: true,
+                giftCode: mapGiftCodeRow(nativeRes.data as GiftCodeDbRow, null),
+              },
+            };
+          }
+
+          if (isGiftCodesSplitSchemaMissing(slicesRes.error.message)) {
+            // gift_code_slices table missing; attach companion metadata row safely
+            const metaPayload: RandomSplitMetaPayload = {
+              _kind: 'random_split_meta',
+              v: 1,
+              parentId: newId,
+              totalPoolMmk: validated.value.totalPoolMmk,
+              paidOutMmk: 0,
+              slices: generatedSlices,
+              claims: {},
+            };
+            const metaIns = await insertRandomSplitMetaRow({
+              parentId: newId,
+              totalPoolMmk: validated.value.totalPoolMmk,
+              meta: metaPayload,
+              nowIso,
+            });
+            if (!metaIns.ok) {
+              await supabaseAdmin.from('gift_codes').delete().eq('id', newId);
+              return {
+                statusCode: 500,
+                payload: { ok: false, error: 'Failed to store random split pool.' },
+              };
+            }
+            return {
+              statusCode: 200,
+              payload: {
+                ok: true,
+                giftCode: mapGiftCodeRow(nativeRes.data as GiftCodeDbRow, metaPayload),
+              },
+            };
+          }
+
+          await supabaseAdmin.from('gift_codes').delete().eq('id', newId);
+          console.error('[handleAdminAction:gift_code_create] slices error:', slicesRes.error.message);
+          return {
+            statusCode: 500,
+            payload: { ok: false, error: 'Failed to generate random split slices.' },
+          };
+        }
+
+        if (nativeRes.error) {
+          if (isGiftCodesTablesMissing(nativeRes.error.message)) {
+            return {
+              statusCode: 503,
+              payload: {
+                ok: false,
+                schemaNeedsMigration: true,
+                error:
+                  'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+              },
+            };
+          }
+          const errCode = (nativeRes.error as { code?: string }).code || '';
+          if (
+            errCode === '23505' ||
+            nativeRes.error.message.toLowerCase().includes('duplicate') ||
+            nativeRes.error.message.toLowerCase().includes('unique')
+          ) {
+            return {
+              statusCode: 409,
+              payload: { ok: false, error: `Gift code "${codeStr}" already exists.` },
+            };
+          }
+
+          if (!isGiftCodesSplitSchemaMissing(nativeRes.error.message)) {
+            console.error('[handleAdminAction:gift_code_create] db error:', nativeRes.error.message);
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to create gift code.' },
+            };
+          }
+
+          // Pre-migration fallback: store base row + companion gcsplit_* metadata row
+          const baseIns = await supabaseAdmin
+            .from('gift_codes')
+            .insert({
+              id: newId,
+              code: codeStr,
+              amount_mmk: validated.value.totalPoolMmk,
+              max_uses: validated.value.maxUses,
+              used_count: 0,
+              per_user_limit: 1,
+              expires_at: validated.value.expiresAt,
+              note: validated.value.note,
+              is_active: validated.value.isActive,
+              created_at: nowIso,
+              updated_at: nowIso,
+            })
+            .select(GIFT_CODE_SELECT_BASE)
+            .single();
+
+          if (baseIns.error || !baseIns.data) {
+            if (baseIns.error && isGiftCodesTablesMissing(baseIns.error.message)) {
+              return {
+                statusCode: 503,
+                payload: {
+                  ok: false,
+                  schemaNeedsMigration: true,
+                  error:
+                    'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+                },
+              };
+            }
+            const baseErrCode = ((baseIns.error as { code?: string } | null)?.code) || '';
+            const baseMsg = (baseIns.error?.message || '').toLowerCase();
+            if (
+              baseErrCode === '23505' ||
+              baseMsg.includes('duplicate') ||
+              baseMsg.includes('unique')
+            ) {
+              return {
+                statusCode: 409,
+                payload: { ok: false, error: `Gift code "${codeStr}" already exists.` },
+              };
+            }
+            console.error(
+              '[handleAdminAction:gift_code_create] fallback base error:',
+              baseIns.error?.message,
+            );
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to create gift code.' },
+            };
+          }
+
+          const metaPayload: RandomSplitMetaPayload = {
+            _kind: 'random_split_meta',
+            v: 1,
+            parentId: newId,
+            totalPoolMmk: validated.value.totalPoolMmk,
+            paidOutMmk: 0,
+            slices: generatedSlices,
+            claims: {},
+          };
+          const metaIns = await insertRandomSplitMetaRow({
+            parentId: newId,
+            totalPoolMmk: validated.value.totalPoolMmk,
+            meta: metaPayload,
+            nowIso,
+          });
+          if (!metaIns.ok) {
+            // Roll back base row immediately so an unsplit pool row cannot masquerade as a fixed code
+            await supabaseAdmin.from('gift_codes').delete().eq('id', newId);
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to store random split pool.' },
+            };
+          }
+
+          return {
+            statusCode: 200,
+            payload: {
+              ok: true,
+              giftCode: mapGiftCodeRow(baseIns.data as GiftCodeDbRow, metaPayload),
+            },
+          };
+        }
+      }
+
+      // Standard Fixed Amount creation
       const insertPayload = {
         id: newId,
-        code: validated.value.code!,
+        code: codeStr,
         amount_mmk: validated.value.amountMmk,
         max_uses: validated.value.maxUses,
         used_count: 0,
@@ -7496,9 +7731,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       const { data, error } = await supabaseAdmin
         .from('gift_codes')
         .insert(insertPayload)
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
+        .select(GIFT_CODE_SELECT_BASE)
         .single();
       if (error) {
         if (isGiftCodesTablesMissing(error.message)) {
@@ -7522,7 +7755,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             statusCode: 409,
             payload: {
               ok: false,
-              error: `Gift code "${validated.value.code}" already exists.`,
+              error: `Gift code "${codeStr}" already exists.`,
             },
           };
         }
@@ -7531,49 +7764,70 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       }
       return {
         statusCode: 200,
-        payload: { ok: true, giftCode: mapGiftCodeRow(data as GiftCodeDbRow) },
+        payload: { ok: true, giftCode: mapGiftCodeRow(data as GiftCodeDbRow, null) },
       };
     }
 
     if (action === 'gift_code_update') {
-      if (!targetId) {
-        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
-      }
-      const { data: existingRow, error: lookupErr } = await supabaseAdmin
-        .from('gift_codes')
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
-        .eq('id', targetId)
-        .maybeSingle();
-      if (lookupErr) {
-        if (isGiftCodesTablesMissing(lookupErr.message)) {
-          return {
-            statusCode: 503,
-            payload: {
-              ok: false,
-              schemaNeedsMigration: true,
-              error:
-                'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
-            },
-          };
-        }
-        console.error('[handleAdminAction:gift_code_update] lookup error:', lookupErr.message);
-        return { statusCode: 500, payload: { ok: false, error: 'Failed to load gift code.' } };
-      }
-      if (!existingRow) {
+      if (!targetId || targetId.startsWith(GIFT_CODE_META_PREFIX)) {
         return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
       }
-      const existing = existingRow as GiftCodeDbRow;
+      const lookupRes = await selectGiftCodeByIdWithMeta(targetId);
+      if (lookupRes.schemaNeedsMigration) {
+        return {
+          statusCode: 503,
+          payload: {
+            ok: false,
+            schemaNeedsMigration: true,
+            error:
+              'Gift Codes database tables are not created yet. Run supabase/migrations/20261230_gift_codes.sql in Supabase SQL Editor.',
+          },
+        };
+      }
+      if (lookupRes.error) {
+        console.error('[handleAdminAction:gift_code_update] lookup error:', lookupRes.error);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to load gift code.' } };
+      }
+      if (!lookupRes.row || isInternalSplitMetaRow(lookupRes.row)) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
+      }
+
+      const existing = lookupRes.row;
+      const existingMeta = lookupRes.meta;
+      const existingType: GiftCodeType =
+        existing.code_type === 'random_split' || existingMeta ? 'random_split' : 'fixed';
+
       const rawInput =
         body.giftCode && typeof body.giftCode === 'object'
           ? (body.giftCode as Record<string, unknown>)
           : body;
+
+      if (
+        rawInput.codeType !== undefined &&
+        normalizeGiftCodeType(rawInput.codeType) !== existingType
+      ) {
+        return {
+          statusCode: 400,
+          payload: { ok: false, error: 'Gift code type cannot be changed after creation.' },
+        };
+      }
+
+      const existingPool =
+        existingType === 'random_split'
+          ? existingMeta?.totalPoolMmk ??
+            Math.max(0, Math.round(Number(existing.total_pool_mmk ?? existing.amount_mmk) || 0))
+          : Math.max(0, Math.round(Number(existing.amount_mmk) || 0));
+
       const validated = validateGiftCodeInput({
         code: existing.code,
-        amountMmk: rawInput.amountMmk ?? existing.amount_mmk,
+        codeType: existingType,
+        amountMmk: rawInput.amountMmk ?? existingPool,
+        totalPoolMmk: rawInput.totalPoolMmk ?? existingPool,
         maxUses: rawInput.maxUses ?? existing.max_uses,
-        perUserLimit: rawInput.perUserLimit ?? existing.per_user_limit,
+        perUserLimit:
+          existingType === 'random_split'
+            ? rawInput.perUserLimit ?? 1
+            : rawInput.perUserLimit ?? existing.per_user_limit,
         expiresAt:
           rawInput.expiresAt !== undefined ? rawInput.expiresAt : existing.expires_at,
         note: rawInput.note !== undefined ? rawInput.note : existing.note,
@@ -7584,21 +7838,122 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       if (!validated.ok) {
         return { statusCode: 400, payload: { ok: false, error: validated.error } };
       }
+
+      const poolOrUsersChanged =
+        validated.value.amountMmk !== existingPool ||
+        validated.value.maxUses !== existing.max_uses;
+
+      if (existingType === 'random_split' && poolOrUsersChanged && (existing.used_count || 0) > 0) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error:
+              'Cannot change total pool or number of users after this random split code has been redeemed. You can still update expiry, note, or active status.',
+          },
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      let updatedMeta = existingMeta;
+
+      // If unused random split code changed pool or user count, regenerate slices server-side
+      if (existingType === 'random_split' && poolOrUsersChanged) {
+        let newSlices: number[];
+        try {
+          newSlices = generateRandomSplitSlices(
+            validated.value.totalPoolMmk,
+            validated.value.maxUses,
+          );
+        } catch (err) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Invalid random split pool configuration.',
+            },
+          };
+        }
+
+        if (existingMeta) {
+          const nextMeta: RandomSplitMetaPayload = {
+            _kind: 'random_split_meta',
+            v: 1,
+            parentId: existing.id,
+            totalPoolMmk: validated.value.totalPoolMmk,
+            paidOutMmk: 0,
+            slices: newSlices,
+            claims: {},
+          };
+          const metaUpdateRes = await supabaseAdmin
+            .from('gift_codes')
+            .update({
+              amount_mmk: validated.value.totalPoolMmk,
+              note: JSON.stringify(nextMeta),
+              updated_at: nowIso,
+            })
+            .eq('id', `${GIFT_CODE_META_PREFIX}${existing.id}`);
+          if (metaUpdateRes.error) {
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to update random split slices.' },
+            };
+          }
+          updatedMeta = nextMeta;
+        } else {
+          // Native gift_code_slices table update (only unused)
+          const delSlices = await supabaseAdmin
+            .from('gift_code_slices')
+            .delete()
+            .eq('gift_code_id', existing.id)
+            .is('claimed_by_user_id', null);
+          if (delSlices.error) {
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to regenerate random split slices.' },
+            };
+          }
+          const sliceRows = newSlices.map((amt, idx) => ({
+            id: `${existing.id}_s${idx}`,
+            gift_code_id: existing.id,
+            slice_index: idx,
+            amount_mmk: amt,
+          }));
+          const insSlices = await supabaseAdmin.from('gift_code_slices').insert(sliceRows);
+          if (insSlices.error) {
+            return {
+              statusCode: 500,
+              payload: { ok: false, error: 'Failed to save new random split slices.' },
+            };
+          }
+        }
+      }
+
+      const updateFields: Record<string, unknown> = {
+        amount_mmk:
+          existingType === 'random_split'
+            ? validated.value.totalPoolMmk
+            : validated.value.amountMmk,
+        max_uses: validated.value.maxUses,
+        per_user_limit:
+          existingType === 'random_split' ? 1 : validated.value.perUserLimit,
+        expires_at: validated.value.expiresAt,
+        note: validated.value.note,
+        is_active: validated.value.isActive,
+        updated_at: nowIso,
+      };
+      if (existing.code_type !== undefined) {
+        updateFields.total_pool_mmk =
+          existingType === 'random_split'
+            ? validated.value.totalPoolMmk
+            : validated.value.totalPoolMmk;
+      }
+
       const { data: updated, error: updateErr } = await supabaseAdmin
         .from('gift_codes')
-        .update({
-          amount_mmk: validated.value.amountMmk,
-          max_uses: validated.value.maxUses,
-          per_user_limit: validated.value.perUserLimit,
-          expires_at: validated.value.expiresAt,
-          note: validated.value.note,
-          is_active: validated.value.isActive,
-          updated_at: new Date().toISOString(),
-        })
+        .update(updateFields)
         .eq('id', targetId)
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
+        .select(lookupRes.hasSplitColumns ? GIFT_CODE_SELECT_WITH_SPLIT : GIFT_CODE_SELECT_BASE)
         .single();
       if (updateErr) {
         console.error('[handleAdminAction:gift_code_update] update error:', updateErr.message);
@@ -7606,18 +7961,30 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       }
       return {
         statusCode: 200,
-        payload: { ok: true, giftCode: mapGiftCodeRow(updated as GiftCodeDbRow) },
+        payload: {
+          ok: true,
+          giftCode: mapGiftCodeRow(updated as unknown as GiftCodeDbRow, updatedMeta),
+        },
       };
     }
 
     if (action === 'gift_code_toggle') {
-      if (!targetId) {
-        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      if (!targetId || targetId.startsWith(GIFT_CODE_META_PREFIX)) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
       }
       const nextActive = typeof body.isActive === 'boolean' ? body.isActive : null;
       if (nextActive === null) {
         return { statusCode: 400, payload: { ok: false, error: 'Missing isActive boolean.' } };
       }
+      const lookupBefore = await selectGiftCodeByIdWithMeta(targetId);
+      if (lookupBefore.error) {
+        console.error('[handleAdminAction:gift_code_toggle] lookup error:', lookupBefore.error);
+        return { statusCode: 500, payload: { ok: false, error: 'Failed to update gift code status.' } };
+      }
+      if (!lookupBefore.row || isInternalSplitMetaRow(lookupBefore.row)) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
+      }
+
       const { data: updated, error: toggleErr } = await supabaseAdmin
         .from('gift_codes')
         .update({
@@ -7626,7 +7993,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         })
         .eq('id', targetId)
         .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
+          lookupBefore.hasSplitColumns ? GIFT_CODE_SELECT_WITH_SPLIT : GIFT_CODE_SELECT_BASE,
         )
         .maybeSingle();
       if (toggleErr) {
@@ -7638,13 +8005,16 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       }
       return {
         statusCode: 200,
-        payload: { ok: true, giftCode: mapGiftCodeRow(updated as GiftCodeDbRow) },
+        payload: {
+          ok: true,
+          giftCode: mapGiftCodeRow(updated as unknown as GiftCodeDbRow, lookupBefore.meta),
+        },
       };
     }
 
     if (action === 'gift_code_delete') {
-      if (!targetId) {
-        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      if (!targetId || targetId.startsWith(GIFT_CODE_META_PREFIX)) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
       }
       const { data: existingRow, error: lookupErr } = await supabaseAdmin
         .from('gift_codes')
@@ -7655,7 +8025,7 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         console.error('[handleAdminAction:gift_code_delete] lookup error:', lookupErr.message);
         return { statusCode: 500, payload: { ok: false, error: 'Failed to check gift code.' } };
       }
-      if (!existingRow) {
+      if (!existingRow || isInternalSplitMetaRow(existingRow)) {
         return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
       }
       if ((Number(existingRow.used_count) || 0) > 0) {
@@ -7676,6 +8046,15 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         console.error('[handleAdminAction:gift_code_delete] delete error:', delErr.message);
         return { statusCode: 500, payload: { ok: false, error: 'Failed to delete gift code.' } };
       }
+      // Clean up companion metadata row if present
+      await supabaseAdmin
+        .from('gift_codes')
+        .delete()
+        .eq('id', `${GIFT_CODE_META_PREFIX}${targetId}`)
+        .then(
+          () => undefined,
+          () => undefined,
+        );
       return {
         statusCode: 200,
         payload: { ok: true, deletedId: targetId },
@@ -7683,19 +8062,31 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
     }
 
     if (action === 'gift_code_redemptions') {
-      if (!targetId) {
-        return { statusCode: 400, payload: { ok: false, error: 'Missing gift code ID.' } };
+      if (!targetId || targetId.startsWith(GIFT_CODE_META_PREFIX)) {
+        return { statusCode: 404, payload: { ok: false, error: 'Gift code not found.' } };
       }
-      const { data, error } = await supabaseAdmin
+      let redRes = await supabaseAdmin
         .from('gift_code_redemptions')
         .select(
-          'id, gift_code_id, code, user_id, user_name, user_phone, user_email, amount_mmk, previous_wallet, new_wallet, created_at',
+          'id, gift_code_id, code, user_id, user_name, user_phone, user_email, amount_mmk, previous_wallet, new_wallet, slice_index, created_at',
         )
         .eq('gift_code_id', targetId)
         .order('created_at', { ascending: false })
         .limit(200);
-      if (error) {
-        if (isGiftCodesTablesMissing(error.message)) {
+
+      if (redRes.error && isGiftCodesSplitSchemaMissing(redRes.error.message)) {
+        redRes = (await supabaseAdmin
+          .from('gift_code_redemptions')
+          .select(
+            'id, gift_code_id, code, user_id, user_name, user_phone, user_email, amount_mmk, previous_wallet, new_wallet, created_at',
+          )
+          .eq('gift_code_id', targetId)
+          .order('created_at', { ascending: false })
+          .limit(200)) as unknown as typeof redRes;
+      }
+
+      if (redRes.error) {
+        if (isGiftCodesTablesMissing(redRes.error.message)) {
           return {
             statusCode: 503,
             payload: {
@@ -7706,10 +8097,10 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
             },
           };
         }
-        console.error('[handleAdminAction:gift_code_redemptions] db error:', error.message);
+        console.error('[handleAdminAction:gift_code_redemptions] db error:', redRes.error.message);
         return { statusCode: 500, payload: { ok: false, error: 'Failed to load redemption logs.' } };
       }
-      const redemptions = ((data || []) as GiftCodeRedemptionDbRow[]).map(
+      const redemptions = ((redRes.data || []) as GiftCodeRedemptionDbRow[]).map(
         mapGiftCodeRedemptionRow,
       );
       return {
@@ -11751,10 +12142,20 @@ export async function handleGameRoundSettle(
   };
 }
 
+const GIFT_CODE_META_PREFIX = 'gcsplit_';
+const GIFT_CODE_INTERNAL_CODE_PREFIX = 'SYS-';
+
+const GIFT_CODE_SELECT_BASE =
+  'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at';
+const GIFT_CODE_SELECT_WITH_SPLIT = `${GIFT_CODE_SELECT_BASE}, code_type, total_pool_mmk, paid_out_mmk`;
+
 interface GiftCodeDbRow {
   id: string;
   code: string;
+  code_type?: string | null;
   amount_mmk: number;
+  total_pool_mmk?: number | null;
+  paid_out_mmk?: number | null;
   max_uses: number;
   used_count: number;
   per_user_limit: number;
@@ -11776,7 +12177,100 @@ interface GiftCodeRedemptionDbRow {
   amount_mmk: number;
   previous_wallet: number;
   new_wallet: number;
+  slice_index?: number | null;
   created_at: string;
+}
+
+interface RandomSplitMetaClaim {
+  userId: string;
+  redemptionId: string;
+  amountMmk: number;
+  claimedAt: string;
+}
+
+interface RandomSplitMetaPayload {
+  _kind: 'random_split_meta';
+  v: 1;
+  parentId: string;
+  totalPoolMmk: number;
+  paidOutMmk: number;
+  slices: number[];
+  claims: Record<string, RandomSplitMetaClaim>;
+}
+
+function isInternalSplitMetaRow(row: { id?: string | null; code?: string | null }): boolean {
+  const idStr = String(row.id || '');
+  const codeStr = normalizeGiftCode(row.code);
+  return idStr.startsWith(GIFT_CODE_META_PREFIX) || codeStr.startsWith(GIFT_CODE_INTERNAL_CODE_PREFIX);
+}
+
+function parseRandomSplitMeta(rawNote: string | null | undefined): RandomSplitMetaPayload | null {
+  if (typeof rawNote !== 'string' || !rawNote.trim().startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawNote) as Record<string, unknown>;
+    if (!parsed || parsed._kind !== 'random_split_meta' || !Array.isArray(parsed.slices)) {
+      return null;
+    }
+    const slices = parsed.slices.map((s) => Math.max(0, Math.round(Number(s) || 0)));
+    const totalPoolMmk = Math.max(0, Math.round(Number(parsed.totalPoolMmk) || 0));
+    const claims: Record<string, RandomSplitMetaClaim> = {};
+    let computedPaid = 0;
+    if (parsed.claims && typeof parsed.claims === 'object' && !Array.isArray(parsed.claims)) {
+      for (const [k, v] of Object.entries(parsed.claims as Record<string, unknown>)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const obj = v as Record<string, unknown>;
+          const amt = Math.max(0, Math.round(Number(obj.amountMmk) || 0));
+          claims[k] = {
+            userId: String(obj.userId || ''),
+            redemptionId: String(obj.redemptionId || ''),
+            amountMmk: amt,
+            claimedAt: String(obj.claimedAt || ''),
+          };
+          computedPaid += amt;
+        }
+      }
+    }
+    const paidOutMmk = Math.max(computedPaid, Math.round(Number(parsed.paidOutMmk) || 0));
+    return {
+      _kind: 'random_split_meta',
+      v: 1,
+      parentId: String(parsed.parentId || ''),
+      totalPoolMmk,
+      paidOutMmk,
+      slices,
+      claims,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function makeInternalMetaCode(parentId: string): string {
+  const hash = crypto.createHash('sha256').update(parentId).digest('hex').slice(0, 20).toUpperCase();
+  return `${GIFT_CODE_INTERNAL_CODE_PREFIX}${hash}`;
+}
+
+async function insertRandomSplitMetaRow(params: {
+  parentId: string;
+  totalPoolMmk: number;
+  meta: RandomSplitMetaPayload;
+  nowIso: string;
+}): Promise<{ ok: boolean }> {
+  const metaId = `${GIFT_CODE_META_PREFIX}${params.parentId}`;
+  const { error } = await supabaseAdmin.from('gift_codes').insert({
+    id: metaId,
+    code: makeInternalMetaCode(params.parentId),
+    amount_mmk: params.totalPoolMmk,
+    max_uses: 1,
+    used_count: 0,
+    per_user_limit: 1,
+    expires_at: '1970-01-01T00:00:00.000Z',
+    note: JSON.stringify(params.meta),
+    is_active: false,
+    created_at: params.nowIso,
+    updated_at: params.nowIso,
+  });
+  return { ok: !error };
 }
 
 function isGiftCodesTablesMissing(msg: string | undefined): boolean {
@@ -11789,14 +12283,190 @@ function isGiftCodesTablesMissing(msg: string | undefined): boolean {
   );
 }
 
-function mapGiftCodeRow(row: GiftCodeDbRow): GiftCodeRecord {
+function isGiftCodesSplitSchemaMissing(msg: string | undefined): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    (lower.includes('code_type') ||
+      lower.includes('total_pool_mmk') ||
+      lower.includes('paid_out_mmk') ||
+      lower.includes('gift_code_slices') ||
+      lower.includes('slice_index')) &&
+    (lower.includes('does not exist') ||
+      lower.includes('could not find') ||
+      lower.includes('schema cache') ||
+      lower.includes('column'))
+  );
+}
+
+async function selectGiftCodesRows(params: {
+  limit: number;
+  orderDesc: boolean;
+}): Promise<{
+  rows: GiftCodeDbRow[];
+  metaByParentId: Map<string, RandomSplitMetaPayload>;
+  hasSplitColumns: boolean;
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  let hasSplitColumns = true;
+  let res = await supabaseAdmin
+    .from('gift_codes')
+    .select(GIFT_CODE_SELECT_WITH_SPLIT)
+    .order('created_at', { ascending: !params.orderDesc })
+    .limit(params.limit);
+
+  if (res.error && isGiftCodesSplitSchemaMissing(res.error.message)) {
+    hasSplitColumns = false;
+    res = (await supabaseAdmin
+      .from('gift_codes')
+      .select(GIFT_CODE_SELECT_BASE)
+      .order('created_at', { ascending: !params.orderDesc })
+      .limit(params.limit)) as unknown as typeof res;
+  }
+
+  if (res.error) {
+    if (isGiftCodesTablesMissing(res.error.message)) {
+      return {
+        rows: [],
+        metaByParentId: new Map(),
+        hasSplitColumns: false,
+        schemaNeedsMigration: true,
+      };
+    }
+    return {
+      rows: [],
+      metaByParentId: new Map(),
+      hasSplitColumns,
+      error: res.error.message,
+    };
+  }
+
+  const allRows = (res.data || []) as GiftCodeDbRow[];
+  const metaByParentId = new Map<string, RandomSplitMetaPayload>();
+  for (const row of allRows) {
+    if (row.id.startsWith(GIFT_CODE_META_PREFIX)) {
+      const parsed = parseRandomSplitMeta(row.note);
+      if (parsed) {
+        const parentId = parsed.parentId || row.id.slice(GIFT_CODE_META_PREFIX.length);
+        metaByParentId.set(parentId, parsed);
+      }
+    }
+  }
+
+  // Ensure any gcsplit_* rows beyond the top limit are also loaded if needed
+  const missingMetaParents = allRows
+    .filter((r) => !isInternalSplitMetaRow(r) && !metaByParentId.has(r.id) && r.code_type !== 'fixed')
+    .map((r) => `${GIFT_CODE_META_PREFIX}${r.id}`);
+  if (missingMetaParents.length > 0 && missingMetaParents.length <= 200) {
+    const extraMetaRes = await supabaseAdmin
+      .from('gift_codes')
+      .select('id, note')
+      .in('id', missingMetaParents);
+    if (!extraMetaRes.error && Array.isArray(extraMetaRes.data)) {
+      for (const mRow of extraMetaRes.data) {
+        const parsed = parseRandomSplitMeta((mRow as { note?: string | null }).note);
+        if (parsed) {
+          const parentId =
+            parsed.parentId || String((mRow as { id: string }).id).slice(GIFT_CODE_META_PREFIX.length);
+          metaByParentId.set(parentId, parsed);
+        }
+      }
+    }
+  }
+
+  return { rows: allRows, metaByParentId, hasSplitColumns };
+}
+
+async function selectGiftCodeByIdWithMeta(id: string): Promise<{
+  row: GiftCodeDbRow | null;
+  meta: RandomSplitMetaPayload | null;
+  hasSplitColumns: boolean;
+  schemaNeedsMigration?: boolean;
+  error?: string;
+}> {
+  let hasSplitColumns = true;
+  let res = await supabaseAdmin
+    .from('gift_codes')
+    .select(GIFT_CODE_SELECT_WITH_SPLIT)
+    .eq('id', id)
+    .maybeSingle();
+
+  if (res.error && isGiftCodesSplitSchemaMissing(res.error.message)) {
+    hasSplitColumns = false;
+    res = (await supabaseAdmin
+      .from('gift_codes')
+      .select(GIFT_CODE_SELECT_BASE)
+      .eq('id', id)
+      .maybeSingle()) as unknown as typeof res;
+  }
+
+  if (res.error) {
+    if (isGiftCodesTablesMissing(res.error.message)) {
+      return { row: null, meta: null, hasSplitColumns: false, schemaNeedsMigration: true };
+    }
+    return { row: null, meta: null, hasSplitColumns, error: res.error.message };
+  }
+
+  const row = (res.data as GiftCodeDbRow | null) || null;
+  if (!row) {
+    return { row: null, meta: null, hasSplitColumns };
+  }
+
+  let meta: RandomSplitMetaPayload | null = null;
+  const metaRes = await supabaseAdmin
+    .from('gift_codes')
+    .select('note')
+    .eq('id', `${GIFT_CODE_META_PREFIX}${row.id}`)
+    .maybeSingle();
+  if (!metaRes.error && metaRes.data) {
+    meta = parseRandomSplitMeta((metaRes.data as { note?: string | null }).note);
+  }
+
+  return { row, meta, hasSplitColumns };
+}
+
+function mapGiftCodeRow(
+  row: GiftCodeDbRow,
+  meta?: RandomSplitMetaPayload | null,
+): GiftCodeRecord {
+  const codeType: GiftCodeType =
+    row.code_type === 'random_split' || Boolean(meta) ? 'random_split' : 'fixed';
+  const maxUses = Math.max(0, Math.floor(Number(row.max_uses) || 0));
+  const usedCount = Math.max(0, Math.floor(Number(row.used_count) || 0));
+
+  let amountMmk = Math.max(0, Math.round(Number(row.amount_mmk) || 0));
+  let totalPoolMmk = amountMmk * maxUses;
+  let paidOutMmk = Math.max(
+    0,
+    Math.round(Number(row.paid_out_mmk ?? amountMmk * usedCount) || 0),
+  );
+
+  if (codeType === 'random_split') {
+    totalPoolMmk = meta
+      ? meta.totalPoolMmk
+      : Math.max(0, Math.round(Number(row.total_pool_mmk ?? row.amount_mmk) || 0));
+    amountMmk = totalPoolMmk;
+    paidOutMmk = meta
+      ? meta.paidOutMmk
+      : Math.max(0, Math.round(Number(row.paid_out_mmk) || 0));
+  }
+
+  const remainingPoolMmk = Math.max(0, totalPoolMmk - paidOutMmk);
+
   const base = {
     id: row.id,
     code: normalizeGiftCode(row.code),
-    amountMmk: Math.max(0, Math.round(Number(row.amount_mmk) || 0)),
-    maxUses: Math.max(0, Math.floor(Number(row.max_uses) || 0)),
-    usedCount: Math.max(0, Math.floor(Number(row.used_count) || 0)),
-    perUserLimit: Math.max(1, Math.floor(Number(row.per_user_limit) || 1)),
+    codeType,
+    amountMmk,
+    totalPoolMmk,
+    paidOutMmk,
+    remainingPoolMmk,
+    maxUses,
+    usedCount,
+    perUserLimit:
+      codeType === 'random_split'
+        ? 1
+        : Math.max(1, Math.floor(Number(row.per_user_limit) || 1)),
     expiresAt: row.expires_at || null,
     note: row.note || null,
     isActive: row.is_active !== false,
@@ -11822,6 +12492,10 @@ function mapGiftCodeRedemptionRow(row: GiftCodeRedemptionDbRow): GiftCodeRedempt
     amountMmk: Math.max(0, Math.round(Number(row.amount_mmk) || 0)),
     previousWallet: Math.max(0, Math.round(Number(row.previous_wallet) || 0)),
     newWallet: Math.max(0, Math.round(Number(row.new_wallet) || 0)),
+    sliceIndex:
+      typeof row.slice_index === 'number' && Number.isFinite(row.slice_index)
+        ? Math.floor(row.slice_index)
+        : null,
     createdAt: row.created_at,
   };
 }
@@ -11914,7 +12588,6 @@ async function ensureCustomerActivityRowForArcade(params: {
     };
   }
 
-  // Handle race/unique phone/email conflict by re-fetching existing row
   const retried = await findCustomerActivityRow({
     userId: params.userId,
     userPhone: params.userPhone,
@@ -11929,26 +12602,81 @@ async function ensureCustomerActivityRowForArcade(params: {
   return null;
 }
 
-async function releaseReservedGiftCodeSlot(codeId: string): Promise<void> {
+async function releaseReservedGiftCodeSlot(codeId: string, paidOutDelta = 0): Promise<void> {
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const { data: cur } = await supabaseAdmin
+    let curRes = await supabaseAdmin
       .from('gift_codes')
-      .select('used_count')
+      .select('used_count, paid_out_mmk')
       .eq('id', codeId)
       .maybeSingle();
-    const curCount = Math.max(0, Math.floor(Number(cur?.used_count) || 0));
+    if (curRes.error && isGiftCodesSplitSchemaMissing(curRes.error.message)) {
+      curRes = (await supabaseAdmin
+        .from('gift_codes')
+        .select('used_count')
+        .eq('id', codeId)
+        .maybeSingle()) as unknown as typeof curRes;
+    }
+    const curCount = Math.max(0, Math.floor(Number(curRes.data?.used_count) || 0));
     if (curCount <= 0) return;
+    const patch: Record<string, unknown> = {
+      used_count: curCount - 1,
+      updated_at: new Date().toISOString(),
+    };
+    if (paidOutDelta > 0 && curRes.data && 'paid_out_mmk' in curRes.data) {
+      const curPaid = Math.max(
+        0,
+        Math.round(Number((curRes.data as { paid_out_mmk?: number | null }).paid_out_mmk) || 0),
+      );
+      patch.paid_out_mmk = Math.max(0, curPaid - paidOutDelta);
+    }
     const { data: updated, error } = await supabaseAdmin
       .from('gift_codes')
-      .update({
-        used_count: curCount - 1,
-        updated_at: new Date().toISOString(),
-      })
+      .update(patch)
       .eq('id', codeId)
       .eq('used_count', curCount)
       .select('id')
       .maybeSingle();
     if (error || updated) return;
+  }
+}
+
+async function releaseRandomSplitMetaClaim(
+  parentId: string,
+  sliceIndex: number,
+  redemptionId: string,
+): Promise<void> {
+  const metaId = `${GIFT_CODE_META_PREFIX}${parentId}`;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const res = await supabaseAdmin.from('gift_codes').select('note').eq('id', metaId).maybeSingle();
+    if (res.error || !res.data || typeof res.data.note !== 'string') return;
+    const rawNote = res.data.note;
+    const parsed = parseRandomSplitMeta(rawNote);
+    if (!parsed) return;
+    const key = String(sliceIndex);
+    const existingClaim = parsed.claims[key];
+    if (!existingClaim || existingClaim.redemptionId !== redemptionId) return;
+    const nextClaims = { ...parsed.claims };
+    delete nextClaims[key];
+    let recomputedPaid = 0;
+    for (const c of Object.values(nextClaims)) {
+      recomputedPaid += c.amountMmk;
+    }
+    const nextMeta: RandomSplitMetaPayload = {
+      ...parsed,
+      paidOutMmk: recomputedPaid,
+      claims: nextClaims,
+    };
+    const upd = await supabaseAdmin
+      .from('gift_codes')
+      .update({
+        note: JSON.stringify(nextMeta),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', metaId)
+      .eq('note', rawNote)
+      .select('id')
+      .maybeSingle();
+    if (upd.data || !upd.error) return;
   }
 }
 
@@ -11999,7 +12727,6 @@ async function recordGiftCodeCreditInRecharges(params: {
     if (!secondTry.error) return;
   }
 
-  // Schema fallback if older project lacks reviewed_by / reviewed_at
   const { reviewed_by: _rb, reviewed_at: _ra, ...minimalPayload } = basePayload;
   await supabaseAdmin
     .from('recharges')
@@ -12035,6 +12762,10 @@ async function redeemGiftCodeFallbackOnServer(params: {
       internalError?: boolean;
     }
 > {
+  if (params.code.startsWith(GIFT_CODE_INTERNAL_CODE_PREFIX)) {
+    return { ok: false, errorCode: 'INVALID_CODE' };
+  }
+
   return withGiftCodeFallbackLock(`gc:${params.code}`, async () => {
     const candidateIds = Array.from(
       new Set([params.userId, ...params.candidateUserIds].filter(Boolean)),
@@ -12082,16 +12813,31 @@ async function redeemGiftCodeFallbackOnServer(params: {
       }
     }
 
-    // 2. Validate & CAS-reserve one slot on gift_codes (retry up to 4x on concurrent CAS conflict)
+    const redemptionId = `gcr-${crypto.randomUUID().replace(/-/g, '')}`;
+
+    // 2. Validate & CAS-reserve one slot (+ slice for random_split)
     let reservedRow: GiftCodeDbRow | null = null;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const codeRes = await supabaseAdmin
+    let payoutAmountMmk = 0;
+    let claimedSliceIndex: number | null = null;
+    let claimedMetaMode = false;
+    let claimedNativeSliceId: string | null = null;
+    let hasSplitCols = true;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      let codeRes = await supabaseAdmin
         .from('gift_codes')
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
+        .select(hasSplitCols ? GIFT_CODE_SELECT_WITH_SPLIT : GIFT_CODE_SELECT_BASE)
         .eq('code', params.code)
         .maybeSingle();
+
+      if (codeRes.error && hasSplitCols && isGiftCodesSplitSchemaMissing(codeRes.error.message)) {
+        hasSplitCols = false;
+        codeRes = (await supabaseAdmin
+          .from('gift_codes')
+          .select(GIFT_CODE_SELECT_BASE)
+          .eq('code', params.code)
+          .maybeSingle()) as unknown as typeof codeRes;
+      }
 
       if (codeRes.error) {
         if (isGiftCodesTablesMissing(codeRes.error.message)) {
@@ -12102,7 +12848,7 @@ async function redeemGiftCodeFallbackOnServer(params: {
       }
 
       const codeRow = codeRes.data as GiftCodeDbRow | null;
-      if (!codeRow) {
+      if (!codeRow || isInternalSplitMetaRow(codeRow)) {
         return { ok: false, errorCode: 'INVALID_CODE' };
       }
       if (!codeRow.is_active) {
@@ -12120,7 +12866,24 @@ async function redeemGiftCodeFallbackOnServer(params: {
         return { ok: false, errorCode: 'EXHAUSTED' };
       }
 
-      const perUserLimit = Math.max(1, Math.floor(Number(codeRow.per_user_limit) || 1));
+      // Check for companion random_split metadata row (pre-migration storage)
+      const metaLookup = await supabaseAdmin
+        .from('gift_codes')
+        .select('note')
+        .eq('id', `${GIFT_CODE_META_PREFIX}${codeRow.id}`)
+        .maybeSingle();
+
+      const metaRawNote =
+        !metaLookup.error && metaLookup.data && typeof metaLookup.data.note === 'string'
+          ? metaLookup.data.note
+          : null;
+      const metaObj = parseRandomSplitMeta(metaRawNote);
+      const isRandomSplit = codeRow.code_type === 'random_split' || Boolean(metaObj);
+
+      const perUserLimit = isRandomSplit
+        ? 1
+        : Math.max(1, Math.floor(Number(codeRow.per_user_limit) || 1));
+
       const countRes = await supabaseAdmin
         .from('gift_code_redemptions')
         .select('id', { count: 'exact', head: true })
@@ -12134,24 +12897,199 @@ async function redeemGiftCodeFallbackOnServer(params: {
         console.error('[gift-code:fallback] user count error:', countRes.error.message);
         return { ok: false, internalError: true };
       }
-
       if ((countRes.count ?? 0) >= perUserLimit) {
         return { ok: false, errorCode: 'ALREADY_REDEEMED' };
       }
 
-      const reserveRes = await supabaseAdmin
-        .from('gift_codes')
-        .update({
+      if (isRandomSplit && metaObj && metaRawNote) {
+        // Companion random split CAS claim
+        if (Object.values(metaObj.claims).some((c) => candidateIds.includes(c.userId))) {
+          return { ok: false, errorCode: 'ALREADY_REDEEMED' };
+        }
+        let nextIdx = -1;
+        for (let i = 0; i < metaObj.slices.length; i += 1) {
+          if (!metaObj.claims[String(i)]) {
+            nextIdx = i;
+            break;
+          }
+        }
+        if (nextIdx < 0) {
+          return { ok: false, errorCode: 'EXHAUSTED' };
+        }
+        const candidateSliceAmt = Math.max(0, Math.round(Number(metaObj.slices[nextIdx]) || 0));
+        if (
+          candidateSliceAmt <= 0 ||
+          metaObj.paidOutMmk + candidateSliceAmt > metaObj.totalPoolMmk
+        ) {
+          return { ok: false, errorCode: 'EXHAUSTED' };
+        }
+
+        const reservePatch: Record<string, unknown> = {
           used_count: curUsed + 1,
           updated_at: new Date().toISOString(),
-        })
+        };
+        if (hasSplitCols) {
+          reservePatch.paid_out_mmk =
+            Math.max(0, Math.round(Number(codeRow.paid_out_mmk) || 0)) + candidateSliceAmt;
+        }
+
+        const reserveRes = await supabaseAdmin
+          .from('gift_codes')
+          .update(reservePatch)
+          .eq('id', codeRow.id)
+          .eq('used_count', curUsed)
+          .eq('is_active', true)
+          .lt('used_count', maxUses)
+          .select(hasSplitCols ? GIFT_CODE_SELECT_WITH_SPLIT : GIFT_CODE_SELECT_BASE)
+          .maybeSingle();
+
+        if (reserveRes.error) {
+          const msg = (reserveRes.error.message || '').toLowerCase();
+          if (msg.includes('used_count') || msg.includes('check')) {
+            return { ok: false, errorCode: 'EXHAUSTED' };
+          }
+          console.error('[gift-code:fallback] reserve CAS error:', reserveRes.error.message);
+          return { ok: false, internalError: true };
+        }
+        if (!reserveRes.data) {
+          continue; // CAS contention
+        }
+
+        const updatedMeta: RandomSplitMetaPayload = {
+          ...metaObj,
+          paidOutMmk: metaObj.paidOutMmk + candidateSliceAmt,
+          claims: {
+            ...metaObj.claims,
+            [String(nextIdx)]: {
+              userId: params.userId,
+              redemptionId,
+              amountMmk: candidateSliceAmt,
+              claimedAt: new Date().toISOString(),
+            },
+          },
+        };
+        const metaCas = await supabaseAdmin
+          .from('gift_codes')
+          .update({
+            note: JSON.stringify(updatedMeta),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', `${GIFT_CODE_META_PREFIX}${codeRow.id}`)
+          .eq('note', metaRawNote)
+          .select('id')
+          .maybeSingle();
+
+        if (metaCas.error || !metaCas.data) {
+          await releaseReservedGiftCodeSlot(codeRow.id, hasSplitCols ? candidateSliceAmt : 0);
+          continue; // Meta CAS contention — retry fresh
+        }
+
+        reservedRow = reserveRes.data as unknown as GiftCodeDbRow;
+        payoutAmountMmk = candidateSliceAmt;
+        claimedSliceIndex = nextIdx;
+        claimedMetaMode = true;
+        break;
+      }
+
+      if (isRandomSplit) {
+        // Native gift_code_slices table CAS claim
+        const sliceRes = await supabaseAdmin
+          .from('gift_code_slices')
+          .select('id, slice_index, amount_mmk')
+          .eq('gift_code_id', codeRow.id)
+          .is('claimed_by_user_id', null)
+          .order('slice_index', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+
+        if (sliceRes.error) {
+          console.error('[gift-code:fallback] slice lookup error:', sliceRes.error.message);
+          return { ok: false, internalError: true };
+        }
+        if (!sliceRes.data) {
+          return { ok: false, errorCode: 'EXHAUSTED' };
+        }
+        const candidateSliceAmt = Math.max(0, Math.round(Number(sliceRes.data.amount_mmk) || 0));
+        const poolLimit = Math.max(
+          0,
+          Math.round(Number(codeRow.total_pool_mmk ?? codeRow.amount_mmk) || 0),
+        );
+        const curPaid = Math.max(0, Math.round(Number(codeRow.paid_out_mmk) || 0));
+        if (candidateSliceAmt <= 0 || curPaid + candidateSliceAmt > poolLimit) {
+          return { ok: false, errorCode: 'EXHAUSTED' };
+        }
+
+        const reserveRes = await supabaseAdmin
+          .from('gift_codes')
+          .update({
+            used_count: curUsed + 1,
+            paid_out_mmk: curPaid + candidateSliceAmt,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', codeRow.id)
+          .eq('used_count', curUsed)
+          .eq('is_active', true)
+          .lt('used_count', maxUses)
+          .select(GIFT_CODE_SELECT_WITH_SPLIT)
+          .maybeSingle();
+
+        if (reserveRes.error) {
+          const msg = (reserveRes.error.message || '').toLowerCase();
+          if (msg.includes('used_count') || msg.includes('check')) {
+            return { ok: false, errorCode: 'EXHAUSTED' };
+          }
+          console.error('[gift-code:fallback] native reserve CAS error:', reserveRes.error.message);
+          return { ok: false, internalError: true };
+        }
+        if (!reserveRes.data) continue;
+
+        const sliceClaimRes = await supabaseAdmin
+          .from('gift_code_slices')
+          .update({
+            claimed_by_user_id: params.userId,
+            redemption_id: redemptionId,
+            claimed_at: new Date().toISOString(),
+          })
+          .eq('id', sliceRes.data.id)
+          .is('claimed_by_user_id', null)
+          .select('id')
+          .maybeSingle();
+
+        if (sliceClaimRes.error || !sliceClaimRes.data) {
+          await releaseReservedGiftCodeSlot(codeRow.id, candidateSliceAmt);
+          continue;
+        }
+
+        reservedRow = reserveRes.data as unknown as GiftCodeDbRow;
+        payoutAmountMmk = candidateSliceAmt;
+        claimedSliceIndex = Number(sliceRes.data.slice_index);
+        claimedNativeSliceId = String(sliceRes.data.id);
+        break;
+      }
+
+      // Fixed-amount CAS reserve
+      const fixedAmount = Math.max(0, Math.round(Number(codeRow.amount_mmk) || 0));
+      if (fixedAmount <= 0) {
+        return { ok: false, errorCode: 'INVALID_CODE' };
+      }
+
+      const fixedPatch: Record<string, unknown> = {
+        used_count: curUsed + 1,
+        updated_at: new Date().toISOString(),
+      };
+      if (hasSplitCols) {
+        fixedPatch.paid_out_mmk =
+          Math.max(0, Math.round(Number(codeRow.paid_out_mmk) || 0)) + fixedAmount;
+      }
+
+      const reserveRes = await supabaseAdmin
+        .from('gift_codes')
+        .update(fixedPatch)
         .eq('id', codeRow.id)
         .eq('used_count', curUsed)
         .eq('is_active', true)
         .lt('used_count', maxUses)
-        .select(
-          'id, code, amount_mmk, max_uses, used_count, per_user_limit, expires_at, note, is_active, created_at, updated_at',
-        )
+        .select(hasSplitCols ? GIFT_CODE_SELECT_WITH_SPLIT : GIFT_CODE_SELECT_BASE)
         .maybeSingle();
 
       if (reserveRes.error) {
@@ -12164,28 +13102,48 @@ async function redeemGiftCodeFallbackOnServer(params: {
       }
 
       if (reserveRes.data) {
-        reservedRow = reserveRes.data as GiftCodeDbRow;
+        reservedRow = reserveRes.data as unknown as GiftCodeDbRow;
+        payoutAmountMmk = fixedAmount;
         break;
       }
-      // CAS contention — retry with fresh read
     }
 
     if (!reservedRow) {
       return { ok: false, errorCode: 'CONFLICT' };
     }
 
-    const amountMmk = Math.max(0, Math.round(Number(reservedRow.amount_mmk) || 0));
-    if (amountMmk <= 0) {
-      await releaseReservedGiftCodeSlot(reservedRow.id);
+    const rollbackClaimAndSlot = async () => {
+      if (claimedMetaMode && claimedSliceIndex !== null) {
+        await releaseRandomSplitMetaClaim(reservedRow!.id, claimedSliceIndex, redemptionId);
+      }
+      if (claimedNativeSliceId) {
+        await supabaseAdmin
+          .from('gift_code_slices')
+          .update({
+            claimed_by_user_id: null,
+            redemption_id: null,
+            claimed_at: null,
+          })
+          .eq('id', claimedNativeSliceId)
+          .eq('redemption_id', redemptionId)
+          .then(
+            () => undefined,
+            () => undefined,
+          );
+      }
+      await releaseReservedGiftCodeSlot(reservedRow!.id, hasSplitCols ? payoutAmountMmk : 0);
+    };
+
+    if (payoutAmountMmk <= 0) {
+      await rollbackClaimAndSlot();
       return { ok: false, errorCode: 'INVALID_CODE' };
     }
 
-    const redemptionId = `gcr-${crypto.randomUUID().replace(/-/g, '')}`;
     const provisionalPrevWallet = Math.max(0, Math.round(params.initialWalletBalance));
-    const provisionalNewWallet = provisionalPrevWallet + amountMmk;
+    const provisionalNewWallet = provisionalPrevWallet + payoutAmountMmk;
 
     // 3. Record redemption BEFORE wallet credit (one-time claim & idempotency guard)
-    const insertRes = await supabaseAdmin.from('gift_code_redemptions').insert({
+    const baseRedemptionPayload = {
       id: redemptionId,
       gift_code_id: reservedRow.id,
       code: reservedRow.code,
@@ -12193,14 +13151,27 @@ async function redeemGiftCodeFallbackOnServer(params: {
       user_name: params.userName || null,
       user_phone: params.userPhone || null,
       user_email: params.userEmail || null,
-      amount_mmk: amountMmk,
+      amount_mmk: payoutAmountMmk,
       previous_wallet: provisionalPrevWallet,
       new_wallet: provisionalNewWallet,
       request_id: params.requestId,
+    };
+
+    let insertRes = await supabaseAdmin.from('gift_code_redemptions').insert({
+      ...baseRedemptionPayload,
+      ...(claimedSliceIndex !== null ? { slice_index: claimedSliceIndex } : {}),
     });
 
+    if (
+      insertRes.error &&
+      claimedSliceIndex !== null &&
+      isGiftCodesSplitSchemaMissing(insertRes.error.message)
+    ) {
+      insertRes = await supabaseAdmin.from('gift_code_redemptions').insert(baseRedemptionPayload);
+    }
+
     if (insertRes.error) {
-      await releaseReservedGiftCodeSlot(reservedRow.id);
+      await rollbackClaimAndSlot();
       const errCode = String((insertRes.error as { code?: string }).code || '');
       if (errCode === '23505' && params.requestId) {
         const dupRes = await supabaseAdmin
@@ -12231,10 +13202,14 @@ async function redeemGiftCodeFallbackOnServer(params: {
       .eq('gift_code_id', reservedRow.id)
       .in('user_id', candidateIds);
 
-    const perUserLimit = Math.max(1, Math.floor(Number(reservedRow.per_user_limit) || 1));
+    const perUserLimit =
+      claimedMetaMode || reservedRow.code_type === 'random_split'
+        ? 1
+        : Math.max(1, Math.floor(Number(reservedRow.per_user_limit) || 1));
+
     if (!postCountRes.error && (postCountRes.count ?? 0) > perUserLimit) {
       await supabaseAdmin.from('gift_code_redemptions').delete().eq('id', redemptionId);
-      await releaseReservedGiftCodeSlot(reservedRow.id);
+      await rollbackClaimAndSlot();
       return { ok: false, errorCode: 'ALREADY_REDEEMED' };
     }
 
@@ -12244,13 +13219,13 @@ async function redeemGiftCodeFallbackOnServer(params: {
       userPhone: params.userPhone || null,
       userEmail: params.userEmail || null,
       userName: params.userName || null,
-      deltaMmk: amountMmk,
+      deltaMmk: payoutAmountMmk,
     });
 
     if (!creditRes.ok) {
       console.error('[gift-code:fallback] wallet credit failed:', creditRes.error);
       await supabaseAdmin.from('gift_code_redemptions').delete().eq('id', redemptionId);
-      await releaseReservedGiftCodeSlot(reservedRow.id);
+      await rollbackClaimAndSlot();
       return { ok: false, internalError: true };
     }
 
@@ -12281,7 +13256,7 @@ async function redeemGiftCodeFallbackOnServer(params: {
       userName: params.userName,
       userPhone: params.userPhone || null,
       userEmail: params.userEmail || null,
-      amountMmk,
+      amountMmk: payoutAmountMmk,
     }).catch(() => {});
 
     return {
@@ -12289,7 +13264,7 @@ async function redeemGiftCodeFallbackOnServer(params: {
       duplicate: false,
       redemptionId,
       code: reservedRow.code,
-      amountMmk,
+      amountMmk: payoutAmountMmk,
       walletBalance: actualNewWallet,
     };
   });
@@ -12339,6 +13314,15 @@ async function handleRedeemGiftCode(
     };
   }
 
+  if (codeCheck.code.startsWith(GIFT_CODE_INTERNAL_CODE_PREFIX)) {
+    recordGiftCodeFailedAttempt(auth.resolvedUserId);
+    const mapped = mapGiftCodeErrorCode('INVALID_CODE');
+    return {
+      statusCode: mapped.statusCode,
+      payload: { ok: false, errorCode: 'INVALID_CODE', error: mapped.message },
+    };
+  }
+
   const rawRequestId = normalizeTextField(body.requestId, 96);
   const requestId =
     rawRequestId && /^[A-Za-z0-9_-]{8,96}$/.test(rawRequestId) ? rawRequestId : null;
@@ -12360,6 +13344,56 @@ async function handleRedeemGiftCode(
   }
   const userName = auth.resolvedName || auth.resolvedPhone || auth.resolvedEmail || null;
 
+  // Pre-flight type check: NEVER call legacy fixed-only SQL RPC on a pre-migration random_split code
+  let useServerFallbackDirectly = false;
+  let preflightHasSplitCol = true;
+  let preflightCodeRes = await supabaseAdmin
+    .from('gift_codes')
+    .select('id, code_type')
+    .eq('code', codeCheck.code)
+    .maybeSingle();
+  if (preflightCodeRes.error && isGiftCodesSplitSchemaMissing(preflightCodeRes.error.message)) {
+    preflightHasSplitCol = false;
+    preflightCodeRes = (await supabaseAdmin
+      .from('gift_codes')
+      .select('id')
+      .eq('code', codeCheck.code)
+      .maybeSingle()) as unknown as typeof preflightCodeRes;
+  }
+
+  if (preflightCodeRes.error) {
+    if (isGiftCodesTablesMissing(preflightCodeRes.error.message)) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          schemaNeedsMigration: true,
+          error: 'Gift Code စနစ်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။ ခဏအကြာမှ ပြန်လည်ကြိုးစားပါ။',
+        },
+      };
+    }
+  } else if (preflightCodeRes.data) {
+    const pRow = preflightCodeRes.data as { id: string; code_type?: string | null };
+    if (pRow.id.startsWith(GIFT_CODE_META_PREFIX)) {
+      recordGiftCodeFailedAttempt(auth.resolvedUserId);
+      const mapped = mapGiftCodeErrorCode('INVALID_CODE');
+      return {
+        statusCode: mapped.statusCode,
+        payload: { ok: false, errorCode: 'INVALID_CODE', error: mapped.message },
+      };
+    }
+    const metaCheck = await supabaseAdmin
+      .from('gift_codes')
+      .select('id')
+      .eq('id', `${GIFT_CODE_META_PREFIX}${pRow.id}`)
+      .maybeSingle();
+    const hasCompanionMeta = !metaCheck.error && Boolean(metaCheck.data);
+    // Route directly to server-side atomic fallback whenever companion meta exists OR split schema isn't present for random_split
+    if (hasCompanionMeta || (pRow.code_type === 'random_split' && !preflightHasSplitCol)) {
+      useServerFallbackDirectly = true;
+    }
+  }
+
   let finalOutcome:
     | {
         ok: true;
@@ -12376,33 +13410,7 @@ async function handleRedeemGiftCode(
         internalError?: boolean;
       };
 
-  const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('redeem_gift_code_atomic', {
-    p_code: codeCheck.code,
-    p_user_id: targetUserId,
-    p_user_name: userName,
-    p_user_phone: auth.resolvedPhone || null,
-    p_user_email: auth.resolvedEmail || null,
-    p_request_id: requestId,
-  });
-
-  if (rpcErr) {
-    if (isGiftCodesTablesMissing(rpcErr.message)) {
-      return {
-        statusCode: 503,
-        payload: {
-          ok: false,
-          schemaNeedsMigration: true,
-          error: 'Gift Code စနစ်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။ ခဏအကြာမှ ပြန်လည်ကြိုးစားပါ။',
-        },
-      };
-    }
-
-    // Fallback handles legacy RPC referencing missing wallet_history OR missing RPC function on live DB
-    console.warn(
-      '[gift-code] redeem_gift_code_atomic RPC error; using server fallback:',
-      rpcErr.code,
-      rpcErr.message,
-    );
+  if (useServerFallbackDirectly) {
     finalOutcome = await redeemGiftCodeFallbackOnServer({
       code: codeCheck.code,
       userId: targetUserId,
@@ -12414,22 +13422,63 @@ async function handleRedeemGiftCode(
       initialWalletBalance: currentWallet,
     });
   } else {
-    const result = (rpcRes && typeof rpcRes === 'object' ? rpcRes : {}) as Record<string, unknown>;
-    if (!result.ok) {
-      finalOutcome = {
-        ok: false,
-        errorCode: typeof result.error_code === 'string' ? result.error_code : '',
-      };
+    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('redeem_gift_code_atomic', {
+      p_code: codeCheck.code,
+      p_user_id: targetUserId,
+      p_user_name: userName,
+      p_user_phone: auth.resolvedPhone || null,
+      p_user_email: auth.resolvedEmail || null,
+      p_request_id: requestId,
+    });
+
+    if (rpcErr) {
+      if (isGiftCodesTablesMissing(rpcErr.message)) {
+        return {
+          statusCode: 503,
+          payload: {
+            ok: false,
+            schemaNeedsMigration: true,
+            error: 'Gift Code စနစ်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။ ခဏအကြာမှ ပြန်လည်ကြိုးစားပါ။',
+          },
+        };
+      }
+
+      console.warn(
+        '[gift-code] redeem_gift_code_atomic RPC error; using server fallback:',
+        rpcErr.code,
+        rpcErr.message,
+      );
+      finalOutcome = await redeemGiftCodeFallbackOnServer({
+        code: codeCheck.code,
+        userId: targetUserId,
+        candidateUserIds: auth.candidateUserIds,
+        userName,
+        userPhone: auth.resolvedPhone,
+        userEmail: auth.resolvedEmail,
+        requestId,
+        initialWalletBalance: currentWallet,
+      });
     } else {
-      finalOutcome = {
-        ok: true,
-        duplicate: Boolean(result.duplicate),
-        redemptionId:
-          typeof result.redemption_id === 'string' ? result.redemption_id : undefined,
-        code: typeof result.code === 'string' ? result.code : codeCheck.code,
-        amountMmk: Math.max(0, Math.round(Number(result.amount_mmk) || 0)),
-        walletBalance: Math.max(0, Math.round(Number(result.wallet_balance) || 0)),
-      };
+      const result = (rpcRes && typeof rpcRes === 'object' ? rpcRes : {}) as Record<
+        string,
+        unknown
+      >;
+      if (!result.ok) {
+        finalOutcome = {
+          ok: false,
+          errorCode: typeof result.error_code === 'string' ? result.error_code : '',
+        };
+      } else {
+        finalOutcome = {
+          ok: true,
+          duplicate: Boolean(result.duplicate),
+          redemptionId:
+            typeof result.redemption_id === 'string' ? result.redemption_id : undefined,
+          code: typeof result.code === 'string' ? result.code : codeCheck.code,
+          amountMmk: Math.max(0, Math.round(Number(result.amount_mmk) || 0)),
+          walletBalance: Math.max(0, Math.round(Number(result.wallet_balance) || 0)),
+        };
+      }
     }
   }
 

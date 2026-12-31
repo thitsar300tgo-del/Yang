@@ -234,11 +234,16 @@ export interface WalletHistoryRecord {
 }
 
 export type GiftCodeStatus = 'Active' | 'Disabled' | 'Expired' | 'Exhausted';
+export type GiftCodeType = 'fixed' | 'random_split';
 
 export interface GiftCodeRecord {
   id: string;
   code: string;
+  codeType: GiftCodeType;
   amountMmk: number;
+  totalPoolMmk: number;
+  paidOutMmk: number;
+  remainingPoolMmk: number;
   maxUses: number;
   usedCount: number;
   remainingUses: number;
@@ -262,12 +267,15 @@ export interface GiftCodeRedemptionRecord {
   amountMmk: number;
   previousWallet: number;
   newWallet: number;
+  sliceIndex?: number | null;
   createdAt: string;
 }
 
 export interface GiftCodeFormInput {
   code: string;
+  codeType?: GiftCodeType;
   amountMmk: number;
+  totalPoolMmk?: number;
   maxUses: number;
   perUserLimit: number;
   expiresAt?: string | null;

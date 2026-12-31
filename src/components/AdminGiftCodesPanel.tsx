@@ -24,11 +24,16 @@ import type {
   GiftCodeRecord,
   GiftCodeRedemptionRecord,
   GiftCodeStatus,
+  GiftCodeType,
 } from '../types/store';
 import {
+  GIFT_CODE_RANDOM_SPLIT_MIN_SLICE_MMK,
+  GIFT_CODE_RANDOM_SPLIT_MIN_USERS,
+  GIFT_CODE_RANDOM_SPLIT_STEP_MMK,
   formatGiftCodeDate,
   generateReadableGiftCode,
   normalizeGiftCode,
+  normalizeGiftCodeType,
   validateGiftCodeInput,
 } from '../utils/giftCodes';
 
@@ -102,6 +107,7 @@ export function AdminGiftCodesPanel({
 
   // Form state (shared for Create and Edit)
   const [editingCode, setEditingCode] = useState<GiftCodeRecord | null>(null);
+  const [codeTypeInput, setCodeTypeInput] = useState<GiftCodeType>('fixed');
   const [codeInput, setCodeInput] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [maxUsesInput, setMaxUsesInput] = useState('1');
@@ -147,6 +153,7 @@ export function AdminGiftCodesPanel({
 
   const resetForm = useCallback(() => {
     setEditingCode(null);
+    setCodeTypeInput('fixed');
     setCodeInput('');
     setAmountInput('');
     setMaxUsesInput('1');
@@ -157,12 +164,33 @@ export function AdminGiftCodesPanel({
     setFormError(null);
   }, []);
 
+  const handleSelectCodeType = (nextType: GiftCodeType) => {
+    if (editingCode) return;
+    setCodeTypeInput(nextType);
+    setFormError(null);
+    if (nextType === 'random_split') {
+      const curUsers = Math.floor(Number(maxUsesInput) || 0);
+      if (curUsers < GIFT_CODE_RANDOM_SPLIT_MIN_USERS) {
+        setMaxUsesInput('5');
+      }
+      setPerUserLimitInput('1');
+    } else {
+      if (maxUsesInput === '5' && !amountInput) {
+        setMaxUsesInput('1');
+      }
+    }
+  };
+
   const handleStartEdit = (item: GiftCodeRecord) => {
+    const resolvedType = normalizeGiftCodeType(item.codeType);
     setEditingCode(item);
+    setCodeTypeInput(resolvedType);
     setCodeInput(item.code);
-    setAmountInput(String(item.amountMmk));
+    setAmountInput(
+      String(resolvedType === 'random_split' ? item.totalPoolMmk : item.amountMmk),
+    );
     setMaxUsesInput(String(item.maxUses));
-    setPerUserLimitInput(String(item.perUserLimit));
+    setPerUserLimitInput(resolvedType === 'random_split' ? '1' : String(item.perUserLimit));
     setExpiresAtInput(toDatetimeLocalValue(item.expiresAt));
     setNoteInput(item.note || '');
     setIsActiveInput(item.isActive);
@@ -191,11 +219,17 @@ export function AdminGiftCodesPanel({
       parsedExpiry = expiryDate.toISOString();
     }
 
+    const activeCodeType = editingCode
+      ? normalizeGiftCodeType(editingCode.codeType)
+      : codeTypeInput;
+
     const validated = validateGiftCodeInput({
       code: editingCode ? editingCode.code : codeInput,
+      codeType: activeCodeType,
       amountMmk: amountInput,
+      totalPoolMmk: activeCodeType === 'random_split' ? amountInput : undefined,
       maxUses: maxUsesInput,
-      perUserLimit: perUserLimitInput,
+      perUserLimit: activeCodeType === 'random_split' ? 1 : perUserLimitInput,
       expiresAt: parsedExpiry,
       note: noteInput,
       isActive: isActiveInput,
@@ -213,7 +247,10 @@ export function AdminGiftCodesPanel({
     try {
       if (editingCode) {
         const res = await onUpdateCode(editingCode.id, {
+          codeType: activeCodeType,
           amountMmk: validated.value.amountMmk,
+          totalPoolMmk:
+            activeCodeType === 'random_split' ? validated.value.totalPoolMmk : undefined,
           maxUses: validated.value.maxUses,
           perUserLimit: validated.value.perUserLimit,
           expiresAt: validated.value.expiresAt,
@@ -232,7 +269,10 @@ export function AdminGiftCodesPanel({
       } else {
         const res = await onCreateCode({
           code: validated.value.code!,
+          codeType: activeCodeType,
           amountMmk: validated.value.amountMmk,
+          totalPoolMmk:
+            activeCodeType === 'random_split' ? validated.value.totalPoolMmk : undefined,
           maxUses: validated.value.maxUses,
           perUserLimit: validated.value.perUserLimit,
           expiresAt: validated.value.expiresAt,
@@ -343,9 +383,22 @@ export function AdminGiftCodesPanel({
       (c) =>
         c.code.toLowerCase().includes(q) ||
         (c.note || '').toLowerCase().includes(q) ||
-        c.status.toLowerCase().includes(q),
+        c.status.toLowerCase().includes(q) ||
+        (c.codeType === 'random_split' ? 'random split' : 'fixed').includes(q),
     );
   }, [codes, searchQuery]);
+
+  const isRandomSplitForm = codeTypeInput === 'random_split';
+  const parsedFormUsers = Math.max(
+    GIFT_CODE_RANDOM_SPLIT_MIN_USERS,
+    Math.floor(Number(maxUsesInput) || 5),
+  );
+  const minRandomPoolMmk = GIFT_CODE_RANDOM_SPLIT_MIN_SLICE_MMK * parsedFormUsers;
+  const lockRandomPoolFields = Boolean(
+    editingCode &&
+      normalizeGiftCodeType(editingCode.codeType) === 'random_split' &&
+      editingCode.usedCount > 0,
+  );
 
   return (
     <div className="space-y-4">
@@ -462,6 +515,41 @@ export function AdminGiftCodesPanel({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {/* Code Type Selector */}
+          <div className="sm:col-span-2">
+            <label className="block text-[11px] font-bold text-[var(--ink-main)] mb-1">
+              Gift Code Type
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={Boolean(editingCode)}
+                onClick={() => handleSelectCodeType('fixed')}
+                className={`min-h-[40px] rounded-xl border px-3 py-2 text-left transition-all cursor-pointer disabled:cursor-not-allowed ${
+                  !isRandomSplitForm
+                    ? 'border-emerald-500/60 bg-emerald-500/12 text-emerald-800 shadow-2xs'
+                    : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--ink-muted)] hover:text-[var(--ink-main)] disabled:opacity-50'
+                }`}
+              >
+                <div className="text-[11px] font-extrabold">Fixed Amount</div>
+                <div className="text-[10px] opacity-80">Every user gets the same MMK</div>
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(editingCode)}
+                onClick={() => handleSelectCodeType('random_split')}
+                className={`min-h-[40px] rounded-xl border px-3 py-2 text-left transition-all cursor-pointer disabled:cursor-not-allowed ${
+                  isRandomSplitForm
+                    ? 'border-purple-500/60 bg-purple-500/12 text-purple-800 shadow-2xs'
+                    : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--ink-muted)] hover:text-[var(--ink-main)] disabled:opacity-50'
+                }`}
+              >
+                <div className="text-[11px] font-extrabold">Random Split Pool</div>
+                <div className="text-[10px] opacity-80">Pool split randomly among users</div>
+              </button>
+            </div>
+          </div>
+
           {/* Code */}
           <div className="sm:col-span-2">
             <label className="block text-[11px] font-bold text-[var(--ink-main)] mb-1">
@@ -473,7 +561,7 @@ export function AdminGiftCodesPanel({
                 value={codeInput}
                 disabled={Boolean(editingCode)}
                 onChange={(e) => setCodeInput(normalizeGiftCode(e.target.value))}
-                placeholder="e.g. WELCOME5000"
+                placeholder={isRandomSplitForm ? 'e.g. LUCKY1000' : 'e.g. WELCOME5000'}
                 maxLength={32}
                 className="flex-1 min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono font-bold tracking-wider uppercase text-[var(--ink-main)] disabled:opacity-60"
               />
@@ -490,27 +578,35 @@ export function AdminGiftCodesPanel({
             </div>
           </div>
 
-          {/* Amount MMK */}
+          {/* Amount MMK OR Total Pool MMK */}
           <div>
             <label className="block text-[11px] font-bold text-[var(--ink-main)] mb-1">
-              Amount (MMK) *
+              {isRandomSplitForm ? 'Total Pool Amount (MMK) *' : 'Amount (MMK) *'}
             </label>
             <input
               type="number"
-              min={1}
-              step={1}
+              min={isRandomSplitForm ? minRandomPoolMmk : 1}
+              step={isRandomSplitForm ? GIFT_CODE_RANDOM_SPLIT_STEP_MMK : 1}
+              disabled={lockRandomPoolFields}
               value={amountInput}
               onChange={(e) => setAmountInput(e.target.value)}
-              placeholder="5000"
+              placeholder={isRandomSplitForm ? '1000' : '5000'}
               required
-              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)]"
+              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)] disabled:opacity-60"
             />
+            {isRandomSplitForm && (
+              <p className="mt-1 text-[10px] text-[var(--ink-muted)]">
+                {lockRandomPoolFields
+                  ? 'Locked after first redemption.'
+                  : `Min ${minRandomPoolMmk.toLocaleString()} MMK (${GIFT_CODE_RANDOM_SPLIT_MIN_SLICE_MMK} × users) · multiples of ${GIFT_CODE_RANDOM_SPLIT_STEP_MMK} MMK`}
+              </p>
+            )}
           </div>
 
-          {/* Max total uses */}
+          {/* Max total uses OR Number of users */}
           <div>
             <label className="block text-[11px] font-bold text-[var(--ink-main)] mb-1">
-              Max Total Uses *
+              {isRandomSplitForm ? 'Number of Users (Max Redeemers) *' : 'Max Total Uses *'}
               {editingCode && (
                 <span className="ml-1 text-[10px] font-normal text-[var(--ink-muted)]">
                   (min {editingCode.usedCount})
@@ -519,13 +615,25 @@ export function AdminGiftCodesPanel({
             </label>
             <input
               type="number"
-              min={editingCode ? Math.max(1, editingCode.usedCount) : 1}
+              min={
+                isRandomSplitForm
+                  ? Math.max(GIFT_CODE_RANDOM_SPLIT_MIN_USERS, editingCode?.usedCount || 0)
+                  : editingCode
+                    ? Math.max(1, editingCode.usedCount)
+                    : 1
+              }
               step={1}
+              disabled={lockRandomPoolFields}
               value={maxUsesInput}
               onChange={(e) => setMaxUsesInput(e.target.value)}
               required
-              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)]"
+              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)] disabled:opacity-60"
             />
+            {isRandomSplitForm && (
+              <p className="mt-1 text-[10px] text-[var(--ink-muted)]">
+                Default 5 users · min {GIFT_CODE_RANDOM_SPLIT_MIN_USERS} users (pre-generated & shuffled server-side)
+              </p>
+            )}
           </div>
 
           {/* Per-user limit */}
@@ -537,10 +645,16 @@ export function AdminGiftCodesPanel({
               type="number"
               min={1}
               step={1}
-              value={perUserLimitInput}
+              disabled={isRandomSplitForm}
+              value={isRandomSplitForm ? '1' : perUserLimitInput}
               onChange={(e) => setPerUserLimitInput(e.target.value)}
-              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)]"
+              className="w-full min-h-[40px] rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 text-xs font-mono-num text-[var(--ink-main)] disabled:opacity-60"
             />
+            {isRandomSplitForm && (
+              <p className="mt-1 text-[10px] text-[var(--ink-muted)]">
+                Fixed at 1 redemption per user for random splits.
+              </p>
+            )}
           </div>
 
           {/* Expiry */}
@@ -693,25 +807,68 @@ export function AdminGiftCodesPanel({
                         >
                           {item.status}
                         </span>
+                        <span
+                          className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-extrabold ${
+                            item.codeType === 'random_split'
+                              ? 'border-purple-500/35 bg-purple-500/12 text-purple-800'
+                              : 'border-slate-400/35 bg-slate-500/10 text-slate-700'
+                          }`}
+                        >
+                          {item.codeType === 'random_split' ? 'Random Split' : 'Fixed'}
+                        </span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ink-muted)]">
-                        <span className="font-mono-num font-bold text-emerald-700">
-                          {formatMmk(item.amountMmk)}
-                        </span>
-                        <span>
-                          Uses:{' '}
-                          <strong className="font-mono-num text-[var(--ink-main)]">
-                            {item.usedCount} / {item.maxUses}
-                          </strong>{' '}
-                          ({item.remainingUses} left)
-                        </span>
-                        <span>Per-user: {item.perUserLimit}</span>
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="h-3 w-3" />
-                          {formatGiftCodeDate(item.expiresAt)}
-                        </span>
-                      </div>
+                      {item.codeType === 'random_split' ? (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ink-muted)]">
+                          <span>
+                            Pool:{' '}
+                            <strong className="font-mono-num text-purple-700">
+                              {formatMmk(item.totalPoolMmk)}
+                            </strong>
+                          </span>
+                          <span>
+                            Claimed:{' '}
+                            <strong className="font-mono-num text-[var(--ink-main)]">
+                              {item.usedCount} / {item.maxUses} users
+                            </strong>{' '}
+                            ({item.remainingUses} left)
+                          </span>
+                          <span>
+                            Paid out:{' '}
+                            <strong className="font-mono-num text-emerald-700">
+                              {formatMmk(item.paidOutMmk)}
+                            </strong>
+                          </span>
+                          <span>
+                            Remaining pool:{' '}
+                            <strong className="font-mono-num text-amber-700">
+                              {formatMmk(item.remainingPoolMmk)}
+                            </strong>
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3" />
+                            {formatGiftCodeDate(item.expiresAt)}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ink-muted)]">
+                          <span className="font-mono-num font-bold text-emerald-700">
+                            {formatMmk(item.amountMmk)}
+                          </span>
+                          <span>
+                            Uses:{' '}
+                            <strong className="font-mono-num text-[var(--ink-main)]">
+                              {item.usedCount} / {item.maxUses}
+                            </strong>{' '}
+                            ({item.remainingUses} left)
+                          </span>
+                          <span>Per-user: {item.perUserLimit}</span>
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3" />
+                            {formatGiftCodeDate(item.expiresAt)}
+                          </span>
+                        </div>
+                      )}
 
                       {item.note && (
                         <div className="text-[11px] text-[var(--ink-muted)] italic">
@@ -856,6 +1013,11 @@ export function AdminGiftCodesPanel({
                                 )}
                               </div>
                               <div className="flex items-center gap-3 shrink-0">
+                                {typeof r.sliceIndex === 'number' && (
+                                  <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-bold text-purple-700">
+                                    #{r.sliceIndex + 1}
+                                  </span>
+                                )}
                                 <span className="font-mono-num font-bold text-emerald-700">
                                   +{formatMmk(r.amountMmk)}
                                 </span>

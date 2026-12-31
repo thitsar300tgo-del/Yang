@@ -312,7 +312,7 @@ export function InviteView({
         });
         setGiftCodeInput('');
         onNotify(
-          `Gift code (${res.code || check.code}) မှ +${formatMmk(credited)} Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ!`,
+          `You received ${formatMmk(credited)}! (${res.code || check.code}) Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ။`,
           'success',
         );
       } else {
@@ -466,7 +466,7 @@ export function InviteView({
                 <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-300" />
                 <div className="space-y-0.5">
                   <div className="font-bold text-emerald-200">
-                    +{formatMmk(giftCodeSuccess.amountMmk)} Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ!
+                    You received +{formatMmk(giftCodeSuccess.amountMmk)}! (Wallet ထဲသို့ ထည့်သွင်းပြီးပါပြီ)
                   </div>
                   <div className="text-emerald-100/90 font-mono-num">
                     Code: {giftCodeSuccess.code} · Updated Wallet:{' '}
