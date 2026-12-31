@@ -1031,12 +1031,19 @@ export async function fetchCloudSnapshot(
     }
 
     let spinWheel: SpinWheelSettings | undefined;
-    if (s.spin_wheel && typeof s.spin_wheel === 'object' && !Array.isArray(s.spin_wheel)) {
+    if (
+      s.spin_wheel &&
+      typeof s.spin_wheel === 'object' &&
+      !Array.isArray(s.spin_wheel) &&
+      Object.keys(s.spin_wheel as Record<string, unknown>).length > 0
+    ) {
       spinWheel = resolveSpinWheelSettings(s.spin_wheel);
     } else if (
       rawSupportObj &&
       rawSupportObj.spinWheelFallback &&
-      typeof rawSupportObj.spinWheelFallback === 'object'
+      typeof rawSupportObj.spinWheelFallback === 'object' &&
+      !Array.isArray(rawSupportObj.spinWheelFallback) &&
+      Object.keys(rawSupportObj.spinWheelFallback as Record<string, unknown>).length > 0
     ) {
       spinWheel = resolveSpinWheelSettings(rawSupportObj.spinWheelFallback);
     }
@@ -3837,18 +3844,22 @@ export async function resetAllCloudVipClaims(): Promise<void> {
 export interface PlaySpinWheelResponse {
   ok: boolean;
   segment?: SpinWheelSegment;
+  segmentIndex?: number;
   bonusAmountMmk?: number;
   walletBalance?: number | null;
   spinsUsedToday?: number;
   dailyLimitPerUser?: number;
   todayApprovedDepositMmk?: number;
   earnedSpinsToday?: number | null;
+  adminBonusSpinsToday?: number;
   remainingSpinsToday?: number | null;
+  maxSpinsPerDay?: number;
   error?: string;
 }
 
 export async function playCloudSpinWheel(params: {
   user: UserAccount;
+  requestId?: string;
 }): Promise<PlaySpinWheelResponse> {
   if (!isSupabaseConfigured || !supabase) {
     return { ok: false, error: 'Supabase is not configured' };
@@ -3869,10 +3880,16 @@ export async function playCloudSpinWheel(params: {
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
+  const requestId =
+    params.requestId && /^[A-Za-z0-9_-]{8,96}$/.test(params.requestId)
+      ? params.requestId
+      : `lspin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
   const res = await fetch('/api/customer/history?action=spin-wheel-play', {
     method: 'POST',
     headers,
     body: JSON.stringify({
+      requestId,
       userId: params.user.userId,
       userName: params.user.name,
       userPhone: params.user.phone,
@@ -4458,6 +4475,19 @@ export async function saveCustomerReferralCodeToCloud(params: {
   }
 }
 
+export interface ServerLuckySpinStatus {
+  todayKey: string;
+  todayApprovedDepositMmk: number;
+  spinsUsedToday: number;
+  adminBonusSpinsToday: number;
+  rechargeEarnedSpinsToday: number;
+  earnedSpinsToday: number | null;
+  remainingSpinsToday: number | null;
+  maxSpinsPerDay: number;
+  canSpin: boolean;
+  blockReason: string | null;
+}
+
 export interface ServerGamesStatusResponse {
   ok: boolean;
   walletBalance?: number;
@@ -4466,6 +4496,8 @@ export interface ServerGamesStatusResponse {
   recentSessions?: GameSessionSummary[];
   recentSpins?: HubSpinHistoryRecord[];
   spinSegments?: HubSpinSegment[];
+  spinWheelSettings?: SpinWheelSettings;
+  luckySpin?: ServerLuckySpinStatus;
   schemaNeedsMigration?: boolean;
   error?: string;
 }
@@ -4509,6 +4541,14 @@ export async function fetchGamesStatusFromServer(): Promise<ServerGamesStatusRes
       recentSessions: Array.isArray(data.recentSessions) ? data.recentSessions : [],
       recentSpins: Array.isArray(data.recentSpins) ? data.recentSpins : [],
       spinSegments: Array.isArray(data.spinSegments) ? data.spinSegments : undefined,
+      spinWheelSettings:
+        data.spinWheelSettings && typeof data.spinWheelSettings === 'object'
+          ? resolveSpinWheelSettings(data.spinWheelSettings)
+          : undefined,
+      luckySpin:
+        data.luckySpin && typeof data.luckySpin === 'object'
+          ? (data.luckySpin as ServerLuckySpinStatus)
+          : undefined,
       schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
     };
   } catch (err) {
@@ -4525,9 +4565,17 @@ export async function playHubSpinWheelOnServer(params: {
   segment?: HubSpinSegment;
   segmentIndex?: number;
   entryType?: HubSpinEntryType;
+  bonusAmountMmk?: number;
   walletBalance?: number;
   ticketBalance?: number;
   spinChanceBalance?: number;
+  spinsUsedToday?: number;
+  earnedSpinsToday?: number | null;
+  adminBonusSpinsToday?: number;
+  remainingSpinsToday?: number | null;
+  todayApprovedDepositMmk?: number;
+  maxSpinsPerDay?: number;
+  noSpinsRemaining?: boolean;
   insufficientBalance?: boolean;
   error?: string;
 }> {
@@ -4563,6 +4611,35 @@ export async function playHubSpinWheelOnServer(params: {
       typeof data.spinChanceBalance === 'number' && Number.isFinite(data.spinChanceBalance)
         ? Math.max(0, Math.floor(data.spinChanceBalance))
         : undefined;
+    const remaining =
+      typeof data.remainingSpinsToday === 'number' && Number.isFinite(data.remainingSpinsToday)
+        ? Math.max(0, Math.floor(data.remainingSpinsToday))
+        : data.remainingSpinsToday === null
+          ? null
+          : undefined;
+    const earned =
+      typeof data.earnedSpinsToday === 'number' && Number.isFinite(data.earnedSpinsToday)
+        ? Math.max(0, Math.floor(data.earnedSpinsToday))
+        : data.earnedSpinsToday === null
+          ? null
+          : undefined;
+    const used =
+      typeof data.spinsUsedToday === 'number' && Number.isFinite(data.spinsUsedToday)
+        ? Math.max(0, Math.floor(data.spinsUsedToday))
+        : undefined;
+    const adminBonus =
+      typeof data.adminBonusSpinsToday === 'number' && Number.isFinite(data.adminBonusSpinsToday)
+        ? Math.max(0, Math.floor(data.adminBonusSpinsToday))
+        : undefined;
+    const depositToday =
+      typeof data.todayApprovedDepositMmk === 'number' &&
+      Number.isFinite(data.todayApprovedDepositMmk)
+        ? Math.max(0, Math.round(data.todayApprovedDepositMmk))
+        : undefined;
+    const maxPerDay =
+      typeof data.maxSpinsPerDay === 'number' && Number.isFinite(data.maxSpinsPerDay)
+        ? Math.max(0, Math.floor(data.maxSpinsPerDay))
+        : undefined;
 
     if (!res.ok || !data.ok) {
       return {
@@ -4570,11 +4647,25 @@ export async function playHubSpinWheelOnServer(params: {
         walletBalance: wb,
         ticketBalance: tb,
         spinChanceBalance: scb,
+        spinsUsedToday: used,
+        earnedSpinsToday: earned,
+        adminBonusSpinsToday: adminBonus,
+        remainingSpinsToday: remaining,
+        todayApprovedDepositMmk: depositToday,
+        maxSpinsPerDay: maxPerDay,
+        noSpinsRemaining: Boolean(data.noSpinsRemaining),
         insufficientBalance: Boolean(data.insufficientBalance),
         error: typeof data.error === 'string' ? data.error : `Spin error (${res.status})`,
       };
     }
 
+    const validEntryTypes = new Set<string>([
+      'lucky_spin',
+      'recharge_spin',
+      'admin_spin',
+      'spin_chance',
+      'ticket',
+    ]);
     return {
       ok: true,
       duplicate: Boolean(data.duplicate),
@@ -4582,12 +4673,22 @@ export async function playHubSpinWheelOnServer(params: {
       segment: data.segment as HubSpinSegment | undefined,
       segmentIndex: typeof data.segmentIndex === 'number' ? data.segmentIndex : undefined,
       entryType:
-        data.entryType === 'spin_chance' || data.entryType === 'ticket'
+        typeof data.entryType === 'string' && validEntryTypes.has(data.entryType)
           ? (data.entryType as HubSpinEntryType)
+          : 'recharge_spin',
+      bonusAmountMmk:
+        typeof data.bonusAmountMmk === 'number' && Number.isFinite(data.bonusAmountMmk)
+          ? Math.max(0, Math.round(data.bonusAmountMmk))
           : undefined,
       walletBalance: wb,
       ticketBalance: tb,
-      spinChanceBalance: scb,
+      spinChanceBalance: remaining ?? scb,
+      spinsUsedToday: used,
+      earnedSpinsToday: earned,
+      adminBonusSpinsToday: adminBonus,
+      remainingSpinsToday: remaining,
+      todayApprovedDepositMmk: depositToday,
+      maxSpinsPerDay: maxPerDay,
     };
   } catch (err) {
     return {
@@ -5060,11 +5161,13 @@ export async function fetchAdminSpinChancesOverviewApi(
   search = '',
 ): Promise<{
   ok: boolean;
+  todayKey?: string;
   accounts?: SpinChanceAccountSummary[];
   totalAccounts?: number;
   grants?: SpinChanceGrantRecord[];
   spins?: HubSpinHistoryRecord[];
   segments?: HubSpinSegment[];
+  spinWheelSettings?: SpinWheelSettings;
   evSummary?: {
     ticketPriceMmk: number;
     maxPrizeMmk: number;
@@ -5087,11 +5190,16 @@ export async function fetchAdminSpinChancesOverviewApi(
   }
   return {
     ok: true,
+    todayKey: typeof data.todayKey === 'string' ? data.todayKey : undefined,
     accounts: Array.isArray(data.accounts) ? (data.accounts as SpinChanceAccountSummary[]) : [],
     totalAccounts: typeof data.totalAccounts === 'number' ? data.totalAccounts : undefined,
     grants: Array.isArray(data.grants) ? (data.grants as SpinChanceGrantRecord[]) : [],
     spins: Array.isArray(data.spins) ? (data.spins as HubSpinHistoryRecord[]) : [],
     segments: Array.isArray(data.segments) ? (data.segments as HubSpinSegment[]) : undefined,
+    spinWheelSettings:
+      data.spinWheelSettings && typeof data.spinWheelSettings === 'object'
+        ? resolveSpinWheelSettings(data.spinWheelSettings)
+        : undefined,
     evSummary: data.evSummary as
       | {
           ticketPriceMmk: number;
@@ -5144,6 +5252,47 @@ export async function adjustAdminSpinChanceApi(
     balanceAfter: typeof data.balanceAfter === 'number' ? data.balanceAfter : undefined,
     delta: typeof data.delta === 'number' ? data.delta : params.delta,
     grant: data.grant as SpinChanceGrantRecord | undefined,
+  };
+}
+
+export async function resetAdminUserSpinsTodayApi(
+  adminPin: string,
+  targetUserId: string,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'lucky_spin_user_reset',
+    targetUserId,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    message: typeof data.message === 'string' ? data.message : 'Reset completed.',
+  };
+}
+
+export async function resetAdminAllSpinsTodayApi(
+  adminPin: string,
+): Promise<{ ok: boolean; resetAt?: string; message?: string; error?: string }> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'lucky_spin_reset_all_today',
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    resetAt: typeof data.resetAt === 'string' ? data.resetAt : undefined,
+    message: typeof data.message === 'string' ? data.message : 'All today spins reset.',
   };
 }
 

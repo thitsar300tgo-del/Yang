@@ -107,6 +107,7 @@ export interface SpinDepositRule {
 }
 
 export interface SpinWheelSettings {
+  schemaVersion?: number;
   enabled: boolean;
   title: string;
   subtitle: string;
@@ -341,7 +342,12 @@ export type TicketPackId = 'single' | 'pack5' | 'pack10';
 export type GameRewardTier = 'none' | 'bronze' | 'silver' | 'gold';
 
 export type HubSpinPrizeType = 'none' | 'wallet' | 'ticket' | 'spin_chance';
-export type HubSpinEntryType = 'spin_chance' | 'ticket';
+export type HubSpinEntryType =
+  | 'lucky_spin'
+  | 'recharge_spin'
+  | 'admin_spin'
+  | 'spin_chance'
+  | 'ticket';
 
 export interface HubSpinSegment {
   id: string;
@@ -352,7 +358,7 @@ export interface HubSpinSegment {
   rewardMmk: number;
   ticketsAwarded: number;
   chancesAwarded: number;
-  weight: number; // Out of 1000 basis points (e.g. 15 = 1.5%)
+  weight: number; // Relative weight or percentage
   color: string;
   accentColor: string;
 }
@@ -405,6 +411,12 @@ export interface SpinChanceAccountSummary {
   spinChanceBalance: number;
   ticketBalance: number;
   lastLoginAt?: string | null;
+  todayApprovedDepositMmk?: number;
+  earnedSpinsToday?: number;
+  spinsUsedToday?: number;
+  adminBonusSpinsToday?: number;
+  remainingSpinsToday?: number;
+  maxSpinsPerDay?: number;
 }
 
 export interface TicketPackConfig {

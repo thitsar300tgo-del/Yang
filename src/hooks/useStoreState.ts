@@ -40,6 +40,9 @@ import {
   fetchGiftCodeRedemptionsAdminApi,
   fetchAdminSpinChancesOverviewApi,
   adjustAdminSpinChanceApi,
+  resetAdminUserSpinsTodayApi,
+  resetAdminAllSpinsTodayApi,
+  type ServerLuckySpinStatus,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
@@ -619,6 +622,8 @@ export function useStoreState() {
   const [gameSessions, setGameSessions] = useState<GameSessionSummary[]>([]);
   const [hubSpinHistory, setHubSpinHistory] = useState<HubSpinHistoryRecord[]>([]);
   const [hubSpinSegments, setHubSpinSegments] = useState<HubSpinSegment[] | undefined>(undefined);
+  const [serverLuckySpinStatus, setServerLuckySpinStatus] =
+    useState<ServerLuckySpinStatus | null>(null);
   const [isLoadingGames, setIsLoadingGames] = useState(false);
   const [gamesSchemaNeedsMigration, setGamesSchemaNeedsMigration] = useState(false);
 
@@ -2239,7 +2244,19 @@ export function useStoreState() {
           patch.bgColor !== undefined
             ? { ...patch, bgColor: normalizeStoreThemeHex(patch.bgColor) }
             : patch;
-        const next = { ...prev, ...nextPatch };
+        const next: ShopSettings = { ...prev, ...nextPatch };
+        // Keep Spin Wheel enabled state aligned when edited from Games Hub panel
+        if (nextPatch.gamesHubSettings?.games?.spinWheel !== undefined) {
+          const hubSpinEnabled = nextPatch.gamesHubSettings.games.spinWheel.enabled !== false;
+          const currentSpin = resolveSpinWheelSettings(prev.spinWheel);
+          if (currentSpin.enabled !== hubSpinEnabled) {
+            next.spinWheel = resolveSpinWheelSettings({
+              ...currentSpin,
+              enabled: hubSpinEnabled,
+              guaranteedSegmentId: null,
+            });
+          }
+        }
         pushSettingsSnapshotToCloud({ shopSettings: next });
         return next;
       });
@@ -2582,6 +2599,14 @@ export function useStoreState() {
     },
     [],
   );
+
+  const resetAdminUserSpinsToday = useCallback(async (targetUserId: string) => {
+    const adminPin = adminPinRef.current;
+    if (!adminPin) {
+      return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+    }
+    return resetAdminUserSpinsTodayApi(adminPin, targetUserId);
+  }, []);
 
   const createAdminGiftCode = useCallback(
     async (
@@ -3283,6 +3308,9 @@ export function useStoreState() {
   );
 
   const spinsUsedToday = useMemo(() => {
+    if (serverLuckySpinStatus && serverLuckySpinStatus.todayKey === currentMyanmarDayKey) {
+      return Math.max(0, Math.floor(Number(serverLuckySpinStatus.spinsUsedToday) || 0));
+    }
     const uid = user?.userId || 'guest';
     if (spinUsageState.dateKey !== currentMyanmarDayKey) return 0;
     const entry = spinUsageState.counts?.[uid];
@@ -3294,10 +3322,10 @@ export function useStoreState() {
       return 0;
     }
     return Math.max(0, Math.floor(Number(entry.count) || 0));
-  }, [currentMyanmarDayKey, spinUsageState, spinWheelSettings.limitsResetAt, user?.userId]);
+  }, [currentMyanmarDayKey, serverLuckySpinStatus, spinUsageState, spinWheelSettings.limitsResetAt, user?.userId]);
 
   const todayApprovedDepositMmk = useMemo(() => {
-    return computeTodayApprovedDepositMmk({
+    const localSum = computeTodayApprovedDepositMmk({
       recharges,
       todayKey: currentMyanmarDayKey,
       matchesUser: (rec) => {
@@ -3305,7 +3333,18 @@ export function useStoreState() {
         return !isSupabaseConfigured && !rec.userId;
       },
     });
-  }, [currentMyanmarDayKey, recharges, user]);
+    if (serverLuckySpinStatus && serverLuckySpinStatus.todayKey === currentMyanmarDayKey) {
+      return Math.max(localSum, Number(serverLuckySpinStatus.todayApprovedDepositMmk) || 0);
+    }
+    return localSum;
+  }, [currentMyanmarDayKey, recharges, serverLuckySpinStatus, user]);
+
+  const adminBonusSpinsToday = useMemo(() => {
+    if (serverLuckySpinStatus && serverLuckySpinStatus.todayKey === currentMyanmarDayKey) {
+      return Math.max(0, Math.floor(Number(serverLuckySpinStatus.adminBonusSpinsToday) || 0));
+    }
+    return 0;
+  }, [currentMyanmarDayKey, serverLuckySpinStatus]);
 
   const spinEligibility = useMemo(
     () =>
@@ -3313,16 +3352,35 @@ export function useStoreState() {
         settings: spinWheelSettings,
         todayApprovedDepositMmk,
         spinsUsedToday,
+        adminBonusSpinsToday,
       }),
-    [spinWheelSettings, todayApprovedDepositMmk, spinsUsedToday],
+    [spinWheelSettings, todayApprovedDepositMmk, spinsUsedToday, adminBonusSpinsToday],
   );
 
   const updateSpinWheelSettings = useCallback(
     (patch: Partial<SpinWheelSettings>) => {
       setShopSettings((prev) => {
         const current = resolveSpinWheelSettings(prev.spinWheel);
-        const merged = resolveSpinWheelSettings({ ...current, ...patch });
-        const next = { ...prev, spinWheel: merged };
+        const merged = resolveSpinWheelSettings({
+          ...current,
+          ...patch,
+          guaranteedSegmentId: null,
+        });
+        const currentGames = sanitizeGamesHubSettings(prev.gamesHubSettings);
+        const nextGames =
+          patch.enabled !== undefined
+            ? {
+                ...currentGames,
+                games: {
+                  ...currentGames.games,
+                  spinWheel: {
+                    ...currentGames.games.spinWheel,
+                    enabled: merged.enabled,
+                  },
+                },
+              }
+            : currentGames;
+        const next = { ...prev, spinWheel: merged, gamesHubSettings: nextGames };
         pushSettingsSnapshotToCloud({ shopSettings: next });
         return next;
       });
@@ -3332,11 +3390,28 @@ export function useStoreState() {
 
   const resetSpinDailyLimits = useCallback(() => {
     const nowIso = new Date().toISOString();
+    const todayKey = getMyanmarDateKey();
     setSpinUsageState({
-      dateKey: getMyanmarDateKey(),
+      dateKey: todayKey,
       counts: {},
     });
+    setServerLuckySpinStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            spinsUsedToday: 0,
+            remainingSpinsToday:
+              prev.earnedSpinsToday !== null ? prev.earnedSpinsToday : null,
+            canSpin: true,
+            blockReason: null,
+          }
+        : prev,
+    );
     updateSpinWheelSettings({ limitsResetAt: nowIso });
+    const adminPin = adminPinRef.current;
+    if (adminPin && isSupabaseConfigured) {
+      void resetAdminAllSpinsTodayApi(adminPin).catch(() => {});
+    }
   }, [updateSpinWheelSettings]);
 
   const playSpinWheel = useCallback(async (): Promise<{
@@ -3495,6 +3570,7 @@ export function useStoreState() {
     if (!isSupabaseConfigured || !latestRef.current.user) {
       setTicketBalance(0);
       setSpinChanceBalance(0);
+      setServerLuckySpinStatus(null);
       setGameSessions([]);
       setHubSpinHistory([]);
       return;
@@ -3511,6 +3587,15 @@ export function useStoreState() {
         }
         if (typeof res.spinChanceBalance === 'number') {
           setSpinChanceBalance(res.spinChanceBalance);
+        }
+        if (res.luckySpin) {
+          setServerLuckySpinStatus(res.luckySpin);
+        }
+        if (res.spinWheelSettings) {
+          setShopSettings((prev) => ({
+            ...prev,
+            spinWheel: resolveSpinWheelSettings(res.spinWheelSettings),
+          }));
         }
         if (Array.isArray(res.recentSessions)) {
           setGameSessions(res.recentSessions);
@@ -3535,7 +3620,7 @@ export function useStoreState() {
     const requestId =
       requestIdArg && /^[A-Za-z0-9_-]{8,96}$/.test(requestIdArg)
         ? requestIdArg
-        : `spw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        : `lspin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     const res = await playHubSpinWheelOnServer({ requestId });
     if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
       setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
@@ -3543,8 +3628,56 @@ export function useStoreState() {
     if (typeof res.ticketBalance === 'number' && Number.isFinite(res.ticketBalance)) {
       setTicketBalance(Math.max(0, Math.floor(res.ticketBalance)));
     }
-    if (typeof res.spinChanceBalance === 'number' && Number.isFinite(res.spinChanceBalance)) {
-      setSpinChanceBalance(Math.max(0, Math.floor(res.spinChanceBalance)));
+    if (typeof res.remainingSpinsToday === 'number' || typeof res.spinsUsedToday === 'number') {
+      const todayKey = getMyanmarDateKey();
+      const nowIso = new Date().toISOString();
+      const uid = latestRef.current.user?.userId || 'guest';
+      setServerLuckySpinStatus((prev) => ({
+        todayKey,
+        todayApprovedDepositMmk:
+          typeof res.todayApprovedDepositMmk === 'number'
+            ? res.todayApprovedDepositMmk
+            : prev?.todayApprovedDepositMmk ?? 0,
+        spinsUsedToday:
+          typeof res.spinsUsedToday === 'number'
+            ? res.spinsUsedToday
+            : prev?.spinsUsedToday ?? 0,
+        adminBonusSpinsToday:
+          typeof res.adminBonusSpinsToday === 'number'
+            ? res.adminBonusSpinsToday
+            : prev?.adminBonusSpinsToday ?? 0,
+        rechargeEarnedSpinsToday:
+          typeof res.earnedSpinsToday === 'number' && typeof res.adminBonusSpinsToday === 'number'
+            ? Math.max(0, res.earnedSpinsToday - res.adminBonusSpinsToday)
+            : prev?.rechargeEarnedSpinsToday ?? 0,
+        earnedSpinsToday:
+          res.earnedSpinsToday !== undefined ? res.earnedSpinsToday : prev?.earnedSpinsToday ?? 0,
+        remainingSpinsToday:
+          res.remainingSpinsToday !== undefined
+            ? res.remainingSpinsToday
+            : prev?.remainingSpinsToday ?? 0,
+        maxSpinsPerDay:
+          typeof res.maxSpinsPerDay === 'number' ? res.maxSpinsPerDay : prev?.maxSpinsPerDay ?? 5,
+        canSpin:
+          res.remainingSpinsToday === null
+            ? true
+            : typeof res.remainingSpinsToday === 'number'
+              ? res.remainingSpinsToday > 0
+              : prev?.canSpin ?? false,
+        blockReason: res.ok ? null : res.error || null,
+      }));
+      if (typeof res.spinsUsedToday === 'number') {
+        setSpinUsageState((prev) => ({
+          dateKey: todayKey,
+          counts: {
+            ...(prev.dateKey === todayKey ? prev.counts : {}),
+            [uid]: { count: res.spinsUsedToday!, lastAt: nowIso },
+          },
+        }));
+      }
+      if (typeof res.remainingSpinsToday === 'number') {
+        setSpinChanceBalance(Math.max(0, Math.floor(res.remainingSpinsToday)));
+      }
     }
     if (res.ok && res.spin) {
       const spinRec = res.spin;
@@ -4698,6 +4831,7 @@ export function useStoreState() {
     completeGameSession,
     fetchAdminSpinChancesOverview,
     adjustAdminSpinChance,
+    resetAdminUserSpinsToday,
     verifyAdminPin,
     updateAdminPin,
     updateGame,

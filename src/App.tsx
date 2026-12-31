@@ -369,7 +369,9 @@ export default function App() {
             promoSlides={safePromoSlides}
             shopSettings={store.shopSettings}
             unreadCount={store.unreadCount}
-            spinChanceBalance={store.spinChanceBalance}
+            spinChanceBalance={
+              store.spinEligibility?.remainingSpinsToday ?? store.spinChanceBalance
+            }
             ticketBalance={store.ticketBalance}
             isLoggedIn={Boolean(store.user)}
             onSelectGame={handleSelectGame}
@@ -451,10 +453,14 @@ export default function App() {
           {activeTab === 'games' && (
             <GamesHubView
               settings={store.shopSettings.gamesHubSettings}
+              spinWheelSettings={store.spinWheelSettings}
+              spinEligibility={store.spinEligibility}
               user={store.user}
               walletBalance={store.walletBalance}
               ticketBalance={store.ticketBalance}
-              spinChanceBalance={store.spinChanceBalance}
+              spinChanceBalance={
+                store.spinEligibility?.remainingSpinsToday ?? store.spinChanceBalance
+              }
               recentSessions={store.gameSessions}
               recentSpins={store.hubSpinHistory}
               spinSegments={store.hubSpinSegments || []}
@@ -627,6 +633,7 @@ export default function App() {
             onFetchGiftCodeRedemptions={store.fetchAdminGiftCodeRedemptions}
             onFetchSpinChancesOverview={store.fetchAdminSpinChancesOverview}
             onAdjustSpinChance={store.adjustAdminSpinChance}
+            onResetUserSpinsToday={store.resetAdminUserSpinsToday}
             onUpdateAdminPin={store.updateAdminPin}
             onUpdateGame={store.updateGame}
             onAddGameSlot={store.addGameSlot}

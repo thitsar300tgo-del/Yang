@@ -41,6 +41,7 @@ interface AdminGamesHubPanelProps {
   onSaveSettings: (next: GamesHubSettings) => void;
   onFetchSpinChancesOverview?: (search?: string) => Promise<{
     ok: boolean;
+    todayKey?: string;
     accounts?: SpinChanceAccountSummary[];
     totalAccounts?: number;
     grants?: SpinChanceGrantRecord[];
@@ -67,6 +68,12 @@ interface AdminGamesHubPanelProps {
     grant?: SpinChanceGrantRecord;
     error?: string;
   }>;
+  onResetUserSpinsToday?: (targetUserId: string) => Promise<{
+    ok: boolean;
+    message?: string;
+    error?: string;
+  }>;
+  onOpenLuckySpinTab?: () => void;
   onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
@@ -88,6 +95,8 @@ export function AdminGamesHubPanel({
   onSaveSettings,
   onFetchSpinChancesOverview,
   onAdjustSpinChance,
+  onResetUserSpinsToday,
+  onOpenLuckySpinTab,
   onNotify,
 }: AdminGamesHubPanelProps) {
   const [draft, setDraft] = useState<GamesHubSettings>(() =>
@@ -95,9 +104,12 @@ export function AdminGamesHubPanel({
   );
   const [isDirty, setIsDirty] = useState(false);
 
-  // Spin Chances Grant / Revoke & Audit state
+  // Lucky Spin Daily Controls & Audit state
   const [searchInput, setSearchInput] = useState('');
+  const [todayKey, setTodayKey] = useState('');
   const [isLoadingOverview, setIsLoadingOverview] = useState(false);
+  const [isResettingUser, setIsResettingUser] = useState(false);
+  const [confirmResetUserId, setConfirmResetUserId] = useState<string | null>(null);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<SpinChanceAccountSummary[]>([]);
   const [totalAccounts, setTotalAccounts] = useState(0);
@@ -148,6 +160,7 @@ export function AdminGamesHubPanel({
           return;
         }
         const nextAccounts = Array.isArray(res.accounts) ? res.accounts : [];
+        if (res.todayKey) setTodayKey(res.todayKey);
         setAccounts(nextAccounts);
         setTotalAccounts(
           typeof res.totalAccounts === 'number' ? res.totalAccounts : nextAccounts.length,
@@ -212,7 +225,7 @@ export function AdminGamesHubPanel({
 
   const selectedAccount = accounts.find((a) => a.userId === selectedUserId) || null;
   const parsedQty = Math.floor(Number(amountInput));
-  const isValidQty = Number.isFinite(parsedQty) && parsedQty >= 1 && parsedQty <= 1000;
+  const isValidQty = Number.isFinite(parsedQty) && parsedQty >= 1 && parsedQty <= 100;
   const signedDelta = isValidQty ? (adjustMode === 'grant' ? parsedQty : -parsedQty) : 0;
 
   const handleOpenConfirm = () => {
@@ -224,15 +237,19 @@ export function AdminGamesHubPanel({
     if (!isValidQty) {
       setAdjustFeedback({
         tone: 'error',
-        text: 'Enter a whole number between 1 and 1000.',
+        text: 'Enter a whole number between 1 and 100.',
       });
       return;
     }
-    const projected = selectedAccount.spinChanceBalance + signedDelta;
+    const currentBonus =
+      typeof selectedAccount.adminBonusSpinsToday === 'number'
+        ? selectedAccount.adminBonusSpinsToday
+        : selectedAccount.spinChanceBalance;
+    const projected = currentBonus + signedDelta;
     if (projected < 0) {
       setAdjustFeedback({
         tone: 'error',
-        text: `Cannot revoke ${parsedQty}: account only has ${selectedAccount.spinChanceBalance} spin chance(s).`,
+        text: `Cannot revoke ${parsedQty}: account only has ${currentBonus} bonus spin(s) today.`,
       });
       return;
     }
@@ -276,24 +293,57 @@ export function AdminGamesHubPanel({
       }
 
       const verb = pendingConfirm.delta > 0 ? 'Granted' : 'Revoked';
-      const msg = `${verb} ${Math.abs(pendingConfirm.delta)} Spin Chance(s) for ${
+      const msg = `${verb} ${Math.abs(pendingConfirm.delta)} bonus spin(s) today for ${
         pendingConfirm.target.name ||
         pendingConfirm.target.phone ||
         pendingConfirm.target.email ||
         pendingConfirm.target.userId
-      }. New balance: ${res.targetAccount?.spinChanceBalance ?? pendingConfirm.afterBalance}.`;
+      }. Bonus today: ${res.targetAccount?.adminBonusSpinsToday ?? pendingConfirm.afterBalance}.`;
       setAdjustFeedback({ tone: 'success', text: msg });
       onNotify(msg, 'success');
       setPendingConfirm(null);
       setReasonInput('');
       void loadSpinOverview(searchInput.trim());
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Spin Chance adjustment failed.';
+      const msg = err instanceof Error ? err.message : 'Bonus spin adjustment failed.';
       setAdjustFeedback({ tone: 'error', text: msg });
       onNotify(msg, 'error');
     } finally {
       adjustLockRef.current = false;
       setIsSubmittingAdjust(false);
+    }
+  };
+
+  const handleResetSelectedUserToday = async () => {
+    if (!selectedAccount || !onResetUserSpinsToday || isResettingUser) return;
+    setIsResettingUser(true);
+    setAdjustFeedback(null);
+    try {
+      const res = await onResetUserSpinsToday(selectedAccount.userId);
+      if (!res.ok) {
+        const msg = res.error || 'Could not reset user spins today.';
+        setAdjustFeedback({ tone: 'error', text: msg });
+        onNotify(msg, 'error');
+        return;
+      }
+      const msg =
+        res.message ||
+        `Reset today's used spins for ${
+          selectedAccount.name ||
+          selectedAccount.phone ||
+          selectedAccount.email ||
+          selectedAccount.userId
+        }.`;
+      setAdjustFeedback({ tone: 'success', text: msg });
+      onNotify(msg, 'success');
+      setConfirmResetUserId(null);
+      void loadSpinOverview(searchInput.trim());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reset user spins.';
+      setAdjustFeedback({ tone: 'error', text: msg });
+      onNotify(msg, 'error');
+    } finally {
+      setIsResettingUser(false);
     }
   };
 
@@ -336,27 +386,39 @@ export function AdminGamesHubPanel({
         </div>
       </div>
 
-      {/* SPIN WHEEL CHANCES GRANT / REVOKE & AUDIT TOOL */}
+      {/* LUCKY SPIN DAILY USER CONTROLS & AUDIT TOOL */}
       <div className="bg-[var(--bg-surface)] border-2 border-[var(--theme-accent-bg)] rounded-2xl p-3.5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-sm font-black text-[var(--ink-main)] flex items-center gap-1.5">
               <Sparkles className="w-4 h-4 text-[var(--theme-accent-text)] shrink-0" />
-              <span>Spin Wheel Chances — Grant, Revoke &amp; Audit</span>
+              <span>Lucky Spin Daily Controls — Grant, Reset &amp; Audit</span>
             </div>
             <p className="text-[11px] text-[var(--ink-muted)]">
-              Search a customer account by name, email, phone, or User ID to grant or revoke Spin Chances (1–1,000).
+              Grant/revoke today&apos;s bonus spins (1–100) or reset a user&apos;s used spins for today{todayKey ? ` (${todayKey} MMT)` : ''}.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadSpinOverview(searchInput.trim())}
-            disabled={isLoadingOverview}
-            className="min-h-[34px] px-3 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-[11px] font-bold text-[var(--ink-main)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingOverview ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenLuckySpinTab && (
+              <button
+                type="button"
+                onClick={onOpenLuckySpinTab}
+                className="min-h-[34px] px-3 rounded-lg bg-amber-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Disc3 className="w-3.5 h-3.5" />
+                Tiers &amp; Prizes
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadSpinOverview(searchInput.trim())}
+              disabled={isLoadingOverview}
+              className="min-h-[34px] px-3 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)] text-[11px] font-bold text-[var(--ink-main)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingOverview ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
         </div>
 
         {/* Search Bar */}
@@ -420,10 +482,10 @@ export function AdminGamesHubPanel({
                   <div className="flex items-center gap-2 shrink-0">
                     <div className="text-right font-mono-num">
                       <div className="text-xs font-black text-[var(--theme-accent-text)]">
-                        {acc.spinChanceBalance} chances
+                        {acc.remainingSpinsToday ?? acc.spinChanceBalance} left today
                       </div>
                       <div className="text-[10px] text-[var(--ink-muted)]">
-                        {acc.ticketBalance} tkt · {formatMmk(acc.walletBalance)}
+                        Dep {formatMmk(acc.todayApprovedDepositMmk ?? 0)} · E:{acc.earnedSpinsToday ?? 0} B:{acc.adminBonusSpinsToday ?? 0} U:{acc.spinsUsedToday ?? 0}
                       </div>
                     </div>
                     <button
@@ -431,6 +493,7 @@ export function AdminGamesHubPanel({
                       onClick={() => {
                         setSelectedUserId(acc.userId);
                         setPendingConfirm(null);
+                        setConfirmResetUserId(null);
                         setAdjustFeedback(null);
                       }}
                       className={`min-h-[32px] px-3 rounded-lg text-[11px] font-extrabold cursor-pointer ${
@@ -448,7 +511,7 @@ export function AdminGamesHubPanel({
           )}
         </div>
 
-        {/* Grant / Revoke Form */}
+        {/* Grant / Revoke & Reset Today Form */}
         {selectedAccount && (
           <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-strong)] p-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -459,8 +522,41 @@ export function AdminGamesHubPanel({
                 </span>
               </div>
               <span className="font-mono-num font-black text-[var(--theme-accent-text)]">
-                Current: {selectedAccount.spinChanceBalance} spin chances
+                Remaining today: {selectedAccount.remainingSpinsToday ?? selectedAccount.spinChanceBalance}
               </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px]">
+              <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--ink-muted)]">Today Deposit</div>
+                <div className="font-mono-num font-black text-[var(--ink-main)]">
+                  {formatMmk(selectedAccount.todayApprovedDepositMmk ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--ink-muted)]">Earned</div>
+                <div className="font-mono-num font-black text-emerald-700">
+                  {selectedAccount.earnedSpinsToday ?? 0}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--ink-muted)]">Admin Bonus</div>
+                <div className="font-mono-num font-black text-amber-700">
+                  {selectedAccount.adminBonusSpinsToday ?? selectedAccount.spinChanceBalance}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--ink-muted)]">Used Today</div>
+                <div className="font-mono-num font-black text-[var(--ink-main)]">
+                  {selectedAccount.spinsUsedToday ?? 0}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-soft)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--ink-muted)]">Max / Day</div>
+                <div className="font-mono-num font-black text-[var(--ink-main)]">
+                  {selectedAccount.maxSpinsPerDay ?? 5}
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -501,14 +597,14 @@ export function AdminGamesHubPanel({
                 <input
                   type="number"
                   min={1}
-                  max={1000}
+                  max={100}
                   step={1}
                   value={amountInput}
                   onChange={(e) => {
                     setAmountInput(e.target.value);
                     setPendingConfirm(null);
                   }}
-                  aria-label="Spin chances quantity"
+                  aria-label="Bonus spins quantity"
                   className="w-full min-h-[38px] px-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] text-xs font-mono-num font-bold text-[var(--ink-main)] outline-none"
                 />
                 <div className="flex items-center gap-1 shrink-0">
@@ -542,22 +638,56 @@ export function AdminGamesHubPanel({
             </div>
 
             {!pendingConfirm ? (
-              <button
-                type="button"
-                onClick={handleOpenConfirm}
-                disabled={isSubmittingAdjust || !onAdjustSpinChance}
-                className="min-h-[40px] px-4 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                <span>
-                  Review {adjustMode === 'grant' ? `+${parsedQty || 0}` : `-${parsedQty || 0}`} Spin Chances
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOpenConfirm}
+                  disabled={isSubmittingAdjust || !onAdjustSpinChance}
+                  className="min-h-[40px] px-4 rounded-xl bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>
+                    Review {adjustMode === 'grant' ? `+${parsedQty || 0}` : `-${parsedQty || 0}`} Bonus Spins Today
+                  </span>
+                </button>
+
+                {onResetUserSpinsToday &&
+                  (confirmResetUserId === selectedAccount.userId ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleResetSelectedUserToday()}
+                        disabled={isResettingUser}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-rose-600 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        {isResettingUser && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        Confirm Reset Today
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetUserId(null)}
+                        disabled={isResettingUser}
+                        className="min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-soft)] text-xs font-bold text-[var(--ink-main)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetUserId(selectedAccount.userId)}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-[var(--bg-surface)] border border-rose-300 text-rose-700 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer hover:bg-rose-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset Today&apos;s Spins
+                    </button>
+                  ))}
+              </div>
             ) : (
               <div className="rounded-xl bg-amber-50 border border-amber-300 p-3 space-y-2.5 text-xs text-amber-950">
                 <div className="font-extrabold flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-amber-700" />
-                  <span>Confirm Spin Chance Adjustment</span>
+                  <span>Confirm Bonus Spins Adjustment (Today)</span>
                 </div>
                 <div className="text-[11px] space-y-0.5 font-mono-num">
                   <div>
@@ -571,7 +701,7 @@ export function AdminGamesHubPanel({
                   </div>
                   <div>
                     Change: <strong>{pendingConfirm.delta > 0 ? `+${pendingConfirm.delta}` : pendingConfirm.delta}</strong>{' '}
-                    ({pendingConfirm.target.spinChanceBalance} → {pendingConfirm.afterBalance})
+                    ({pendingConfirm.target.adminBonusSpinsToday ?? pendingConfirm.target.spinChanceBalance} → {pendingConfirm.afterBalance} bonus today)
                   </div>
                   {pendingConfirm.reason && <div>Note: {pendingConfirm.reason}</div>}
                 </div>
@@ -614,18 +744,18 @@ export function AdminGamesHubPanel({
           </div>
         )}
 
-        {/* Odds & EV Summary */}
+        {/* Lucky Spin Odds Summary */}
         <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] p-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-extrabold text-[var(--ink-main)] inline-flex items-center gap-1.5">
               <Disc3 className="w-4 h-4 text-[var(--theme-accent-text)]" />
-              Spin Wheel Server Odds &amp; Payout Economics
+              Lucky Spin Server Odds (6 Prizes)
             </span>
             <span className="text-[11px] font-mono-num text-[var(--ink-muted)]">
-              Ticket {evSummary.ticketPriceMmk} MMK · Direct EV {evSummary.directCashEvMmk} MMK · Effective RTP {evSummary.effectiveCashRtpMmk} MMK
+              Max Prize {formatMmk(evSummary.maxPrizeMmk)} · Recharge 10k=1, 30k=3, 50k=5 (Max 5/day)
             </span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
             {spinSegments.map((seg) => (
               <div
                 key={seg.id}
@@ -697,8 +827,16 @@ export function AdminGamesHubPanel({
                         {sp.userId} · {sp.segmentLabel}
                       </div>
                       <div className="text-[10px] text-[var(--ink-muted)]">
-                        {sp.entryType === 'spin_chance' ? 'Spin Chance' : 'Ticket'} ·{' '}
-                        {formatShortDate(sp.createdAt)}
+                        {sp.entryType === 'recharge_spin'
+                          ? 'Recharge Spin'
+                          : sp.entryType === 'admin_spin'
+                            ? 'Admin Bonus'
+                            : sp.entryType === 'lucky_spin'
+                              ? 'Lucky Spin'
+                              : sp.entryType === 'spin_chance'
+                                ? 'Spin Chance'
+                                : 'Ticket'}{' '}
+                        · {formatShortDate(sp.createdAt)}
                       </div>
                     </div>
                     <span className="font-mono-num font-black shrink-0 text-[var(--ink-main)]">
@@ -722,7 +860,7 @@ export function AdminGamesHubPanel({
       <div className="bg-[var(--bg-surface)] border border-[var(--border-soft)] rounded-2xl p-3.5 space-y-2.5">
         <div className="text-xs font-extrabold text-[var(--ink-main)] flex items-center gap-1.5">
           <Ticket className="w-4 h-4 text-amber-600" />
-          <span>Server-Enforced Pricing &amp; Reward Rules</span>
+          <span>Arcade Games Pricing &amp; Reward Rules (4 Ticket Games)</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
           {GAME_TICKET_PACKS.map((p) => (
@@ -788,7 +926,7 @@ export function AdminGamesHubPanel({
                 </div>
                 <div className="text-[11px] text-[var(--ink-muted)] font-mono-num">
                   {isSpinWheel
-                    ? `Entry: Spin Chance first or 1 Ticket (${TICKET_PRICE_MMK} MMK) · Prizes: 0–${MAX_GAME_REWARD_MMK.toLocaleString()} MMK, +1 Ticket, +1 Spin Chance`
+                    ? 'Lucky Spin · Recharge Tiers: 10k=1, 30k=3, 50k=5 (Max 5/day, MMT reset) · Prizes: 100 / 500 / 1,000 / 5,000 / 10,000 / 50,000 MMK'
                     : `Bronze ${g.tierThresholds.bronze.toLocaleString()}+ (${GAME_REWARD_AMOUNTS.bronze.toLocaleString()}) · Silver ${g.tierThresholds.silver.toLocaleString()}+ (${GAME_REWARD_AMOUNTS.silver.toLocaleString()}) · Gold ${g.tierThresholds.gold.toLocaleString()}+ (${GAME_REWARD_AMOUNTS.gold.toLocaleString()} MMK)`}
                 </div>
               </div>

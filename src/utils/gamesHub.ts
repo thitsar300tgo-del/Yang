@@ -100,16 +100,16 @@ export function isValidTicketPackId(value: unknown): value is TicketPackId {
 export const DEFAULT_MINI_GAME_CONFIGS: Record<ActiveMiniGameId, MiniGameConfig> = {
   spinWheel: {
     id: 'spinWheel',
-    name: 'Spin Wheel',
+    name: 'Lucky Spin Wheel',
     myanmarName: 'ကံစမ်းမဲ လှည့်စက်',
-    subtitle: 'Featured · Win up to 1,000 MMK, Tickets & Bonus Spins',
+    subtitle: 'Featured · Win up to 50,000 MMK',
     howToPlay:
-      'Uses 1 Spin Chance first if available, or 1 Game Ticket (350 MMK). Server picks weighted prizes up to 1,000 MMK wallet credit, +1 Ticket, or +1 Spin Chance.',
+      'Earn spins from approved wallet recharges: 10,000 MMK = 1 spin, 30,000 MMK = 3 spins, 50,000 MMK = 5 spins (Max 5/day, resets 12:00 AM MMT). Prizes: 100 – 50,000 MMK.',
     durationSec: 0,
     enabled: true,
-    ticketCost: 1,
+    ticketCost: 0,
     tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
-    maxPossibleScore: 1000,
+    maxPossibleScore: 50000,
     minDurationMs: 0,
     accentHex: '#7c3aed',
   },
@@ -234,8 +234,8 @@ export function sanitizeGamesHubSettings(raw?: unknown): GamesHubSettings {
     games[id] = {
       ...base,
       enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : base.enabled,
-      // Keep pricing, ticket cost, and universal reward tiers strictly locked
-      ticketCost: 1,
+      // Spin Wheel uses recharge-earned daily spins (0 tickets); 4 arcade games cost 1 ticket (350 MMK)
+      ticketCost: id === 'spinWheel' ? 0 : 1,
       tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
       maxPossibleScore: base.maxPossibleScore,
       minDurationMs: base.minDurationMs,

@@ -11,7 +11,12 @@ import {
 } from 'lucide-react';
 import type { GameItem, NavTab, PromoSlide, ShopSettings } from '../types/store';
 import { resolveMainBannerSettings } from '../utils/newsAndBanner';
-import { MAX_GAME_REWARD_MMK, TICKET_PRICE_MMK, sanitizeGamesHubSettings } from '../utils/gamesHub';
+import { sanitizeGamesHubSettings } from '../utils/gamesHub';
+import {
+  LUCKY_SPIN_MAX_PRIZE_MMK,
+  getActiveSpinDepositRules,
+  resolveSpinWheelSettings,
+} from '../utils/spinWheel';
 import { detectBannerSeason } from '../utils/seasonalOverlay';
 import { GameArtwork } from './GameArtwork';
 import { SeasonalBannerOverlay } from './SeasonalBannerOverlay';
@@ -68,8 +73,31 @@ export function HomeView({
     () => sanitizeGamesHubSettings(shopSettings?.gamesHubSettings),
     [shopSettings?.gamesHubSettings],
   );
+  const spinWheelSettings = useMemo(
+    () => resolveSpinWheelSettings(shopSettings?.spinWheel),
+    [shopSettings?.spinWheel],
+  );
+  const spinRules = useMemo(
+    () => getActiveSpinDepositRules(spinWheelSettings),
+    [spinWheelSettings],
+  );
+  const spinMaxPrizeMmk = useMemo(() => {
+    const activeMax = spinWheelSettings.segments
+      .filter((s) => s.enabled !== false)
+      .reduce((max, s) => Math.max(max, Math.round(Number(s.bonusAmountMmk) || 0)), 0);
+    return activeMax > 0 ? activeMax : LUCKY_SPIN_MAX_PRIZE_MMK;
+  }, [spinWheelSettings]);
+  const spinRulesCopy = useMemo(() => {
+    if (!spinWheelSettings.depositRulesEnabled) {
+      return `Max ${spinWheelSettings.dailyLimitPerUser || spinWheelSettings.maxSpinsPerDay || 5}/day`;
+    }
+    if (spinRules.length === 0) return `Max ${spinWheelSettings.maxSpinsPerDay || 5}/day`;
+    return `${spinRules.map((r) => `${r.minDailyDepositMmk.toLocaleString()}=${r.spinCount}`).join(' · ')} (Max ${spinWheelSettings.maxSpinsPerDay || 5}/day)`;
+  }, [spinRules, spinWheelSettings]);
   const isSpinWheelVisibleOnHome =
-    gamesHubSettings.globalEnabled && gamesHubSettings.games.spinWheel.enabled;
+    gamesHubSettings.globalEnabled &&
+    gamesHubSettings.games.spinWheel.enabled &&
+    spinWheelSettings.enabled !== false;
 
   const visibleMainCards = useMemo(
     () => (mainBanner.cards || []).filter((card) => card && card.enabled !== false),
@@ -528,25 +556,21 @@ export function HomeView({
 
               <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-1.5 text-sm md:text-base font-black text-white leading-tight truncate">
-                  <span>Spin Wheel</span>
+                  <span>Lucky Spin Wheel</span>
                   <span aria-hidden="true" className="text-purple-200/75">·</span>
                   <span className="text-amber-200 truncate">ကံစမ်းမဲ လှည့်စက်</span>
                 </div>
                 <div className="text-[11px] md:text-xs text-purple-100/90 leading-snug flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                   <span className="font-semibold text-amber-200">
-                    Win up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK
+                    Win up to {spinMaxPrizeMmk.toLocaleString()} MMK
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>
-                    Chance or 1 Ticket ({TICKET_PRICE_MMK.toLocaleString()} MMK)
-                  </span>
-                  {isLoggedIn && (spinChanceBalance > 0 || ticketBalance > 0) && (
+                  <span>{spinRulesCopy}</span>
+                  {isLoggedIn && spinChanceBalance > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num font-bold text-emerald-300">
-                        {spinChanceBalance > 0
-                          ? `${spinChanceBalance} Free Chance${spinChanceBalance > 1 ? 's' : ''}`
-                          : `${ticketBalance} Ticket${ticketBalance > 1 ? 's' : ''}`}
+                        {spinChanceBalance} Spin{spinChanceBalance > 1 ? 's' : ''} Left Today
                       </span>
                     </>
                   )}

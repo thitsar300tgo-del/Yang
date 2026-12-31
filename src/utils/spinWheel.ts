@@ -62,53 +62,55 @@ export const SPIN_WHEEL_COLOR_PALETTE: SpinWheelPaletteColor[] = [
   { hex: '#292012', name: 'Espresso' },
 ];
 
+export const LUCKY_SPIN_MAX_PRIZE_MMK = 50000;
+
 export const DEFAULT_SPIN_WHEEL_SEGMENTS: SpinWheelSegment[] = [
   {
     id: 'spin-seg-100',
     label: '100 MMK',
     bonusAmountMmk: 100,
-    weight: 100,
-    color: '#f59e0b',
+    weight: 55,
+    color: '#7e22ce',
     enabled: true,
   },
   {
     id: 'spin-seg-500',
     label: '500 MMK',
     bonusAmountMmk: 500,
-    weight: 0,
-    color: '#ef4444',
+    weight: 25,
+    color: '#6d28d9',
     enabled: true,
   },
   {
     id: 'spin-seg-1000',
     label: '1,000 MMK',
     bonusAmountMmk: 1000,
-    weight: 0,
-    color: '#8b5cf6',
+    weight: 12,
+    color: '#4f46e5',
     enabled: true,
   },
   {
     id: 'spin-seg-5000',
     label: '5,000 MMK',
     bonusAmountMmk: 5000,
-    weight: 0,
-    color: '#0ea5e9',
+    weight: 5,
+    color: '#9333ea',
     enabled: true,
   },
   {
     id: 'spin-seg-10000',
     label: '10,000 MMK',
     bonusAmountMmk: 10000,
-    weight: 0,
-    color: '#10b981',
+    weight: 2.5,
+    color: '#a21caf',
     enabled: true,
   },
   {
     id: 'spin-seg-50000',
     label: '50,000 MMK',
     bonusAmountMmk: 50000,
-    weight: 0,
-    color: '#ec4899',
+    weight: 0.5,
+    color: '#d97706',
     enabled: true,
   },
 ];
@@ -134,10 +136,13 @@ export const DEFAULT_SPIN_DEPOSIT_RULES: SpinDepositRule[] = [
   },
 ];
 
+export const LUCKY_SPIN_SCHEMA_VERSION = 2;
+
 export const DEFAULT_SPIN_WHEEL_SETTINGS: SpinWheelSettings = {
+  schemaVersion: LUCKY_SPIN_SCHEMA_VERSION,
   enabled: true,
   title: 'Lucky Spin Wheel',
-  subtitle: 'ကံစမ်းမဲဘီးလှည့်ပြီး Wallet Bonus ရယူပါ',
+  subtitle: 'ကံစမ်းမဲဘီးလှည့်ပြီး 50,000 MMK အထိ Wallet Bonus ရယူပါ',
   dailyLimitPerUser: 0,
   depositRulesEnabled: true,
   maxSpinsPerDay: 5,
@@ -145,6 +150,15 @@ export const DEFAULT_SPIN_WHEEL_SETTINGS: SpinWheelSettings = {
   guaranteedSegmentId: null,
   segments: DEFAULT_SPIN_WHEEL_SEGMENTS,
 };
+
+export function needsLuckySpinSchemaUpgrade(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return true;
+  }
+  const obj = raw as Record<string, unknown>;
+  const ver = Number(obj.schemaVersion);
+  return !Number.isFinite(ver) || Math.floor(ver) < LUCKY_SPIN_SCHEMA_VERSION;
+}
 
 export function sanitizeHexColor(raw: unknown, fallback = '#f59e0b'): string {
   if (typeof raw !== 'string') return fallback;
@@ -255,6 +269,28 @@ export function resolveSpinWheelSettings(raw: unknown): SpinWheelSettings {
   }
 
   const obj = raw as Record<string, unknown>;
+  const limitsResetAt =
+    typeof obj.limitsResetAt === 'string' && obj.limitsResetAt.trim()
+      ? obj.limitsResetAt.trim()
+      : undefined;
+
+  // One-time migration guard: upgrade any unversioned / legacy (< v2) spin_wheel
+  // payload (e.g., old 100..3,000 MMK prizes, 100,100=10 tier, Max 10/day) to the
+  // restored Lucky Spin defaults while keeping explicit pause toggle & reset marker.
+  // Any config saved with schemaVersion >= LUCKY_SPIN_SCHEMA_VERSION preserves all
+  // subsequent admin edits untouched.
+  if (needsLuckySpinSchemaUpgrade(obj)) {
+    return {
+      ...DEFAULT_SPIN_WHEEL_SETTINGS,
+      schemaVersion: LUCKY_SPIN_SCHEMA_VERSION,
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+      depositRules: DEFAULT_SPIN_DEPOSIT_RULES.map((r) => ({ ...r })),
+      segments: DEFAULT_SPIN_WHEEL_SEGMENTS.map((s) => ({ ...s })),
+      guaranteedSegmentId: null,
+      ...(limitsResetAt ? { limitsResetAt } : {}),
+    };
+  }
+
   const segments = sanitizeSpinWheelSegments(obj.segments);
   const rawLimit = Number(obj.dailyLimitPerUser);
   const dailyLimitPerUser =
@@ -270,23 +306,8 @@ export function resolveSpinWheelSettings(raw: unknown): SpinWheelSettings {
       : DEFAULT_SPIN_WHEEL_SETTINGS.maxSpinsPerDay ?? 5;
   const depositRules = sanitizeSpinDepositRules(obj.depositRules);
 
-  const rawGuaranteed =
-    typeof obj.guaranteedSegmentId === 'string' && obj.guaranteedSegmentId.trim()
-      ? obj.guaranteedSegmentId.trim()
-      : null;
-
-  const guaranteedValid =
-    rawGuaranteed &&
-    segments.some((s) => s.id === rawGuaranteed && s.enabled !== false)
-      ? rawGuaranteed
-      : null;
-
-  const limitsResetAt =
-    typeof obj.limitsResetAt === 'string' && obj.limitsResetAt.trim()
-      ? obj.limitsResetAt.trim()
-      : undefined;
-
   return {
+    schemaVersion: LUCKY_SPIN_SCHEMA_VERSION,
     enabled: obj.enabled !== false,
     title:
       typeof obj.title === 'string' && obj.title.trim()
@@ -300,7 +321,8 @@ export function resolveSpinWheelSettings(raw: unknown): SpinWheelSettings {
     depositRulesEnabled,
     maxSpinsPerDay,
     depositRules,
-    guaranteedSegmentId: guaranteedValid,
+    // Always null: pure weighted probability only (no forced guaranteed-win override)
+    guaranteedSegmentId: null,
     limitsResetAt,
     segments,
   };
@@ -330,30 +352,14 @@ export function getActiveSpinDepositRules(settings: SpinWheelSettings): SpinDepo
 }
 
 /**
- * Selects the winning Spin Wheel segment cleanly:
- * 1. If `guaranteedSegmentId` matches an active segment -> ALWAYS returns that segment (100% deterministic).
- * 2. Otherwise performs weighted random selection among active segments with `weight > 0`.
- *    Segments with `weight === 0` have literally 0% probability and will never drop.
- * 3. If every active segment has `weight === 0`, falls back to the lowest-bonus active segment.
+ * Selects the winning Spin Wheel segment using weighted random selection
+ * among active segments with `weight > 0` (larger prizes rarer; no forced guaranteed-win).
  */
 export function selectSpinWheelWinner(
   settings: SpinWheelSettings,
   randomSource: () => number = Math.random,
 ): { segment: SpinWheelSegment; index: number; activeSegments: SpinWheelSegment[] } {
   const activeSegments = getActiveSpinSegments(settings);
-
-  if (settings.guaranteedSegmentId) {
-    const forcedIndex = activeSegments.findIndex(
-      (s) => s.id === settings.guaranteedSegmentId,
-    );
-    if (forcedIndex >= 0) {
-      return {
-        segment: activeSegments[forcedIndex],
-        index: forcedIndex,
-        activeSegments,
-      };
-    }
-  }
 
   const positiveWeights = activeSegments.map((s) =>
     Math.max(0, Number(s.weight) || 0),
@@ -482,6 +488,8 @@ export interface SpinEligibilitySummary {
   todayApprovedDepositMmk: number;
   maxSpinsPerDay: number;
   spinsUsedToday: number;
+  rechargeEarnedSpinsToday: number;
+  adminBonusSpinsToday: number;
   earnedSpinsToday: number | null;
   remainingSpinsToday: number | null;
   activeRules: SpinDepositRule[];
@@ -494,27 +502,54 @@ export interface SpinEligibilitySummary {
   blockReason: string | null;
 }
 
+export function computeEarnedSpinsFromRechargeAmount(
+  depositMmk: number,
+  settings: SpinWheelSettings,
+): {
+  earnedSpins: number;
+  matchedRule: SpinDepositRule | null;
+} {
+  const resolved = resolveSpinWheelSettings(settings);
+  const deposit = Math.max(0, Math.round(Number(depositMmk) || 0));
+  const activeRules = getActiveSpinDepositRules(resolved);
+  const maxPerDay = Math.max(0, Math.floor(Number(resolved.maxSpinsPerDay) || 0));
+
+  let matchedRule: SpinDepositRule | null = null;
+  for (const rule of activeRules) {
+    if (deposit >= rule.minDailyDepositMmk) {
+      matchedRule = rule;
+    }
+  }
+  const rawRuleSpins = matchedRule ? matchedRule.spinCount : 0;
+  const earnedSpins = maxPerDay > 0 ? Math.min(rawRuleSpins, maxPerDay) : rawRuleSpins;
+  return { earnedSpins, matchedRule };
+}
+
 export function computeSpinEligibility(params: {
   settings: SpinWheelSettings;
   todayApprovedDepositMmk: number;
   spinsUsedToday: number;
+  adminBonusSpinsToday?: number;
 }): SpinEligibilitySummary {
   const settings = resolveSpinWheelSettings(params.settings);
   const depositRulesEnabled = settings.depositRulesEnabled !== false;
   const activeRules = getActiveSpinDepositRules(settings);
   const deposit = Math.max(0, Math.round(Number(params.todayApprovedDepositMmk) || 0));
   const used = Math.max(0, Math.floor(Number(params.spinsUsedToday) || 0));
+  const adminBonus = Math.max(0, Math.floor(Number(params.adminBonusSpinsToday) || 0));
   const maxPerDay = Math.max(0, Math.floor(Number(settings.maxSpinsPerDay) || 0));
 
   if (!depositRulesEnabled) {
     const limit = Math.max(0, Math.floor(Number(settings.dailyLimitPerUser) || 0));
-    const earned = limit > 0 ? limit : null;
-    const remaining = limit > 0 ? Math.max(0, limit - used) : null;
+    const effectiveLimit = limit > 0 ? limit : maxPerDay > 0 ? maxPerDay : 0;
+    const baseSpins = effectiveLimit > 0 ? effectiveLimit : null;
+    const earned = baseSpins !== null ? baseSpins + adminBonus : null;
+    const remaining = earned !== null ? Math.max(0, earned - used) : null;
     const canSpin = settings.enabled && (remaining === null || remaining > 0);
     const blockReason = !settings.enabled
       ? 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။'
       : remaining !== null && remaining <= 0
-        ? `ယနေ့ Spin လှည့်ခွင့် (${limit} ကြိမ်) ပြည့်သွားပါပြီ။ မနက်ဖြန် ည ၁၂:၀၀ တွင် အသစ်ပြန်စပါမည်။`
+        ? `ယနေ့ Spin လှည့်ခွင့် (${earned} ကြိမ်) ပြည့်သွားပါပြီ။ မနက်ဖြန် ည ၁၂:၀၀ (MMT) တွင် အသစ်ပြန်စပါမည်။`
         : null;
 
     return {
@@ -522,6 +557,8 @@ export function computeSpinEligibility(params: {
       todayApprovedDepositMmk: deposit,
       maxSpinsPerDay: maxPerDay,
       spinsUsedToday: used,
+      rechargeEarnedSpinsToday: baseSpins ?? 0,
+      adminBonusSpinsToday: adminBonus,
       earnedSpinsToday: earned,
       remainingSpinsToday: remaining,
       activeRules,
@@ -535,17 +572,10 @@ export function computeSpinEligibility(params: {
     };
   }
 
-  let matchedRule: SpinDepositRule | null = null;
-  for (const rule of activeRules) {
-    if (deposit >= rule.minDailyDepositMmk) {
-      matchedRule = rule;
-    }
-  }
-
-  const rawRuleSpins = matchedRule ? matchedRule.spinCount : 0;
-  const cappedEarned =
-    maxPerDay > 0 ? Math.min(rawRuleSpins, maxPerDay) : rawRuleSpins;
-  const remaining = Math.max(0, cappedEarned - used);
+  const { earnedSpins: cappedRechargeEarned, matchedRule } =
+    computeEarnedSpinsFromRechargeAmount(deposit, settings);
+  const totalAvailableToday = cappedRechargeEarned + adminBonus;
+  const remaining = Math.max(0, totalAvailableToday - used);
 
   let nextRule: SpinDepositRule | null = null;
   let nextRuleEffectiveSpins = 0;
@@ -555,10 +585,10 @@ export function computeSpinEligibility(params: {
     if (rule.minDailyDepositMmk > deposit) {
       const candidateSpins =
         maxPerDay > 0 ? Math.min(rule.spinCount, maxPerDay) : rule.spinCount;
-      if (candidateSpins > cappedEarned) {
+      if (candidateSpins > cappedRechargeEarned) {
         nextRule = rule;
         nextRuleEffectiveSpins = candidateSpins;
-        additionalSpinsForNextRule = candidateSpins - cappedEarned;
+        additionalSpinsForNextRule = candidateSpins - cappedRechargeEarned;
         break;
       }
     }
@@ -571,18 +601,18 @@ export function computeSpinEligibility(params: {
   let blockReason: string | null = null;
   if (!settings.enabled) {
     blockReason = 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။';
-  } else if (activeRules.length === 0) {
+  } else if (activeRules.length === 0 && adminBonus <= 0) {
     blockReason =
       'ယနေ့အတွက် Spin Wheel Rule သတ်မှတ်ထားခြင်း မရှိသေးပါ။';
   } else if (remaining <= 0) {
-    if (cappedEarned === 0) {
+    if (totalAvailableToday === 0) {
       blockReason = nextRule
         ? `ယနေ့အတွက် လှည့်ခွင့်မရှိသေးပါ — အနည်းဆုံး ${neededMoreMmk.toLocaleString('en-US')} MMK ငွေဖြည့်သွင်းပြီး Spin ${nextRuleEffectiveSpins} ကြိမ် ရယူပါ။`
         : 'ယနေ့အတွက် လှည့်ခွင့်မရှိသေးပါ — သတ်မှတ်ငွေပမာဏ ထပ်မံဖြည့်သွင်းပါ။';
     } else if (nextRule && neededMoreMmk > 0) {
-      blockReason = `ယနေ့အတွက် လှည့်ခွင့် (${cappedEarned} ကြိမ်) ပြည့်သွားပါပြီ — နောက်ထပ် ${neededMoreMmk.toLocaleString('en-US')} MMK ထပ်မံဖြည့်သွင်းပါက စုစုပေါင်း ${nextRuleEffectiveSpins} ကြိမ် (+${additionalSpinsForNextRule} ကြိမ်) ထပ်ရပါမည်။`;
+      blockReason = `ယနေ့အတွက် လှည့်ခွင့် (${totalAvailableToday} ကြိမ်) ပြည့်သွားပါပြီ — နောက်ထပ် ${neededMoreMmk.toLocaleString('en-US')} MMK ထပ်မံဖြည့်သွင်းပါက စုစုပေါင်း ${nextRuleEffectiveSpins + adminBonus} ကြိမ် (+${additionalSpinsForNextRule} ကြိမ်) ထပ်ရပါမည်။`;
     } else {
-      blockReason = `ယနေ့အတွက် လှည့်ခွင့်မရှိတော့ပါ (${cappedEarned}/${cappedEarned} ကြိမ် ပြည့်သွားပါပြီ) — မနက်ဖြန် ည ၁၂:၀၀ တွင် အသစ်ပြန်စပါမည်။`;
+      blockReason = `ယနေ့အတွက် လှည့်ခွင့်မရှိတော့ပါ (${used}/${totalAvailableToday} ကြိမ် ပြည့်သွားပါပြီ) — မနက်ဖြန် ည ၁၂:၀၀ (MMT) တွင် အသစ်ပြန်စပါမည်။`;
     }
   }
 
@@ -591,7 +621,9 @@ export function computeSpinEligibility(params: {
     todayApprovedDepositMmk: deposit,
     maxSpinsPerDay: maxPerDay,
     spinsUsedToday: used,
-    earnedSpinsToday: cappedEarned,
+    rechargeEarnedSpinsToday: cappedRechargeEarned,
+    adminBonusSpinsToday: adminBonus,
+    earnedSpinsToday: totalAvailableToday,
     remainingSpinsToday: remaining,
     activeRules,
     matchedRule,
@@ -602,6 +634,29 @@ export function computeSpinEligibility(params: {
     canSpin: settings.enabled && remaining > 0,
     blockReason,
   };
+}
+
+export function mapSpinWheelSegmentsToHubSegments(
+  settings: SpinWheelSettings,
+): HubSpinSegment[] {
+  const active = getActiveSpinSegments(resolveSpinWheelSettings(settings));
+  return active.map((seg) => {
+    const rewardMmk = Math.max(0, Math.round(Number(seg.bonusAmountMmk) || 0));
+    const formatted = rewardMmk.toLocaleString('en-US');
+    return {
+      id: seg.id,
+      label: seg.label || `${formatted} MMK`,
+      myanmarLabel: `${formatted} ကျပ် Wallet Bonus`,
+      shortLabel: seg.label || `${formatted} MMK`,
+      prizeType: rewardMmk > 0 ? 'wallet' : 'none',
+      rewardMmk,
+      ticketsAwarded: 0,
+      chancesAwarded: 0,
+      weight: Math.max(0, Number(seg.weight) || 0),
+      color: sanitizeHexColor(seg.color, '#7e22ce'),
+      accentColor: rewardMmk >= 10000 ? '#fef3c7' : '#f3e8ff',
+    };
+  });
 }
 
 /**

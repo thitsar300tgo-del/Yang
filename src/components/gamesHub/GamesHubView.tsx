@@ -22,6 +22,7 @@ import type {
   HubSpinHistoryRecord,
   HubSpinSegment,
   MiniGameId,
+  SpinWheelSettings,
   TicketPackId,
   UserAccount,
 } from '../../types/store';
@@ -35,7 +36,13 @@ import {
   getMiniGameConfig,
   sanitizeGamesHubSettings,
 } from '../../utils/gamesHub';
-import { HUB_SPIN_SEGMENT_MAP, HUB_SPIN_SEGMENTS } from '../../utils/spinWheel';
+import {
+  LUCKY_SPIN_MAX_PRIZE_MMK,
+  getActiveSpinDepositRules,
+  mapSpinWheelSegmentsToHubSegments,
+  resolveSpinWheelSettings,
+  type SpinEligibilitySummary,
+} from '../../utils/spinWheel';
 import { FullScreenArcadeGame } from './FullScreenArcadeGame';
 import { SpinWheelGame } from './SpinWheelGame';
 import { MINI_GAME_ARTWORK } from './gameArtwork';
@@ -43,6 +50,8 @@ import type { ArcadeSessionResult } from './gameTypes';
 
 interface GamesHubViewProps {
   settings?: GamesHubSettings;
+  spinWheelSettings?: SpinWheelSettings;
+  spinEligibility?: SpinEligibilitySummary;
   user: UserAccount | null;
   walletBalance: number;
   ticketBalance: number;
@@ -67,9 +76,17 @@ interface GamesHubViewProps {
     segment?: HubSpinSegment;
     segmentIndex?: number;
     entryType?: HubSpinEntryType;
+    bonusAmountMmk?: number;
     walletBalance?: number;
     ticketBalance?: number;
     spinChanceBalance?: number;
+    spinsUsedToday?: number;
+    earnedSpinsToday?: number | null;
+    adminBonusSpinsToday?: number;
+    remainingSpinsToday?: number | null;
+    todayApprovedDepositMmk?: number;
+    maxSpinsPerDay?: number;
+    noSpinsRemaining?: boolean;
     insufficientBalance?: boolean;
     error?: string;
   }>;
@@ -171,6 +188,8 @@ function HubGameArtwork({
 
 export function GamesHubView({
   settings,
+  spinWheelSettings,
+  spinEligibility,
   user,
   walletBalance,
   ticketBalance,
@@ -191,6 +210,25 @@ export function GamesHubView({
   onNotify,
 }: GamesHubViewProps) {
   const safeSettings = useMemo(() => sanitizeGamesHubSettings(settings), [settings]);
+  const resolvedSpinSettings = useMemo(
+    () => resolveSpinWheelSettings(spinWheelSettings),
+    [spinWheelSettings],
+  );
+  const activeSpinRules = useMemo(
+    () => getActiveSpinDepositRules(resolvedSpinSettings),
+    [resolvedSpinSettings],
+  );
+  const remainingLuckySpins =
+    spinEligibility?.remainingSpinsToday !== undefined &&
+    spinEligibility?.remainingSpinsToday !== null
+      ? spinEligibility.remainingSpinsToday
+      : spinChanceBalance;
+  const maxLuckyPrizeMmk = useMemo(() => {
+    const segMax = resolvedSpinSettings.segments
+      .filter((s) => s.enabled !== false)
+      .reduce((m, s) => Math.max(m, Math.round(Number(s.bonusAmountMmk) || 0)), 0);
+    return segMax > 0 ? segMax : LUCKY_SPIN_MAX_PRIZE_MMK;
+  }, [resolvedSpinSettings]);
   const [activeGameId, setActiveGameId] = useState<ActiveMiniGameId | null>(null);
   const [muted, setMuted] = useState<boolean>(() => gamesAudio.isMuted());
   const [buyingPackId, setBuyingPackId] = useState<TicketPackId | null>(null);
@@ -260,12 +298,18 @@ export function GamesHubView({
   };
 
   const activeConfig = activeGameId ? safeSettings.games[activeGameId] : null;
-  const resolvedSegments =
-    Array.isArray(spinSegments) && spinSegments.length > 0 ? spinSegments : HUB_SPIN_SEGMENTS;
+  const resolvedSegments = useMemo(() => {
+    const mappedFromSettings = mapSpinWheelSegmentsToHubSegments(resolvedSpinSettings);
+    if (mappedFromSettings.length > 0) return mappedFromSettings;
+    return Array.isArray(spinSegments) && spinSegments.length > 0 ? spinSegments : mappedFromSettings;
+  }, [resolvedSpinSettings, spinSegments]);
   const completedSessions = recentSessions.filter((s) => s.status === 'completed').slice(0, 6);
   const latestSpins = recentSpins.slice(0, 6);
 
-  const spinWheelConfig = safeSettings.games.spinWheel;
+  const spinWheelConfig = {
+    ...safeSettings.games.spinWheel,
+    enabled: safeSettings.games.spinWheel.enabled && resolvedSpinSettings.enabled !== false,
+  };
   const arcadeGameIds = MINI_GAME_ORDER.filter((id) => id !== 'spinWheel');
 
   return (
@@ -286,9 +330,9 @@ export function GamesHubView({
                 5 Games
               </span>
               <span>·</span>
-              <span>1 Ticket = {TICKET_PRICE_MMK.toLocaleString()} MMK</span>
+              <span>Spin up to {maxLuckyPrizeMmk.toLocaleString()} MMK</span>
               <span>·</span>
-              <span>Up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK</span>
+              <span>Arcade Ticket = {TICKET_PRICE_MMK.toLocaleString()} MMK</span>
             </p>
           </div>
 
@@ -338,10 +382,10 @@ export function GamesHubView({
           <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-2.5 py-1.5">
             <div className="text-[10px] font-bold text-[var(--ink-muted)] flex items-center gap-1">
               <Sparkles className="w-3 h-3 text-[var(--theme-accent-text)] shrink-0" />
-              <span className="truncate">Spin Chances</span>
+              <span className="truncate">Spins Today</span>
             </div>
             <div className="text-xs sm:text-sm font-mono-num font-black text-[var(--theme-accent-text)] mt-0.5 tabular-nums">
-              {user ? spinChanceBalance : 0}
+              {user ? remainingLuckySpins : 0}
             </div>
           </div>
         </div>
@@ -394,22 +438,30 @@ export function GamesHubView({
               </div>
 
               <p className="text-[11px] sm:text-xs leading-snug text-purple-100/85 line-clamp-2">
-                {spinWheelConfig.howToPlay}
+                {activeSpinRules.length > 0
+                  ? `Earn spins from approved wallet recharges: ${activeSpinRules
+                      .map((r) => `${r.minDailyDepositMmk.toLocaleString()} MMK = ${r.spinCount} spin${r.spinCount === 1 ? '' : 's'}`)
+                      .join(', ')} (Max ${resolvedSpinSettings.maxSpinsPerDay || 5}/day, resets 12:00 AM MMT). Up to ${maxLuckyPrizeMmk.toLocaleString()} MMK.`
+                  : `Up to ${maxLuckyPrizeMmk.toLocaleString()} MMK · Max ${resolvedSpinSettings.maxSpinsPerDay || 5} spins/day (resets 12:00 AM MMT).`}
               </p>
 
-              <div className="pt-2 border-t border-white/15 flex items-center justify-between gap-2 text-[11px]">
+              <div className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-bold text-purple-100 inline-flex items-center gap-1">
                   <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                  <span>Chance or 1 Ticket ({TICKET_PRICE_MMK} MMK)</span>
+                  <span>
+                    {activeSpinRules.length > 0
+                      ? `${activeSpinRules.map((r) => `${r.minDailyDepositMmk.toLocaleString()}=${r.spinCount}`).join(' · ')} · Max ${resolvedSpinSettings.maxSpinsPerDay || 5}/day`
+                      : `Max ${resolvedSpinSettings.maxSpinsPerDay || 5}/day`}
+                  </span>
                 </span>
                 <span className="font-mono-num font-black text-emerald-300 shrink-0">
-                  Up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK
+                  Up to {maxLuckyPrizeMmk.toLocaleString()} MMK
                 </span>
               </div>
             </div>
           </button>
 
-          {/* Ticket Store (EXACT packs: 1/350, 5/1750, 10/3500) */}
+          {/* Ticket Store for the 4 Arcade Games */}
           <div
             ref={ticketStoreRef}
             className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-3.5 space-y-2.5"
@@ -418,10 +470,10 @@ export function GamesHubView({
               <div>
                 <h2 className="text-sm font-black text-[var(--ink-main)] flex items-center gap-1.5">
                   <Ticket className="w-4 h-4 text-amber-600" />
-                  <span>Buy Game Tickets</span>
+                  <span>Buy Arcade Game Tickets</span>
                 </h2>
                 <p className="text-[11px] text-[var(--ink-muted)]">
-                  1 ticket plays Spin Wheel or any arcade game (Spin Chances are always used first)
+                  1 ticket plays any of the 4 arcade games below (up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK each)
                 </p>
               </div>
             </div>
@@ -533,8 +585,14 @@ export function GamesHubView({
                     {sp.segmentLabel}
                   </div>
                   <div className="text-[11px] text-[var(--ink-muted)]">
-                    {sp.entryType === 'spin_chance' ? 'Spin Chance' : '1 Ticket'} ·{' '}
-                    {HUB_SPIN_SEGMENT_MAP[sp.segmentId]?.myanmarLabel || sp.segmentLabel}
+                    {sp.entryType === 'admin_spin'
+                      ? 'Admin Bonus Spin'
+                      : sp.entryType === 'recharge_spin' || sp.entryType === 'lucky_spin'
+                        ? 'Recharge Lucky Spin'
+                        : sp.entryType === 'spin_chance'
+                          ? 'Spin Chance'
+                          : '1 Ticket'}{' '}
+                    · {sp.segmentLabel}
                   </div>
                 </div>
                 <div
@@ -599,10 +657,12 @@ export function GamesHubView({
       {activeGameId === 'spinWheel' && activeConfig && (
         <SpinWheelGame
           config={activeConfig}
+          spinWheelSettings={resolvedSpinSettings}
+          spinEligibility={spinEligibility}
           isLoggedIn={Boolean(user)}
           walletBalance={walletBalance}
           ticketBalance={ticketBalance}
-          spinChanceBalance={spinChanceBalance}
+          spinChanceBalance={remainingLuckySpins}
           segments={resolvedSegments}
           recentSpins={recentSpins}
           isLoadingGames={isLoadingGames}

@@ -768,20 +768,37 @@ export function SpinWheelModal({
               Spin Wheel ဆုလာဘ်များ ({activeSegments.length} slots)
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-              {activeSegments.map((seg) => (
-                <div
-                  key={seg.id}
-                  className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)] min-w-0"
-                >
-                  <span
-                    className="w-3 h-3 rounded-full shrink-0 border border-black/15"
-                    style={{ backgroundColor: sanitizeHexColor(seg.color) }}
-                  />
-                  <span className="text-[11px] font-bold text-[var(--ink-main)] truncate">
-                    {seg.label}
-                  </span>
-                </div>
-              ))}
+              {(() => {
+                const totalWeight = activeSegments.reduce(
+                  (sum, s) => sum + Math.max(0, Number(s.weight) || 0),
+                  0,
+                );
+                return activeSegments.map((seg) => {
+                  const pct =
+                    totalWeight > 0
+                      ? ((Math.max(0, Number(seg.weight) || 0) / totalWeight) * 100).toFixed(1)
+                      : '0.0';
+                  return (
+                    <div
+                      key={seg.id}
+                      className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-soft)] min-w-0"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0 border border-black/15"
+                          style={{ backgroundColor: sanitizeHexColor(seg.color) }}
+                        />
+                        <span className="text-[11px] font-bold text-[var(--ink-main)] truncate">
+                          {seg.label}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono-num font-bold text-[var(--ink-muted)] shrink-0">
+                        {pct}%
+                      </span>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
         </div>

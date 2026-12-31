@@ -22,19 +22,24 @@ import type {
   HubSpinHistoryRecord,
   HubSpinSegment,
   MiniGameConfig,
+  SpinWheelSettings,
 } from '../../types/store';
 import { gamesAudio } from '../../utils/gamesAudio';
 import {
-  HUB_SPIN_EV_SUMMARY,
-  HUB_SPIN_SEGMENTS,
+  LUCKY_SPIN_MAX_PRIZE_MMK,
   computeHubWheelTargetRotation,
+  getActiveSpinDepositRules,
   getContrastTextColor,
+  mapSpinWheelSegmentsToHubSegments,
+  resolveSpinWheelSettings,
+  type SpinEligibilitySummary,
 } from '../../utils/spinWheel';
-import { TICKET_PRICE_MMK } from '../../utils/gamesHub';
 import { AmbientMotes, ConfettiBurst } from './gameEffects';
 
 interface SpinWheelGameProps {
   config: MiniGameConfig;
+  spinWheelSettings?: SpinWheelSettings;
+  spinEligibility?: SpinEligibilitySummary;
   isLoggedIn: boolean;
   walletBalance: number;
   ticketBalance: number;
@@ -52,9 +57,17 @@ interface SpinWheelGameProps {
     segment?: HubSpinSegment;
     segmentIndex?: number;
     entryType?: HubSpinEntryType;
+    bonusAmountMmk?: number;
     walletBalance?: number;
     ticketBalance?: number;
     spinChanceBalance?: number;
+    spinsUsedToday?: number;
+    earnedSpinsToday?: number | null;
+    adminBonusSpinsToday?: number;
+    remainingSpinsToday?: number | null;
+    todayApprovedDepositMmk?: number;
+    maxSpinsPerDay?: number;
+    noSpinsRemaining?: boolean;
     insufficientBalance?: boolean;
     error?: string;
   }>;
@@ -145,6 +158,8 @@ function getSpinOutcomeBadge(seg: {
 
 export function SpinWheelGame({
   config,
+  spinWheelSettings,
+  spinEligibility,
   isLoggedIn,
   walletBalance,
   ticketBalance,
@@ -158,13 +173,27 @@ export function SpinWheelGame({
   onPlaySpinWheel,
   onBack,
   onRequireLogin,
-  onBuyTickets,
   onRechargeWallet,
   onNotify,
 }: SpinWheelGameProps) {
-  const wheelSegments = useMemo(
-    () => (Array.isArray(segments) && segments.length > 0 ? segments : HUB_SPIN_SEGMENTS),
-    [segments],
+  const resolvedSettings = useMemo(
+    () => resolveSpinWheelSettings(spinWheelSettings),
+    [spinWheelSettings],
+  );
+  const wheelSegments = useMemo(() => {
+    if (Array.isArray(segments) && segments.length > 0) return segments;
+    return mapSpinWheelSegmentsToHubSegments(resolvedSettings);
+  }, [resolvedSettings, segments]);
+  const maxPrizeMmk = useMemo(() => {
+    const segMax = wheelSegments.reduce(
+      (max, seg) => Math.max(max, Math.round(Number(seg.rewardMmk) || 0)),
+      0,
+    );
+    return segMax > 0 ? segMax : LUCKY_SPIN_MAX_PRIZE_MMK;
+  }, [wheelSegments]);
+  const activeDepositRules = useMemo(
+    () => getActiveSpinDepositRules(resolvedSettings),
+    [resolvedSettings],
   );
   const totalWeight = useMemo(
     () =>
@@ -234,13 +263,31 @@ export function SpinWheelGame({
     };
   }, []);
 
-  const canSpinNow = isLoggedIn && (spinChanceBalance > 0 || ticketBalance > 0);
+  const remainingSpins =
+    spinEligibility?.remainingSpinsToday !== undefined &&
+    spinEligibility?.remainingSpinsToday !== null
+      ? spinEligibility.remainingSpinsToday
+      : spinChanceBalance;
+  const usedSpinsToday = spinEligibility?.spinsUsedToday ?? 0;
+  const todayDepositMmk = spinEligibility?.todayApprovedDepositMmk ?? 0;
+  const earnedSpinsToday =
+    spinEligibility?.earnedSpinsToday !== undefined && spinEligibility?.earnedSpinsToday !== null
+      ? spinEligibility.earnedSpinsToday
+      : 0;
+  const adminBonusToday = spinEligibility?.adminBonusSpinsToday ?? 0;
+  const maxSpinsPerDay =
+    spinEligibility?.maxSpinsPerDay ?? resolvedSettings.maxSpinsPerDay ?? 5;
+  const canSpinNow =
+    isLoggedIn &&
+    resolvedSettings.enabled !== false &&
+    (spinEligibility ? spinEligibility.canSpin : remainingSpins > 0);
   const nextEntryLabel =
-    spinChanceBalance > 0
-      ? 'Uses 1 Free Spin Chance first'
-      : ticketBalance > 0
-        ? `Uses 1 Game Ticket (${TICKET_PRICE_MMK.toLocaleString()} MMK)`
-        : 'Requires 1 Spin Chance or 1 Game Ticket';
+    !isLoggedIn
+      ? 'Sign in to check your daily recharge spins'
+      : canSpinNow
+        ? `Ready to spin (${remainingSpins} spin${remainingSpins === 1 ? '' : 's'} left today)`
+        : spinEligibility?.blockReason ||
+          'Recharge 10,000 MMK = 1 · 30,000 MMK = 3 · 50,000 MMK = 5 (Max 5/day)';
 
   const handleSpinClick = useCallback(async () => {
     if (inFlightRef.current || isRequesting || isSpinning) return;
@@ -250,7 +297,8 @@ export function SpinWheelGame({
     }
     if (!canSpinNow) {
       setSpinError(
-        `Spin Chance သို့မဟုတ် Game Ticket (${TICKET_PRICE_MMK.toLocaleString()} MMK) မလုံလောက်သေးပါ။`,
+        spinEligibility?.blockReason ||
+          'ယနေ့အတွက် Spin လှည့်ခွင့် မကျန်တော့ပါ။ အနည်းဆုံး 10,000 MMK ငွေဖြည့်၍ Spin ရယူပါ။',
       );
       return;
     }
@@ -261,7 +309,7 @@ export function SpinWheelGame({
     setActiveResult(null);
     gamesAudio.lever();
 
-    const requestId = `spw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const requestId = `lspin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
     try {
       const res = await onPlaySpinWheel(requestId);
@@ -333,9 +381,13 @@ export function SpinWheelGame({
       const settledTickets =
         typeof res.ticketBalance === 'number' ? res.ticketBalance : ticketBalance;
       const settledChances =
-        typeof res.spinChanceBalance === 'number' ? res.spinChanceBalance : spinChanceBalance;
+        typeof res.remainingSpinsToday === 'number'
+          ? res.remainingSpinsToday
+          : typeof res.spinChanceBalance === 'number'
+            ? res.spinChanceBalance
+            : Math.max(0, remainingSpins - 1);
       const usedEntryType: HubSpinEntryType =
-        res.entryType || (res.spin?.entryType ?? 'ticket');
+        res.entryType || (res.spin?.entryType ?? 'recharge_spin');
 
       settleTimerRef.current = window.setTimeout(() => {
         if (!mountedRef.current) return;
@@ -407,7 +459,8 @@ export function SpinWheelGame({
     onPlaySpinWheel,
     onRequireLogin,
     prefersReducedMotion,
-    spinChanceBalance,
+    remainingSpins,
+    spinEligibility?.blockReason,
     ticketBalance,
     walletBalance,
     wheelSegments,
@@ -490,7 +543,7 @@ export function SpinWheelGame({
         <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] gap-4 items-start">
           {/* LEFT STAGE: Balances + Interactive Wheel */}
           <div className="rounded-3xl bg-[#1d0d42]/88 backdrop-blur-md border border-purple-300/25 p-4 sm:p-5 space-y-4 shadow-2xl">
-            {/* Live 3-Balance Row */}
+            {/* Live 3-Metric Lucky Spin Summary */}
             <div className="grid grid-cols-3 gap-2">
               <div className="rounded-2xl bg-white/8 border border-white/12 px-2.5 py-2">
                 <div className="text-[10px] font-bold text-purple-200/80 flex items-center gap-1">
@@ -504,34 +557,64 @@ export function SpinWheelGame({
 
               <div className="rounded-2xl bg-white/8 border border-white/12 px-2.5 py-2">
                 <div className="text-[10px] font-bold text-purple-200/80 flex items-center gap-1">
-                  <Ticket className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                  <span className="truncate">Tickets</span>
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="truncate">Today Recharge</span>
                 </div>
-                <div className="text-xs sm:text-sm font-mono-num font-black text-amber-200 mt-0.5 tabular-nums">
-                  {isLoggedIn ? ticketBalance : 0}
+                <div className="text-xs sm:text-sm font-mono-num font-black text-amber-200 mt-0.5 tabular-nums truncate">
+                  {isLoggedIn ? formatMmk(todayDepositMmk) : '0 MMK'}
                 </div>
               </div>
 
               <div className="rounded-2xl bg-purple-500/25 border border-purple-300/35 px-2.5 py-2">
                 <div className="text-[10px] font-bold text-purple-100 flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5 text-fuchsia-300 shrink-0" />
-                  <span className="truncate">Spin Chances</span>
+                  <Disc3 className="w-3.5 h-3.5 text-fuchsia-300 shrink-0" />
+                  <span className="truncate">Spins Left</span>
                 </div>
                 <div className="text-xs sm:text-sm font-mono-num font-black text-white mt-0.5 tabular-nums">
-                  {isLoggedIn ? spinChanceBalance : 0}
+                  {isLoggedIn ? `${remainingSpins} / ${earnedSpinsToday}` : `0 / ${maxSpinsPerDay}`}
                 </div>
               </div>
             </div>
 
-            {/* Entry Priority Banner */}
-            <div className="rounded-xl bg-purple-500/15 border border-purple-300/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="flex items-center gap-1.5 text-purple-100 font-semibold">
-                <Disc3 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                <span>{nextEntryLabel}</span>
+            {/* Recharge Rule Tiers Banner */}
+            <div className="rounded-xl bg-purple-500/15 border border-purple-300/25 px-3 py-2 space-y-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-purple-100 font-semibold min-w-0">
+                  <Disc3 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="truncate">{nextEntryLabel}</span>
+                </div>
+                <span className="text-[10px] font-mono-num font-bold text-amber-200 shrink-0">
+                  Max {maxPrizeMmk.toLocaleString()} MMK
+                </span>
               </div>
-              <span className="text-[10px] font-mono-num font-bold text-amber-200">
-                Max Prize: {HUB_SPIN_EV_SUMMARY.maxPrizeMmk.toLocaleString()} MMK
-              </span>
+              {activeDepositRules.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {activeDepositRules.map((rule) => {
+                    const reached = isLoggedIn && todayDepositMmk >= rule.minDailyDepositMmk;
+                    return (
+                      <span
+                        key={rule.id}
+                        className={`px-2 py-0.5 rounded-md border text-[10px] font-mono-num font-bold ${
+                          reached
+                            ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/45'
+                            : 'bg-white/8 text-purple-100/90 border-white/15'
+                        }`}
+                      >
+                        {rule.minDailyDepositMmk.toLocaleString()} MMK = {rule.spinCount} spin
+                        {rule.spinCount > 1 ? 's' : ''}
+                      </span>
+                    );
+                  })}
+                  <span className="text-[10px] text-purple-200/75">
+                    · Max {maxSpinsPerDay}/day (Resets 12:00 AM MMT)
+                  </span>
+                </div>
+              )}
+              {isLoggedIn && adminBonusToday > 0 && (
+                <div className="text-[10px] font-bold text-fuchsia-200">
+                  Includes +{adminBonusToday} admin bonus spin{adminBonusToday > 1 ? 's' : ''} today · Used: {usedSpinsToday}
+                </div>
+              )}
             </div>
 
             {/* SVG WHEEL */}
@@ -728,30 +811,20 @@ export function SpinWheelGame({
                   <>
                     <RotateCw className="w-4 h-4" />
                     <span>
-                      {spinChanceBalance > 0
-                        ? `Spin Now (Use 1 Free Chance · ${spinChanceBalance} left)`
-                        : `Spin Now (Use 1 Ticket · ${TICKET_PRICE_MMK.toLocaleString()} MMK)`}
+                      {`Spin Now (${remainingSpins} spin${remainingSpins === 1 ? '' : 's'} left today)`}
                     </span>
                   </>
                 )}
               </button>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={onBuyTickets}
-                  className="min-h-[46px] rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.98] transition-all text-slate-950 font-black text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Ticket className="w-4 h-4" />
-                  <span>Buy Tickets ({TICKET_PRICE_MMK.toLocaleString()} MMK)</span>
-                </button>
+              <div className="space-y-2">
                 <button
                   type="button"
                   onClick={onRechargeWallet}
-                  className="min-h-[46px] rounded-xl bg-white/12 hover:bg-white/20 active:scale-[0.98] transition-all text-white font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer border border-white/15"
+                  className="w-full min-h-[48px] rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.98] transition-all text-slate-950 font-black text-sm inline-flex items-center justify-center gap-2 cursor-pointer shadow-lg"
                 >
-                  <Wallet className="w-4 h-4 text-emerald-300" />
-                  <span>Recharge Wallet</span>
+                  <Wallet className="w-4 h-4" />
+                  <span>Recharge Wallet to Earn Spins (10,000+ MMK)</span>
                 </button>
               </div>
             )}
@@ -767,7 +840,7 @@ export function SpinWheelGame({
                   <span>Prizes &amp; Clear Odds</span>
                 </div>
                 <span className="text-[11px] text-purple-200/80">
-                  Max {HUB_SPIN_EV_SUMMARY.maxPrizeMmk.toLocaleString()} MMK
+                  Max {maxPrizeMmk.toLocaleString()} MMK
                 </span>
               </div>
 
@@ -810,8 +883,9 @@ export function SpinWheelGame({
               </div>
 
               <p className="text-[11px] text-purple-200/75 leading-relaxed">
-                Spin Chances are used automatically before Tickets. Cash prizes credit directly to
-                your Wallet immediately; Ticket and Spin Chance prizes add to your playable balances.
+                Approved wallet recharges earn daily spins: 10,000 MMK = 1, 30,000 MMK = 3,
+                50,000 MMK = 5 (max {maxSpinsPerDay}/day, resets 12:00 AM MMT). Winning MMK
+                credits directly to your Wallet balance.
               </p>
             </div>
 
@@ -835,7 +909,8 @@ export function SpinWheelGame({
                 </div>
               ) : recentSpins.length === 0 ? (
                 <div className="rounded-xl bg-white/5 border border-white/10 p-3 text-xs text-purple-200/75">
-                  No spins yet. Spin the wheel for a chance to win up to 1,000 MMK, Tickets, or Free Spins.
+                  No spins yet. Recharge 10,000 MMK or more to unlock daily Lucky Spins up to{' '}
+                  {maxPrizeMmk.toLocaleString()} MMK.
                 </div>
               ) : (
                 <div className="divide-y divide-white/10 max-h-[280px] overflow-y-auto pr-1">
@@ -852,9 +927,13 @@ export function SpinWheelGame({
                           </div>
                           <div className="text-[10px] text-purple-200/75 flex items-center gap-1.5 flex-wrap">
                             <span>
-                              {item.entryType === 'spin_chance'
-                                ? 'Spin Chance'
-                                : '1 Ticket (350 MMK)'}
+                              {item.entryType === 'admin_spin'
+                                ? 'Admin Bonus Spin'
+                                : item.entryType === 'recharge_spin' || item.entryType === 'lucky_spin'
+                                  ? 'Recharge Lucky Spin'
+                                  : item.entryType === 'spin_chance'
+                                    ? 'Spin Chance'
+                                    : 'Legacy Ticket'}
                             </span>
                             <span>·</span>
                             <span>{formatSpinTimestamp(item.createdAt)}</span>
@@ -928,9 +1007,9 @@ export function SpinWheelGame({
 
             <div className="space-y-1">
               <div className="text-[11px] font-bold uppercase tracking-wider text-purple-200/80">
-                {activeResult.entryType === 'spin_chance'
-                  ? 'Used 1 Spin Chance'
-                  : 'Used 1 Game Ticket'}
+                {activeResult.entryType === 'admin_spin'
+                  ? 'Admin Bonus Spin'
+                  : 'Daily Lucky Spin'}
               </div>
               <h2 className="text-2xl font-black text-white">{activeResult.segment.label}</h2>
               <p className="text-xs font-semibold text-amber-200">
@@ -943,7 +1022,7 @@ export function SpinWheelGame({
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-2 text-xs">
+            <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-xl bg-white/8 border border-white/10 p-2">
                 <div className="text-[10px] text-purple-200/75">Wallet</div>
                 <div className="font-mono-num font-black text-emerald-300 mt-0.5 tabular-nums truncate">
@@ -951,13 +1030,7 @@ export function SpinWheelGame({
                 </div>
               </div>
               <div className="rounded-xl bg-white/8 border border-white/10 p-2">
-                <div className="text-[10px] text-purple-200/75">Tickets</div>
-                <div className="font-mono-num font-black text-amber-200 mt-0.5 tabular-nums">
-                  {activeResult.ticketBalance}
-                </div>
-              </div>
-              <div className="rounded-xl bg-white/8 border border-white/10 p-2">
-                <div className="text-[10px] text-purple-200/75">Chances</div>
+                <div className="text-[10px] text-purple-200/75">Spins Left Today</div>
                 <div className="font-mono-num font-black text-fuchsia-200 mt-0.5 tabular-nums">
                   {activeResult.spinChanceBalance}
                 </div>
@@ -965,7 +1038,7 @@ export function SpinWheelGame({
             </div>
 
             <div className="flex flex-col gap-2">
-              {activeResult.spinChanceBalance > 0 || activeResult.ticketBalance > 0 ? (
+              {activeResult.spinChanceBalance > 0 ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -975,23 +1048,19 @@ export function SpinWheelGame({
                   className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-violet-500 to-fuchsia-500 hover:brightness-110 text-white font-black text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <RotateCw className="w-4 h-4" />
-                  <span>
-                    {activeResult.spinChanceBalance > 0
-                      ? 'Spin Again (1 Spin Chance)'
-                      : 'Spin Again (1 Ticket)'}
-                  </span>
+                  <span>Spin Again ({activeResult.spinChanceBalance} left today)</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => {
                     setActiveResult(null);
-                    onBuyTickets();
+                    onRechargeWallet();
                   }}
                   className="w-full min-h-[46px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <Ticket className="w-4 h-4" />
-                  <span>Buy Tickets ({TICKET_PRICE_MMK.toLocaleString()} MMK)</span>
+                  <Wallet className="w-4 h-4" />
+                  <span>Recharge Wallet for More Spins</span>
                 </button>
               )}
 

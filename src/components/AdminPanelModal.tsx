@@ -426,6 +426,11 @@ interface AdminPanelModalProps {
     grant?: SpinChanceGrantRecord;
     error?: string;
   }>;
+  onResetUserSpinsToday?: (targetUserId: string) => Promise<{
+    ok: boolean;
+    message?: string;
+    error?: string;
+  }>;
 }
 
 type AdminTab =
@@ -564,6 +569,7 @@ export function AdminPanelModal({
   onFetchGiftCodeRedemptions,
   onFetchSpinChancesOverview,
   onAdjustSpinChance,
+  onResetUserSpinsToday,
   onUpdateAdminPin,
   onUpdateGame,
   onAddGameSlot,
@@ -3120,8 +3126,9 @@ export function AdminPanelModal({
       subtitle: cleanSubtitle,
       dailyLimitPerUser: limitNum,
       maxSpinsPerDay: maxCapNum,
+      guaranteedSegmentId: null,
     });
-    onNotify('Spin Wheel Settings ကို သိမ်းဆည်းပြီးပါပြီ။', 'success');
+    onNotify('Lucky Spin Wheel settings saved.', 'success');
   };
 
   const handleSaveMaxSpinsPerDay = () => {
@@ -3253,6 +3260,7 @@ export function AdminPanelModal({
     };
     onUpdateSpinWheelSettings({
       segments: [...safeSpinSegments, newSegment],
+      guaranteedSegmentId: null,
     });
     setNewSpinLabel('');
     setNewSpinBonusMmk('');
@@ -3303,13 +3311,9 @@ export function AdminPanelModal({
           }
         : seg,
     );
-    const nextGuaranteed =
-      safeSpinSettings.guaranteedSegmentId === id && !editSpinEnabled
-        ? null
-        : safeSpinSettings.guaranteedSegmentId;
     onUpdateSpinWheelSettings({
       segments: nextSegments,
-      guaranteedSegmentId: nextGuaranteed,
+      guaranteedSegmentId: null,
     });
     setEditingSpinSegId(null);
     onNotify(`${cleanLabel} Spin Slot ကို Update လုပ်ပြီးပါပြီ။`, 'success');
@@ -3606,6 +3610,19 @@ export function AdminPanelModal({
               >
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Gift Codes</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('spinwheel')}
+                className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  activeTab === 'spinwheel'
+                    ? 'bg-amber-500 text-white shadow-xs'
+                    : 'text-amber-700 hover:bg-amber-50'
+                }`}
+              >
+                <Disc3 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Lucky Spin</span>
               </button>
 
               <button
@@ -8530,7 +8547,7 @@ export function AdminPanelModal({
               </div>
             )}
 
-            {/* TAB: SPIN WHEEL SETTINGS & GUARANTEED WIN CONTROL */}
+            {/* TAB: LUCKY SPIN WHEEL SETTINGS (RECHARGE TIERS, DAILY CAP & WEIGHTED ODDS) */}
             {activeTab === 'spinwheel' && (
               <div className="space-y-3">
                 {/* Master Controls + Live Wheel Preview */}
@@ -8539,10 +8556,10 @@ export function AdminPanelModal({
                     <div className="min-w-0">
                       <h3 className="text-xs font-bold text-[#292012] flex items-center gap-1.5">
                         <Disc3 className="w-4 h-4 text-[#d97706]" />
-                        <span>Spin Wheel (ကံစမ်းမဲဘီး) ထိန်းချုပ်ရန်</span>
+                        <span>Lucky Spin Wheel (ကံစမ်းမဲဘီး) ထိန်းချုပ်ရန်</span>
                       </h3>
                       <p className="text-[11px] text-[#786446] mt-0.5">
-                        ဆုတစ်ခုချင်းစီ၏ Wallet Bonus ပမာဏ၊ ကျနိုင်ခြေ (%) နှင့် အရောင် (48-color palette) များကို စိတ်ကြိုက်ပြင်ဆင်နိုင်ပါသည်။
+                        Enable/Disable, ငွေသွင်း Tier (10k→1, 30k→3, 50k→5), Max Spins/Day (Default 5) နှင့် ဆု ၆ မျိုး (100 – 50,000 MMK) အလေးချိန် (%) များကို စီမံနိုင်ပါသည်။
                       </p>
                     </div>
 
@@ -8552,11 +8569,12 @@ export function AdminPanelModal({
                         onClick={() => {
                           onUpdateSpinWheelSettings({
                             enabled: !safeSpinSettings.enabled,
+                            guaranteedSegmentId: null,
                           });
                           onNotify(
                             safeSpinSettings.enabled
-                              ? 'Spin Wheel ကို ယာယီပိတ်ထားပါပြီ။'
-                              : 'Spin Wheel ကို ပြန်ဖွင့်ပြီးပါပြီ။',
+                              ? 'Lucky Spin Wheel ကို ယာယီပိတ်ထားပါပြီ။'
+                              : 'Lucky Spin Wheel ကို ပြန်ဖွင့်ပြီးပါပြီ။',
                             'info',
                           );
                         }}
@@ -8574,8 +8592,15 @@ export function AdminPanelModal({
                         onClick={() => {
                           setEditingSpinSegId(null);
                           setConfirmDeleteSpinSegId(null);
-                          onUpdateSpinWheelSettings(DEFAULT_SPIN_WHEEL_SETTINGS);
-                          onNotify('Spin Wheel ကို Default (100 MMK = 100%) အတိုင်း ပြန်လည်သတ်မှတ်ပြီးပါပြီ။', 'info');
+                          onUpdateSpinWheelSettings({
+                            ...DEFAULT_SPIN_WHEEL_SETTINGS,
+                            guaranteedSegmentId: null,
+                          });
+                          setSpinTitleInput(DEFAULT_SPIN_WHEEL_SETTINGS.title);
+                          setSpinSubtitleInput(DEFAULT_SPIN_WHEEL_SETTINGS.subtitle);
+                          setSpinDailyLimitInput(String(DEFAULT_SPIN_WHEEL_SETTINGS.dailyLimitPerUser ?? 0));
+                          setSpinMaxPerDayInput(String(DEFAULT_SPIN_WHEEL_SETTINGS.maxSpinsPerDay ?? 5));
+                          onNotify('Lucky Spin ကို Default (100–50,000 MMK · 10k=1, 30k=3, 50k=5 · Max 5/day) သို့ ပြန်သတ်မှတ်ပြီးပါပြီ။', 'info');
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#fffaf0] border border-[#e8cfa0] text-[#786446] hover:text-[#292012] text-[11px] font-bold cursor-pointer"
                       >
@@ -8585,74 +8610,48 @@ export function AdminPanelModal({
                     </div>
                   </div>
 
-                  {/* Live Preview + Force Guarantee Selector */}
+                  {/* Live Preview + Weighted Odds Summary */}
                   <div className="grid grid-cols-1 sm:grid-cols-[156px_1fr] gap-3 items-center p-3 rounded-xl bg-[#fffaf0] border border-[#e8cfa0]">
                     <div className="flex justify-center">
                       <SpinWheelSvg segments={activeSpinSegments} size={148} />
                     </div>
 
                     <div className="space-y-2.5 min-w-0">
-                      <div>
-                        <label
-                          htmlFor="spin-force-select"
-                          className="flex items-center gap-1 text-[11px] font-bold text-[#292012] mb-1"
-                        >
-                          <Target className="w-3.5 h-3.5 text-[#d97706] shrink-0" />
-                          <span>Force / Guarantee Specific Slot (သတ်မှတ်အကွက်ကိုပဲ ၁၀၀% ကျစေရန်)</span>
-                        </label>
-                        <select
-                          id="spin-force-select"
-                          value={safeSpinSettings.guaranteedSegmentId || ''}
-                          onChange={(e) => {
-                            const val = e.target.value || null;
-                            onUpdateSpinWheelSettings({
-                              guaranteedSegmentId: val,
-                            });
-                            const picked = activeSpinSegments.find((s) => s.id === val);
-                            onNotify(
-                              picked
-                                ? `🎯 "${picked.label}" ကို ၁၀၀% Force Guarantee သတ်မှတ်ပြီးပါပြီ။`
-                                : '⚖️ Weight (%) အချိုးအတိုင်း လှည့်မည့်စနစ်သို့ ပြောင်းပြီးပါပြီ။',
-                              'success',
-                            );
-                          }}
-                          className="w-full px-2.5 py-2 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#292012] outline-none focus:border-[#d97706]"
-                        >
-                          <option value="">
-                            ⚖️ Weight (%) အချိုးအတိုင်း လှည့်မည် (Use Weights)
-                          </option>
-                          {activeSpinSegments.map((seg) => (
-                            <option key={seg.id} value={seg.id}>
-                              🎯 Force 100%: {seg.label} (+{formatMmk(seg.bonusAmountMmk)})
-                            </option>
-                          ))}
-                        </select>
+                      <div className="rounded-lg bg-white border border-[#f3e4c3] px-3 py-2 text-[11px] text-[#786446] space-y-1">
+                        <div className="flex items-center gap-1.5 font-bold text-[#292012]">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span>Server-Authoritative Weighted Odds</span>
+                        </div>
+                        <p>
+                          Total Active Weight: <strong className="text-[#292012]">{totalSpinWeight}</strong> ·
+                          ဆုအားလုံးကို ဆာဗာဘက်မှ Weight အချိုးအတိုင်းသာ ကျပန်းရွေးချယ်ပါသည် (Guaranteed/Force win override မရှိပါ)။
+                        </p>
+                        <p className="text-[10px]">
+                          Asia/Yangon (MMT) ရက်စွဲအလိုက် ည ၁၂:၀၀ တွင် နေ့စဉ် Spin အကြိမ်အရေအတွက် အလိုအလျောက် ပြန်စပါသည်။
+                        </p>
                       </div>
 
-                      {safeSpinSettings.guaranteedSegmentId ? (
-                        (() => {
-                          const forced = activeSpinSegments.find(
-                            (s) => s.id === safeSpinSettings.guaranteedSegmentId,
-                          );
-                          return (
-                            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-[11px] text-[#15803d] font-medium">
-                              <strong>Force Mode Active:</strong> ဘီးလှည့်တိုင်း{' '}
-                              <strong>
-                                {forced?.label || 'Selected Slot'} (+
-                                {formatMmk(forced?.bonusAmountMmk || 0)})
-                              </strong>{' '}
-                              ကိုသာ ၁၀၀% ကျစေပါမည် (အခြား ဆုကြီးများ မကျပါ)။
-                            </div>
-                          );
-                        })()
-                      ) : (
-                        <div className="rounded-lg bg-white border border-[#f3e4c3] px-2.5 py-2 text-[11px] text-[#786446]">
-                          <strong className="text-[#292012]">
-                            Total Active Weight: {totalSpinWeight}%
-                          </strong>{' '}
-                          · Weight <strong>0%</strong> ထားထားသော ဆုကြီးများ လုံးဝမကျပါ။
-                        </div>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('gameshub')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#292012] text-[#fef3c7] text-[11px] font-bold cursor-pointer"
+                        >
+                          <Gamepad2 className="w-3.5 h-3.5" />
+                          <span>Manage User Spins (Grant / Reset)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onResetSpinDailyLimits();
+                            onNotify('ယနေ့ Customer Spin Limit အားလုံးကို Reset လုပ်ပြီးပါပြီ။', 'info');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#e8cfa0] bg-white text-[11px] font-bold text-[#786446] hover:text-[#292012] cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset All Users Today</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -9102,10 +9101,10 @@ export function AdminPanelModal({
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <h4 className="text-xs font-bold text-[#292012]">
-                        Spin Wheel Slots / Prizes ({safeSpinSegments.length})
+                        Lucky Spin Wheel Slots / Prizes ({safeSpinSegments.length})
                       </h4>
                       <p className="text-[11px] text-[#786446]">
-                        ဥပမာ 100 MMK ကို Weight 100% ထားပြီး ဆုကြီးများကို 0% ထားပါက 100 MMK ပဲ ကျပါမည်။
+                        Default ဆု ၆ မျိုး: 100, 500, 1,000, 5,000, 10,000, 50,000 MMK · Weight ကြီးလေ ကျနိုင်ခြေများလေ ဖြစ်ပြီး Weight 0% ထားပါက မကျပါ။
                       </p>
                     </div>
                     <button
@@ -9200,7 +9199,6 @@ export function AdminPanelModal({
                     const isEditing = editingSpinSegId === seg.id;
                     const isConfirmDelete = confirmDeleteSpinSegId === seg.id;
                     const isActive = seg.enabled !== false;
-                    const isForced = safeSpinSettings.guaranteedSegmentId === seg.id;
                     const weightVal = Math.max(0, Number(seg.weight) || 0);
                     const pctDisplay =
                       totalSpinWeight > 0 && isActive
@@ -9211,11 +9209,9 @@ export function AdminPanelModal({
                       <div
                         key={seg.id}
                         className={`bg-white border rounded-2xl p-3 space-y-2.5 ${
-                          isForced
-                            ? 'border-emerald-400 ring-1 ring-emerald-200'
-                            : isActive
-                              ? 'border-[#f3e4c3]'
-                              : 'border-red-200/70 opacity-75'
+                          isActive
+                            ? 'border-[#f3e4c3]'
+                            : 'border-red-200/70 opacity-75'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2.5">
@@ -9234,11 +9230,6 @@ export function AdminPanelModal({
                                 <span className="font-mono-num text-[11px] font-bold text-[#15803d]">
                                   +{formatMmk(seg.bonusAmountMmk)}
                                 </span>
-                                {isForced && (
-                                  <span className="text-[10px] font-extrabold text-emerald-700">
-                                    · 🎯 Forced 100%
-                                  </span>
-                                )}
                                 {!isActive && (
                                   <span className="text-[10px] font-bold text-red-600">
                                     · Paused
@@ -9246,11 +9237,11 @@ export function AdminPanelModal({
                                 )}
                               </div>
                               <div className="text-[11px] text-[#786446] font-mono-num mt-0.5">
-                                Weight: <strong className="text-[#292012]">{weightVal}%</strong>
-                                {!safeSpinSettings.guaranteedSegmentId && isActive && (
+                                Weight: <strong className="text-[#292012]">{weightVal}</strong>
+                                {isActive && (
                                   <span> · Chance: {pctDisplay}%</span>
                                 )}
-                                {weightVal === 0 && !isForced && (
+                                {weightVal === 0 && (
                                   <span className="text-red-600 font-semibold">
                                     {' '}
                                     (Never Drops)
@@ -9261,34 +9252,6 @@ export function AdminPanelModal({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1 shrink-0">
-                            {isActive && (
-                              <button
-                                type="button"
-                                title="Set this slot to 100% weight and all other slots to 0%"
-                                onClick={() => {
-                                  const nextSegments = safeSpinSegments.map((item) => ({
-                                    ...item,
-                                    weight: item.id === seg.id ? 100 : 0,
-                                  }));
-                                  onUpdateSpinWheelSettings({
-                                    segments: nextSegments,
-                                    guaranteedSegmentId: seg.id,
-                                  });
-                                  onNotify(
-                                    `"${seg.label}" ကို 100% သတ်မှတ်ပြီး အခြားအကွက်များကို 0% ထားလိုက်ပါပြီ။`,
-                                    'success',
-                                  );
-                                }}
-                                className={`px-2 py-1.5 rounded-lg border text-[10px] font-bold cursor-pointer ${
-                                  isForced
-                                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                                    : 'bg-[#fffaf0] border-[#e8cfa0] text-[#b45309] hover:bg-[#fef3c7]'
-                                }`}
-                              >
-                                {isForced ? '100% Active' : 'Only 100% This'}
-                              </button>
-                            )}
-
                             <button
                               type="button"
                               onClick={() => {
@@ -9299,10 +9262,7 @@ export function AdminPanelModal({
                                 );
                                 onUpdateSpinWheelSettings({
                                   segments: nextSegments,
-                                  guaranteedSegmentId:
-                                    safeSpinSettings.guaranteedSegmentId === seg.id && isActive
-                                      ? null
-                                      : safeSpinSettings.guaranteedSegmentId,
+                                  guaranteedSegmentId: null,
                                 });
                               }}
                               className={`px-2 py-1.5 rounded-lg border text-[10px] font-bold cursor-pointer ${
@@ -9340,10 +9300,7 @@ export function AdminPanelModal({
                                         segments: safeSpinSegments.filter(
                                           (item) => item.id !== seg.id,
                                         ),
-                                        guaranteedSegmentId:
-                                          safeSpinSettings.guaranteedSegmentId === seg.id
-                                            ? null
-                                            : safeSpinSettings.guaranteedSegmentId,
+                                        guaranteedSegmentId: null,
                                       });
                                       onNotify(`${seg.label} ကို ဖျက်ပြီးပါပြီ။`, 'info');
                                     }}
@@ -9546,6 +9503,8 @@ export function AdminPanelModal({
                   }}
                   onFetchSpinChancesOverview={onFetchSpinChancesOverview}
                   onAdjustSpinChance={onAdjustSpinChance}
+                  onResetUserSpinsToday={onResetUserSpinsToday}
+                  onOpenLuckySpinTab={() => setActiveTab('spinwheel')}
                   onNotify={onNotify}
                 />
               </Suspense>
