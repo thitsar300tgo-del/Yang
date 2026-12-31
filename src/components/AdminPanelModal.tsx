@@ -102,6 +102,10 @@ import type {
   VipBadgeColor,
   VipClaimRecord,
   VipTier,
+  HubSpinHistoryRecord,
+  HubSpinSegment,
+  SpinChanceAccountSummary,
+  SpinChanceGrantRecord,
 } from '../types/store';
 import {
   DEFAULT_BAN_REASON,
@@ -394,6 +398,34 @@ interface AdminPanelModalProps {
     redemptions?: GiftCodeRedemptionRecord[];
     error?: string;
   }>;
+  onFetchSpinChancesOverview?: (search?: string) => Promise<{
+    ok: boolean;
+    accounts?: SpinChanceAccountSummary[];
+    totalAccounts?: number;
+    grants?: SpinChanceGrantRecord[];
+    spins?: HubSpinHistoryRecord[];
+    segments?: HubSpinSegment[];
+    evSummary?: {
+      ticketPriceMmk: number;
+      maxPrizeMmk: number;
+      directCashEvMmk: number;
+      effectiveCashRtpMmk: number;
+      hitRatePercent: number;
+    };
+    error?: string;
+  }>;
+  onAdjustSpinChance?: (params: {
+    targetUserId: string;
+    delta: number;
+    reason?: string;
+    requestId: string;
+  }) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    targetAccount?: SpinChanceAccountSummary;
+    grant?: SpinChanceGrantRecord;
+    error?: string;
+  }>;
 }
 
 type AdminTab =
@@ -530,6 +562,8 @@ export function AdminPanelModal({
   onToggleGiftCode,
   onDeleteGiftCode,
   onFetchGiftCodeRedemptions,
+  onFetchSpinChancesOverview,
+  onAdjustSpinChance,
   onUpdateAdminPin,
   onUpdateGame,
   onAddGameSlot,
@@ -9510,6 +9544,8 @@ export function AdminPanelModal({
                   onSaveSettings={(next) => {
                     onUpdateShopSettings({ gamesHubSettings: next });
                   }}
+                  onFetchSpinChancesOverview={onFetchSpinChancesOverview}
+                  onAdjustSpinChance={onAdjustSpinChance}
                   onNotify={onNotify}
                 />
               </Suspense>

@@ -7,8 +7,13 @@ import type {
   GameRewardTier,
   GameSessionSummary,
   GamesHubSettings,
+  HubSpinEntryType,
+  HubSpinHistoryRecord,
+  HubSpinSegment,
   MainBannerSettings,
   MiniGameId,
+  SpinChanceAccountSummary,
+  SpinChanceGrantRecord,
   NewsEventItem,
   TicketPackId,
   OrderRecord,
@@ -4457,7 +4462,10 @@ export interface ServerGamesStatusResponse {
   ok: boolean;
   walletBalance?: number;
   ticketBalance?: number;
+  spinChanceBalance?: number;
   recentSessions?: GameSessionSummary[];
+  recentSpins?: HubSpinHistoryRecord[];
+  spinSegments?: HubSpinSegment[];
   schemaNeedsMigration?: boolean;
   error?: string;
 }
@@ -4494,11 +4502,98 @@ export async function fetchGamesStatusFromServer(): Promise<ServerGamesStatusRes
         typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
           ? Math.max(0, Math.floor(data.ticketBalance))
           : 0,
+      spinChanceBalance:
+        typeof data.spinChanceBalance === 'number' && Number.isFinite(data.spinChanceBalance)
+          ? Math.max(0, Math.floor(data.spinChanceBalance))
+          : 0,
       recentSessions: Array.isArray(data.recentSessions) ? data.recentSessions : [],
+      recentSpins: Array.isArray(data.recentSpins) ? data.recentSpins : [],
+      spinSegments: Array.isArray(data.spinSegments) ? data.spinSegments : undefined,
       schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error.' };
+  }
+}
+
+export async function playHubSpinWheelOnServer(params: {
+  requestId: string;
+}): Promise<{
+  ok: boolean;
+  duplicate?: boolean;
+  spin?: HubSpinHistoryRecord;
+  segment?: HubSpinSegment;
+  segmentIndex?: number;
+  entryType?: HubSpinEntryType;
+  walletBalance?: number;
+  ticketBalance?: number;
+  spinChanceBalance?: number;
+  insufficientBalance?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Server is not configured.' };
+  }
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      return { ok: false, error: 'Spin Wheel လှည့်ရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။' };
+    }
+    const res = await fetch('/api/customer/history?action=spin-wheel-play', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ requestId: params.requestId }),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const wb =
+      typeof data.walletBalance === 'number' && Number.isFinite(data.walletBalance)
+        ? Math.max(0, Math.round(data.walletBalance))
+        : undefined;
+    const tb =
+      typeof data.ticketBalance === 'number' && Number.isFinite(data.ticketBalance)
+        ? Math.max(0, Math.floor(data.ticketBalance))
+        : undefined;
+    const scb =
+      typeof data.spinChanceBalance === 'number' && Number.isFinite(data.spinChanceBalance)
+        ? Math.max(0, Math.floor(data.spinChanceBalance))
+        : undefined;
+
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        walletBalance: wb,
+        ticketBalance: tb,
+        spinChanceBalance: scb,
+        insufficientBalance: Boolean(data.insufficientBalance),
+        error: typeof data.error === 'string' ? data.error : `Spin error (${res.status})`,
+      };
+    }
+
+    return {
+      ok: true,
+      duplicate: Boolean(data.duplicate),
+      spin: data.spin as HubSpinHistoryRecord | undefined,
+      segment: data.segment as HubSpinSegment | undefined,
+      segmentIndex: typeof data.segmentIndex === 'number' ? data.segmentIndex : undefined,
+      entryType:
+        data.entryType === 'spin_chance' || data.entryType === 'ticket'
+          ? (data.entryType as HubSpinEntryType)
+          : undefined,
+      walletBalance: wb,
+      ticketBalance: tb,
+      spinChanceBalance: scb,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error. ထပ်မံကြိုးစားပါ။',
+    };
   }
 }
 
@@ -4959,6 +5054,99 @@ export async function fetchGiftCodeRedemptionsAdminApi(
       : [],
   };
 }
+
+export async function fetchAdminSpinChancesOverviewApi(
+  adminPin: string,
+  search = '',
+): Promise<{
+  ok: boolean;
+  accounts?: SpinChanceAccountSummary[];
+  totalAccounts?: number;
+  grants?: SpinChanceGrantRecord[];
+  spins?: HubSpinHistoryRecord[];
+  segments?: HubSpinSegment[];
+  evSummary?: {
+    ticketPriceMmk: number;
+    maxPrizeMmk: number;
+    directCashEvMmk: number;
+    effectiveCashRtpMmk: number;
+    hitRatePercent: number;
+  };
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'spin_chances_overview',
+    search,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    accounts: Array.isArray(data.accounts) ? (data.accounts as SpinChanceAccountSummary[]) : [],
+    totalAccounts: typeof data.totalAccounts === 'number' ? data.totalAccounts : undefined,
+    grants: Array.isArray(data.grants) ? (data.grants as SpinChanceGrantRecord[]) : [],
+    spins: Array.isArray(data.spins) ? (data.spins as HubSpinHistoryRecord[]) : [],
+    segments: Array.isArray(data.segments) ? (data.segments as HubSpinSegment[]) : undefined,
+    evSummary: data.evSummary as
+      | {
+          ticketPriceMmk: number;
+          maxPrizeMmk: number;
+          directCashEvMmk: number;
+          effectiveCashRtpMmk: number;
+          hitRatePercent: number;
+        }
+      | undefined,
+  };
+}
+
+export async function adjustAdminSpinChanceApi(
+  adminPin: string,
+  params: {
+    targetUserId: string;
+    delta: number;
+    reason?: string;
+    requestId: string;
+  },
+): Promise<{
+  ok: boolean;
+  duplicate?: boolean;
+  targetUserId?: string;
+  balanceBefore?: number;
+  balanceAfter?: number;
+  delta?: number;
+  grant?: SpinChanceGrantRecord;
+  error?: string;
+}> {
+  const data = await postAdminGiftCodeRequest({
+    adminPin,
+    action: 'spin_chance_adjust',
+    targetUserId: params.targetUserId,
+    delta: params.delta,
+    reason: params.reason || '',
+    requestId: params.requestId,
+  });
+  if (!data.ok) {
+    return {
+      ok: false,
+      error: typeof data.error === 'string' ? data.error : `Failed (${data.status})`,
+    };
+  }
+  return {
+    ok: true,
+    duplicate: Boolean(data.duplicate),
+    targetUserId: typeof data.targetUserId === 'string' ? data.targetUserId : params.targetUserId,
+    balanceBefore: typeof data.balanceBefore === 'number' ? data.balanceBefore : undefined,
+    balanceAfter: typeof data.balanceAfter === 'number' ? data.balanceAfter : undefined,
+    delta: typeof data.delta === 'number' ? data.delta : params.delta,
+    grant: data.grant as SpinChanceGrantRecord | undefined,
+  };
+}
+
 
 
 

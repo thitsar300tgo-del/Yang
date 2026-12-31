@@ -604,3 +604,173 @@ export function computeSpinEligibility(params: {
   };
 }
 
+/**
+ * Games Hub Spin Wheel (Purple Shop Edition)
+ *
+ * Weighted odds (sum = 1000 basis points = 100.0%):
+ * - Try Again         : 29.0% (0 MMK)
+ * - 100 MMK           : 26.0% (100 MMK)
+ * - +1 Ticket         : 15.0% (+1 game ticket)
+ * - 200 MMK           : 14.5% (200 MMK)
+ * - +1 Spin Chance    :  8.0% (+1 spin chance)
+ * - 500 MMK           :  6.0% (500 MMK)
+ * - 1,000 MMK Jackpot :  1.5% (1,000 MMK max cap)
+ *
+ * Expected Cash Value math per 350 MMK ticket spin:
+ * - Direct MMK payout EV = (0*0.29) + (100*0.26) + (200*0.145) + (500*0.06) + (1000*0.015) = 100.0 MMK
+ * - Replay factor from +1 Ticket (15%) + +1 Spin Chance (8%) = 1 / (1 - 0.23) = 1.2987x
+ * - Effective expected MMK paid out over replay chain = 100.0 * 1.2987 = ~129.87 MMK per 350 MMK ticket (~37.1% RTP)
+ * - Single-spin expected wallet + ticket face equivalent = 100 + 0.15*350 + 0.08*130 = ~162.9 MMK (< 350 MMK ticket price)
+ */
+import type { HubSpinSegment } from '../types/store';
+
+export const HUB_SPIN_MAX_REWARD_MMK = 1000;
+export const HUB_SPIN_TOTAL_WEIGHT = 1000;
+
+export const HUB_SPIN_SEGMENTS: HubSpinSegment[] = [
+  {
+    id: 'try_again',
+    label: 'Try Again',
+    myanmarLabel: 'ကံမကောင်းသေးပါ',
+    shortLabel: '0 MMK',
+    prizeType: 'none',
+    rewardMmk: 0,
+    ticketsAwarded: 0,
+    chancesAwarded: 0,
+    weight: 290,
+    color: '#3b2459',
+    accentColor: '#a78bfa',
+  },
+  {
+    id: 'mmk_100',
+    label: '100 MMK',
+    myanmarLabel: '၁၀၀ ကျပ်',
+    shortLabel: '100 MMK',
+    prizeType: 'wallet',
+    rewardMmk: 100,
+    ticketsAwarded: 0,
+    chancesAwarded: 0,
+    weight: 260,
+    color: '#6d28d9',
+    accentColor: '#ddd6fe',
+  },
+  {
+    id: 'plus_ticket',
+    label: '+1 Ticket',
+    myanmarLabel: 'လက်မှတ် +၁',
+    shortLabel: '+1 Ticket',
+    prizeType: 'ticket',
+    rewardMmk: 0,
+    ticketsAwarded: 1,
+    chancesAwarded: 0,
+    weight: 150,
+    color: '#4f46e5',
+    accentColor: '#c7d2fe',
+  },
+  {
+    id: 'mmk_200',
+    label: '200 MMK',
+    myanmarLabel: '၂၀၀ ကျပ်',
+    shortLabel: '200 MMK',
+    prizeType: 'wallet',
+    rewardMmk: 200,
+    ticketsAwarded: 0,
+    chancesAwarded: 0,
+    weight: 145,
+    color: '#7e22ce',
+    accentColor: '#f3e8ff',
+  },
+  {
+    id: 'plus_chance',
+    label: '+1 Spin Chance',
+    myanmarLabel: 'Spin အခွင့် +၁',
+    shortLabel: '+1 Spin',
+    prizeType: 'spin_chance',
+    rewardMmk: 0,
+    ticketsAwarded: 0,
+    chancesAwarded: 1,
+    weight: 80,
+    color: '#a21caf',
+    accentColor: '#fbcfe8',
+  },
+  {
+    id: 'mmk_500',
+    label: '500 MMK',
+    myanmarLabel: '၅၀၀ ကျပ်',
+    shortLabel: '500 MMK',
+    prizeType: 'wallet',
+    rewardMmk: 500,
+    ticketsAwarded: 0,
+    chancesAwarded: 0,
+    weight: 60,
+    color: '#9333ea',
+    accentColor: '#fde68a',
+  },
+  {
+    id: 'mmk_1000',
+    label: '1,000 MMK',
+    myanmarLabel: '၁,၀၀၀ ကျပ်',
+    shortLabel: '1,000 MMK',
+    prizeType: 'wallet',
+    rewardMmk: 1000,
+    ticketsAwarded: 0,
+    chancesAwarded: 0,
+    weight: 15,
+    color: '#d97706',
+    accentColor: '#fef3c7',
+  },
+];
+
+export const HUB_SPIN_SEGMENT_MAP: Record<string, HubSpinSegment> = Object.fromEntries(
+  HUB_SPIN_SEGMENTS.map((seg) => [seg.id, seg]),
+);
+
+export const HUB_SPIN_EV_SUMMARY = {
+  ticketPriceMmk: 350,
+  maxPrizeMmk: HUB_SPIN_MAX_REWARD_MMK,
+  directCashEvMmk: 100,
+  effectiveCashRtpMmk: 130,
+  hitRatePercent: 71.0,
+} as const;
+
+export function selectHubSpinSegmentWeighted(randomFloat: number): {
+  segment: HubSpinSegment;
+  index: number;
+} {
+  const totalWeight = HUB_SPIN_SEGMENTS.reduce((sum, s) => sum + s.weight, 0);
+  const clamped = Number.isFinite(randomFloat)
+    ? Math.max(0, Math.min(0.999999999, randomFloat))
+    : 0;
+  let roll = clamped * totalWeight;
+  for (let i = 0; i < HUB_SPIN_SEGMENTS.length; i++) {
+    roll -= HUB_SPIN_SEGMENTS[i].weight;
+    if (roll <= 0) {
+      return { segment: HUB_SPIN_SEGMENTS[i], index: i };
+    }
+  }
+  return { segment: HUB_SPIN_SEGMENTS[0], index: 0 };
+}
+
+/**
+ * Computes an absolute CSS rotation angle (in degrees, monotonically increasing)
+ * that lands the wheel cleanly with `segmentIndex` centered under the 12-o'clock pointer.
+ */
+export function computeHubWheelTargetRotation(
+  currentRotationDeg: number,
+  segmentIndex: number,
+  totalSegments = HUB_SPIN_SEGMENTS.length,
+  extraSpins = 6,
+): number {
+  const count = Math.max(1, totalSegments);
+  const sliceDeg = 360 / count;
+  const normalizedTarget = ((360 - (segmentIndex * sliceDeg + sliceDeg / 2)) % 360 + 360) % 360;
+  const currentMod = ((currentRotationDeg % 360) + 360) % 360;
+  let deltaMod = normalizedTarget - currentMod;
+  if (deltaMod < 0) deltaMod += 360;
+  // Subtle natural jitter within +-22% of slice width so consecutive hits look organic
+  const maxJitter = sliceDeg * 0.16;
+  const jitter = (Math.random() * 2 - 1) * maxJitter;
+  return currentRotationDeg + extraSpins * 360 + deltaMod + jitter;
+}
+
+

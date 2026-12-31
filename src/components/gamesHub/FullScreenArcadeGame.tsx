@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { MINI_GAME_ARTWORK } from './gameArtwork';
 import { DiamondRainCatchEngine } from './DiamondRainCatchGame';
 import { GameShell } from './GameShell';
-import { HeroMemoryMatchEngine } from './HeroMemoryMatchGame';
 import { LanternSkyRunnerEngine } from './LanternSkyRunnerGame';
 import { LethweiComboClashEngine } from './LethweiComboClashGame';
 import { ThingyanSplashBattleEngine } from './ThingyanSplashBattleGame';
@@ -130,7 +129,8 @@ export function FullScreenArcadeGame({
     }
   }, [lastScore, sessionId, submitScore]);
 
-  const resolvedArt = artworkUrl || MINI_GAME_ARTWORK[config.id];
+  const resolvedArt =
+    artworkUrl || (MINI_GAME_ARTWORK as Record<string, string>)[config.id] || '';
 
   const renderEngine = () => {
     if (!sessionId) return null;
@@ -166,15 +166,6 @@ export function FullScreenArcadeGame({
       case 'thingyanSplashBattle':
         return (
           <ThingyanSplashBattleEngine
-            key={key}
-            sessionId={sessionId}
-            config={config}
-            onFinish={handleEngineFinish}
-          />
-        );
-      case 'heroMemoryMatch':
-        return (
-          <HeroMemoryMatchEngine
             key={key}
             sessionId={sessionId}
             config={config}

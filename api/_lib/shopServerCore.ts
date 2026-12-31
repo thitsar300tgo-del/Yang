@@ -3,10 +3,15 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { SpinWheelSettings } from '../../src/types/store.js';
 import {
   DEFAULT_SPIN_WHEEL_SETTINGS,
+  HUB_SPIN_EV_SUMMARY,
+  HUB_SPIN_MAX_REWARD_MMK,
+  HUB_SPIN_SEGMENT_MAP,
+  HUB_SPIN_SEGMENTS,
   computeSpinEligibility,
   getMyanmarDateKey,
   getRecordMyanmarDateKey,
   resolveSpinWheelSettings,
+  selectHubSpinSegmentWeighted,
   selectSpinWheelWinner,
 } from '../../src/utils/spinWheel.js';
 import { deriveUserIdFromPhone, normalizePhone } from '../../src/utils/phone.js';
@@ -36,10 +41,16 @@ import {
 import type {
   GameRewardTier,
   GameSessionSummary,
+  HubSpinEntryType,
+  HubSpinHistoryRecord,
+  HubSpinPrizeType,
   MiniGameId,
+  SpinChanceAccountSummary,
+  SpinChanceGrantRecord,
   TicketPackId,
 } from '../../src/types/store.js';
 import {
+  ARCADE_SCORE_GAME_IDS,
   DEFAULT_MINI_GAME_CONFIGS,
   GAME_TICKET_PACKS,
   GAME_TICKET_PACK_MAP,
@@ -47,6 +58,8 @@ import {
   MINI_GAME_ORDER,
   TICKET_COST_PER_PLAY,
   evaluateGameReward,
+  getMiniGameConfig,
+  isValidArcadeScoreGameId,
   isValidMiniGameId,
   isValidTicketPackId,
   sanitizeGamesHubSettings,
@@ -284,13 +297,15 @@ const inFlightReferralClaimKeys = new Set<string>();
 const inFlightGamePurchaseIds = new Set<string>();
 const inFlightGameSessionIds = new Set<string>();
 const inFlightGameCompleteIds = new Set<string>();
-const ALLOWED_MINI_GAME_IDS = new Set<string>(MINI_GAME_ORDER);
+const ALLOWED_SCORE_MINI_GAME_IDS = new Set<string>(ARCADE_SCORE_GAME_IDS);
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const spinPlayLocks = new Set<string>();
 const spinUsageTodayCache = new Map<
   string,
   { dateKey: string; count: number; lastAt: string }
 >();
+const spinUserMutexQueue = new Map<string, Promise<void>>();
+const spinUserRateLimitMap = new Map<string, { windowStartMs: number; count: number; lastSpinMs: number }>();
 
 interface PendingTelegramDeleteRequest {
   token: string;
@@ -6752,349 +6767,10 @@ export async function handleTelegramWebhook(
 }
 
 export async function handleSpinWheelPlay(
-  _authHeader: string,
-  _rawBody: unknown,
-): Promise<HandlerResult> {
-  return {
-    statusCode: 410,
-    payload: {
-      ok: false,
-      error: 'Old Spin Wheel has been retired. Please play the 5 new games in Games Hub.',
-    },
-  };
-}
-
-// Legacy handler retained below as dead-path unreachable helper is removed cleanly
-async function _deprecatedSpinWheelUnused(
   authHeader: string,
   rawBody: unknown,
 ): Promise<HandlerResult> {
-  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<
-    string,
-    unknown
-  >;
-  const userId = normalizeTextField(body.userId, 80);
-  if (!userId || !/^[a-zA-Z0-9_-]{3,80}$/.test(userId)) {
-    return {
-      statusCode: 400,
-      payload: {
-        ok: false,
-        error: 'Spin Wheel လှည့်ရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။',
-      },
-    };
-  }
-
-  let verifiedEmail = '';
-  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (bearerMatch) {
-    const token = bearerMatch[1].trim();
-    const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
-    if (authErr || !authData?.user) {
-      return {
-        statusCode: 401,
-        payload: {
-          ok: false,
-          error: 'Session သက်တမ်းကုန်ဆုံးနေပါသည်။ အကောင့်ပြန်ဝင်ပေးပါ။',
-        },
-      };
-    }
-    verifiedEmail = (authData.user.email || '').trim().toLowerCase();
-  }
-
-  if (spinPlayLocks.has(userId)) {
-    return {
-      statusCode: 429,
-      payload: {
-        ok: false,
-        error: 'Spin လှည့်နေဆဲ ဖြစ်ပါသည်။ ခဏစောင့်ပါ။',
-      },
-    };
-  }
-
-  spinPlayLocks.add(userId);
-  try {
-    const { data: settingsRow } = await supabaseAdmin
-      .from('shop_settings')
-      .select('*')
-      .eq('id', 'default')
-      .maybeSingle();
-
-    const rawSettings = (settingsRow || {}) as Record<string, unknown>;
-    const rawSupportObj =
-      rawSettings.support_contact &&
-      typeof rawSettings.support_contact === 'object' &&
-      !Array.isArray(rawSettings.support_contact)
-        ? (rawSettings.support_contact as Record<string, unknown>)
-        : {};
-
-    let spinSettings: SpinWheelSettings = DEFAULT_SPIN_WHEEL_SETTINGS;
-    if (
-      rawSettings.spin_wheel &&
-      typeof rawSettings.spin_wheel === 'object' &&
-      !Array.isArray(rawSettings.spin_wheel)
-    ) {
-      spinSettings = resolveSpinWheelSettings(rawSettings.spin_wheel);
-    } else if (
-      rawSupportObj.spinWheelFallback &&
-      typeof rawSupportObj.spinWheelFallback === 'object'
-    ) {
-      spinSettings = resolveSpinWheelSettings(rawSupportObj.spinWheelFallback);
-    }
-
-    if (!spinSettings.enabled) {
-      return {
-        statusCode: 403,
-        payload: {
-          ok: false,
-          error: 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။',
-        },
-      };
-    }
-
-    const todayKey = getMyanmarDateKey();
-    const rawUsageByDay =
-      rawSupportObj.spinUsageByDay &&
-      typeof rawSupportObj.spinUsageByDay === 'object' &&
-      !Array.isArray(rawSupportObj.spinUsageByDay)
-        ? (rawSupportObj.spinUsageByDay as Record<string, unknown>)
-        : null;
-
-    const existingCounts =
-      rawUsageByDay &&
-      rawUsageByDay.date === todayKey &&
-      rawUsageByDay.counts &&
-      typeof rawUsageByDay.counts === 'object' &&
-      !Array.isArray(rawUsageByDay.counts)
-        ? { ...(rawUsageByDay.counts as Record<string, unknown>) }
-        : {};
-
-    const dbUserEntry = existingCounts[userId] as
-      | { count?: unknown; lastAt?: unknown }
-      | undefined;
-    const cacheEntry = spinUsageTodayCache.get(userId);
-
-    let usedToday = 0;
-    let latestSpinAt = '';
-    if (dbUserEntry && typeof dbUserEntry === 'object') {
-      const c = Math.max(0, Math.floor(Number(dbUserEntry.count) || 0));
-      const la = typeof dbUserEntry.lastAt === 'string' ? dbUserEntry.lastAt : '';
-      usedToday = Math.max(usedToday, c);
-      if (la > latestSpinAt) latestSpinAt = la;
-    }
-    if (cacheEntry && cacheEntry.dateKey === todayKey) {
-      usedToday = Math.max(usedToday, cacheEntry.count);
-      if (cacheEntry.lastAt > latestSpinAt) latestSpinAt = cacheEntry.lastAt;
-    }
-
-    if (
-      spinSettings.limitsResetAt &&
-      (!latestSpinAt || latestSpinAt <= spinSettings.limitsResetAt)
-    ) {
-      usedToday = 0;
-    }
-
-    const { data: userRow } = await supabaseAdmin
-      .from('users_activity')
-      .select('user_id, wallet_balance, phone_number, email')
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    const authoritativePhone = userRow
-      ? normalizePhone(String((userRow as { phone_number?: string }).phone_number || ''))
-      : '';
-    const authoritativeEmail =
-      (userRow && typeof (userRow as { email?: string | null }).email === 'string'
-        ? (userRow as { email: string }).email.trim().toLowerCase()
-        : '') || verifiedEmail;
-
-    const activeBan = await findActiveBanOnServer({
-      userId,
-      phone: authoritativePhone || normalizeTextField(body.userPhone, 40),
-      email: authoritativeEmail || normalizeTextField(body.userEmail, 160),
-    });
-    if (activeBan) {
-      return {
-        statusCode: 403,
-        payload: {
-          ok: false,
-          banned: true,
-          error: formatAccountBannedMessage(activeBan.reason),
-        },
-      };
-    }
-
-    let todayApprovedDepositMmk = 0;
-    if (spinSettings.depositRulesEnabled !== false) {
-      const ownerClauses: string[] = [];
-      if (/^[a-zA-Z0-9_-]{2,120}$/.test(userId)) {
-        ownerClauses.push(`user_id.eq.${userId}`);
-      }
-      if (authoritativePhone && /^[0-9+]{5,20}$/.test(authoritativePhone)) {
-        ownerClauses.push(`user_phone.eq.${authoritativePhone}`);
-      }
-      if (
-        authoritativeEmail &&
-        /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(authoritativeEmail)
-      ) {
-        ownerClauses.push(`user_email.ilike.${authoritativeEmail}`);
-      }
-
-      const rechargeQuery = supabaseAdmin
-        .from('recharges')
-        .select('user_id, user_phone, user_email, amount, status, created_at, reviewed_at')
-        .in('status', ['အတည်ပြုပြီး', 'approved', 'completed']);
-
-      const { data: approvedRecharges } =
-        ownerClauses.length > 0
-          ? await rechargeQuery
-              .or(ownerClauses.join(','))
-              .order('created_at', { ascending: false })
-              .limit(200)
-          : await rechargeQuery
-              .order('created_at', { ascending: false })
-              .limit(500);
-
-      if (Array.isArray(approvedRecharges)) {
-        for (const rec of approvedRecharges as Array<{
-          user_id: string | null;
-          user_phone: string | null;
-          user_email: string | null;
-          amount: number;
-          created_at: string;
-          reviewed_at?: string | null;
-        }>) {
-          const recUserId = rec.user_id?.trim() || '';
-          const recPhone = rec.user_phone ? normalizePhone(rec.user_phone) : '';
-          const recEmail = rec.user_email ? rec.user_email.trim().toLowerCase() : '';
-
-          const matchesUser =
-            (recUserId && recUserId === userId) ||
-            (authoritativePhone && recPhone === authoritativePhone) ||
-            (authoritativeEmail && recEmail === authoritativeEmail);
-
-          if (!matchesUser) continue;
-
-          const timestamp = rec.reviewed_at || rec.created_at;
-          if (getRecordMyanmarDateKey(timestamp) !== todayKey) continue;
-          todayApprovedDepositMmk += Math.max(0, Number(rec.amount) || 0);
-        }
-      }
-    }
-
-    const eligibility = computeSpinEligibility({
-      settings: spinSettings,
-      todayApprovedDepositMmk,
-      spinsUsedToday: usedToday,
-    });
-
-    if (!eligibility.canSpin) {
-      return {
-        statusCode: 403,
-        payload: {
-          ok: false,
-          spinsUsedToday: usedToday,
-          dailyLimitPerUser: spinSettings.dailyLimitPerUser,
-          todayApprovedDepositMmk: eligibility.todayApprovedDepositMmk,
-          earnedSpinsToday: eligibility.earnedSpinsToday,
-          remainingSpinsToday: eligibility.remainingSpinsToday,
-          error:
-            eligibility.blockReason ||
-            'ယနေ့အတွက် လှည့်ခွင့်မရှိတော့ပါ / သတ်မှတ်ငွေပမာဏ ထပ်မံဖြည့်သွင်းပါ။',
-        },
-      };
-    }
-
-    const { segment } = selectSpinWheelWinner(spinSettings);
-    const bonusAmountMmk = Math.max(0, Math.round(Number(segment.bonusAmountMmk) || 0));
-    const nowIso = new Date().toISOString();
-
-    let nextWalletBalance: number | null = null;
-    if (userRow) {
-      const currentBal = Number((userRow as { wallet_balance: number }).wallet_balance) || 0;
-      nextWalletBalance = currentBal + bonusAmountMmk;
-      if (bonusAmountMmk > 0) {
-        const { error: updErr } = await supabaseAdmin
-          .from('users_activity')
-          .update({ wallet_balance: nextWalletBalance })
-          .eq('user_id', userId);
-        if (updErr) {
-          return {
-            statusCode: 500,
-            payload: {
-              ok: false,
-              error: `Wallet update error: ${updErr.message}`,
-            },
-          };
-        }
-      }
-    }
-
-    const nextCount = usedToday + 1;
-    spinUsageTodayCache.set(userId, {
-      dateKey: todayKey,
-      count: nextCount,
-      lastAt: nowIso,
-    });
-
-    const updatedCounts = {
-      ...existingCounts,
-      [userId]: { count: nextCount, lastAt: nowIso },
-    };
-
-    const { error: settingsUpdateErr } = await supabaseAdmin
-      .from('shop_settings')
-      .update({
-        support_contact: {
-          ...rawSupportObj,
-          spinUsageByDay: {
-            date: todayKey,
-            counts: updatedCounts,
-          },
-        },
-      })
-      .eq('id', 'default');
-
-    if (settingsUpdateErr) {
-      return {
-        statusCode: 500,
-        payload: {
-          ok: false,
-          error: `Spin count save error: ${settingsUpdateErr.message}`,
-        },
-      };
-    }
-
-    const nextRemaining =
-      eligibility.remainingSpinsToday !== null
-        ? Math.max(0, eligibility.remainingSpinsToday - 1)
-        : null;
-
-    return {
-      statusCode: 200,
-      payload: {
-        ok: true,
-        segment,
-        bonusAmountMmk,
-        walletBalance: nextWalletBalance,
-        spinsUsedToday: nextCount,
-        dailyLimitPerUser: spinSettings.dailyLimitPerUser,
-        todayApprovedDepositMmk: eligibility.todayApprovedDepositMmk,
-        earnedSpinsToday: eligibility.earnedSpinsToday,
-        remainingSpinsToday: nextRemaining,
-      },
-    };
-  } catch (err) {
-    console.error('[handleSpinWheelPlay] error:', err);
-    return {
-      statusCode: 500,
-      payload: {
-        ok: false,
-        error: 'Spin Wheel request failed',
-      },
-    };
-  } finally {
-    spinPlayLocks.delete(userId);
-  }
+  return handleHubSpinWheelPlay(authHeader, rawBody);
 }
 
 export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResult> {
@@ -7170,6 +6846,7 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
           .from('users_activity')
           .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
           .neq('user_id', GIFT_CODE_SYS_STORE_USER_ID)
+          .neq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
           .order('last_login_at', { ascending: false })
           .limit(300),
       ).catch(() => ({ data: [], error: null })),
@@ -7446,6 +7123,13 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         action,
         body,
         targetId,
+      });
+    }
+
+    if (action === 'spin_chances_overview' || action === 'spin_chance_adjust') {
+      return await handleAdminSpinAction({
+        action,
+        body,
       });
     }
 
@@ -9194,10 +8878,12 @@ async function resolveReferralCodeDirectoryServer(): Promise<
       .from('users_activity')
       .select('user_id, account_name, phone_number, email, referral_code')
       .neq('user_id', GIFT_CODE_SYS_STORE_USER_ID)
+      .neq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
       .limit(500);
     if (Array.isArray(activities)) {
       for (const a of activities as Array<Record<string, unknown>>) {
-        if (String(a.user_id || '') === GIFT_CODE_SYS_STORE_USER_ID) continue;
+        const rawUid = String(a.user_id || '');
+        if (rawUid === GIFT_CODE_SYS_STORE_USER_ID || rawUid === SPIN_CHANCE_SYS_STORE_USER_ID) continue;
         const phone = normalizePhone(String(a.phone_number || ''));
         const userId = String(a.user_id || (phone ? deriveUserIdFromPhone(phone) : ''));
         const code =
@@ -9224,10 +8910,12 @@ async function resolveReferralCodeDirectoryServer(): Promise<
         .from('users_activity')
         .select('user_id, account_name, phone_number, email')
         .neq('user_id', GIFT_CODE_SYS_STORE_USER_ID)
+        .neq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
         .limit(500);
       if (Array.isArray(activities)) {
         for (const a of activities as Array<Record<string, unknown>>) {
-          if (String(a.user_id || '') === GIFT_CODE_SYS_STORE_USER_ID) continue;
+          const rawUid = String(a.user_id || '');
+          if (rawUid === GIFT_CODE_SYS_STORE_USER_ID || rawUid === SPIN_CHANCE_SYS_STORE_USER_ID) continue;
           const phone = normalizePhone(String(a.phone_number || ''));
           const userId = String(a.user_id || (phone ? deriveUserIdFromPhone(phone) : ''));
           const code = generateReferralCode(userId || phone);
@@ -9578,6 +9266,7 @@ async function loadCustomerWalletBalanceAuthoritative(params: {
 }
 
 const GIFT_CODE_SYS_STORE_USER_ID = '__sys_gift_codes_store__';
+const SPIN_CHANCE_SYS_STORE_USER_ID = '__sys_spin_wheel_store__';
 
 async function loadCustomerReferralWalletHistory(
   userIds: string | string[],
@@ -9589,7 +9278,7 @@ async function loadCustomerReferralWalletHistory(
   if (idList.length === 0) return [];
   const primaryUserId = idList[0];
   const entries: WalletHistoryRecord[] = [];
-  const [giftRes, refRes] = await Promise.all([
+  const [giftRes, refRes, spinRes] = await Promise.all([
     Promise.resolve(
       db
         .from('gift_code_redemptions')
@@ -9605,6 +9294,15 @@ async function loadCustomerReferralWalletHistory(
         .in('referrer_id', idList)
         .eq('status', 'credited')
         .order('credited_at', { ascending: false })
+        .limit(30),
+    ).catch(() => ({ data: null, error: null })),
+    Promise.resolve(
+      db
+        .from('spin_wheel_history')
+        .select('id, user_id, segment_label, reward_mmk, entry_type, created_at')
+        .in('user_id', idList)
+        .gt('reward_mmk', 0)
+        .order('created_at', { ascending: false })
         .limit(30),
     ).catch(() => ({ data: null, error: null })),
   ]);
@@ -9639,6 +9337,40 @@ async function loadCustomerReferralWalletHistory(
           description: rec.code ? `Gift Code: ${rec.code}` : 'Gift Code Redeemed',
           referenceId: rec.id,
           createdAt: rec.createdAt,
+        });
+      }
+    }
+  }
+
+  if (!spinRes?.error && Array.isArray(spinRes?.data)) {
+    for (const row of spinRes.data as Array<Record<string, unknown>>) {
+      const amount = Math.max(0, Math.round(Number(row.reward_mmk) || 0));
+      if (amount <= 0) continue;
+      const segLabel = String(row.segment_label || `${amount} MMK`).trim();
+      entries.push({
+        id: `spin-${String(row.id || '')}`,
+        userId: String(row.user_id || primaryUserId),
+        amountMmk: amount,
+        entryType: 'spin_wheel_win',
+        description: `Spin Wheel: ${segLabel}`,
+        referenceId: typeof row.id === 'string' ? row.id : undefined,
+        createdAt: String(row.created_at || new Date().toISOString()),
+      });
+    }
+  } else if (spinRes?.error && isMissingSpinRelationError(spinRes.error)) {
+    const sysSpin = await loadSystemSpinStore(db);
+    if (!sysSpin.error) {
+      const idSet = new Set(idList);
+      for (const s of sysSpin.store.spins) {
+        if (!idSet.has(s.userId) || s.rewardMmk <= 0) continue;
+        entries.push({
+          id: `spin-${s.id}`,
+          userId: s.userId,
+          amountMmk: s.rewardMmk,
+          entryType: 'spin_wheel_win',
+          description: `Spin Wheel: ${s.segmentLabel}`,
+          referenceId: s.id,
+          createdAt: s.createdAt,
         });
       }
     }
@@ -10417,9 +10149,9 @@ async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
   };
 }
 
-async function readShopGamesHubSettingsFromDb() {
+async function readShopGamesHubSettingsFromDb(db: SupabaseClient = supabaseAdmin) {
   try {
-    const { data } = await supabaseAdmin
+    const { data } = await db
       .from('shop_settings')
       .select('support_contact')
       .eq('id', 'default')
@@ -10434,11 +10166,11 @@ async function readShopGamesHubSettingsFromDb() {
   }
 }
 
-async function readFallbackArcadeState(): Promise<{
+async function readFallbackArcadeState(db: SupabaseClient = supabaseAdmin): Promise<{
   supportContact: Record<string, unknown>;
   state: FallbackArcadeState;
 }> {
-  const { data, error } = await supabaseAdmin
+  const { data, error } = await db
     .from('shop_settings')
     .select('support_contact')
     .eq('id', 'default')
@@ -10468,6 +10200,7 @@ async function readFallbackArcadeState(): Promise<{
 async function writeFallbackArcadeState(
   supportContact: Record<string, unknown>,
   state: FallbackArcadeState,
+  db: SupabaseClient = supabaseAdmin,
 ): Promise<void> {
   // Keep recent 150 sessions and 150 purchases per server fallback snapshot to prevent bloat
   const sessionEntries = Object.entries(state.sessions)
@@ -10488,7 +10221,7 @@ async function writeFallbackArcadeState(
     arcadeStateFallback: trimmedState,
   };
 
-  const { error } = await supabaseAdmin
+  const { error } = await db
     .from('shop_settings')
     .update({ support_contact: nextSupport })
     .eq('id', 'default');
@@ -10519,11 +10252,14 @@ function mapSessionRow(row: {
   };
 }
 
-async function getTicketBalanceForUser(userId: string): Promise<{
+async function getTicketBalanceForUser(
+  userId: string,
+  db: SupabaseClient = supabaseAdmin,
+): Promise<{
   ticketBalance: number;
   schemaNeedsMigration: boolean;
 }> {
-  const { data, error } = await supabaseAdmin
+  const { data, error } = await db
     .from('user_game_tickets')
     .select('ticket_balance')
     .eq('user_id', userId)
@@ -10531,7 +10267,7 @@ async function getTicketBalanceForUser(userId: string): Promise<{
 
   if (error) {
     if (isMissingArcadeRelationError(error)) {
-      const { state } = await readFallbackArcadeState();
+      const { state } = await readFallbackArcadeState(db);
       return {
         ticketBalance: Math.max(0, Math.floor(Number(state.tickets[userId]) || 0)),
         schemaNeedsMigration: true,
@@ -10549,6 +10285,7 @@ async function getTicketBalanceForUser(userId: string): Promise<{
 async function adjustUserTicketBalanceAtomic(
   userId: string,
   delta: number,
+  db: SupabaseClient = supabaseAdmin,
 ): Promise<{
   ok: true;
   previousTickets: number;
@@ -10561,7 +10298,7 @@ async function adjustUserTicketBalanceAtomic(
   schemaNeedsMigration?: boolean;
 }> {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const readRes = await supabaseAdmin
+    const readRes = await db
       .from('user_game_tickets')
       .select('ticket_balance')
       .eq('user_id', userId)
@@ -10591,7 +10328,7 @@ async function adjustUserTicketBalanceAtomic(
           ticketBalance: 0,
         };
       }
-      const insertRes = await supabaseAdmin
+      const insertRes = await db
         .from('user_game_tickets')
         .insert({
           user_id: userId,
@@ -10623,7 +10360,7 @@ async function adjustUserTicketBalanceAtomic(
       };
     }
 
-    const updRes = await supabaseAdmin
+    const updRes = await db
       .from('user_game_tickets')
       .update({
         ticket_balance: next,
@@ -10660,6 +10397,1630 @@ async function adjustUserTicketBalanceAtomic(
   };
 }
 
+async function adjustUserTicketUnified(params: {
+  userId: string;
+  delta: number;
+  db?: SupabaseClient;
+}): Promise<{
+  ok: true;
+  previousTickets: number;
+  newTickets: number;
+} | {
+  ok: false;
+  error: string;
+  ticketBalance: number;
+}> {
+  const db = params.db ?? supabaseAdmin;
+  const nativeRes = await adjustUserTicketBalanceAtomic(params.userId, params.delta, db);
+  if (nativeRes.ok) {
+    return {
+      ok: true,
+      previousTickets: nativeRes.previousTickets,
+      newTickets: nativeRes.newTickets,
+    };
+  }
+  if (!nativeRes.schemaNeedsMigration) {
+    return {
+      ok: false,
+      error: nativeRes.error,
+      ticketBalance: nativeRes.ticketBalance,
+    };
+  }
+
+  return withArcadeFallbackLock(async () => {
+    const { supportContact, state } = await readFallbackArcadeState(db);
+    const prev = Math.max(0, Math.floor(Number(state.tickets[params.userId]) || 0));
+    const next = prev + params.delta;
+    if (next < 0) {
+      return {
+        ok: false as const,
+        error: 'Ticket လက်ကျန် မလုံလောက်ပါ။ Ticket အရင်ဝယ်ယူပေးပါ။',
+        ticketBalance: prev,
+      };
+    }
+    state.tickets[params.userId] = next;
+    await writeFallbackArcadeState(supportContact, state, db);
+    return {
+      ok: true as const,
+      previousTickets: prev,
+      newTickets: next,
+    };
+  });
+}
+
+// =============================================================================
+// SPIN WHEEL & SPIN CHANCES (SERVER-AUTHORITATIVE + ZERO-MIGRATION FALLBACK)
+// =============================================================================
+
+interface SystemSpinStorePayload {
+  _kind: 'sys_spin_wheel_v1';
+  v: 1;
+  chances: Record<string, number>;
+  spins: HubSpinHistoryRecord[];
+  grants: SpinChanceGrantRecord[];
+  processedGrantRequestIds: Record<string, string>;
+}
+
+function createEmptySystemSpinStore(): SystemSpinStorePayload {
+  return {
+    _kind: 'sys_spin_wheel_v1',
+    v: 1,
+    chances: {},
+    spins: [],
+    grants: [],
+    processedGrantRequestIds: {},
+  };
+}
+
+function isMissingSpinRelationError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('could not find')
+  );
+}
+
+function withSpinUserLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const prev = spinUserMutexQueue.get(userId) || Promise.resolve();
+  let release!: () => void;
+  const nextBarrier = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = prev.then(() => nextBarrier);
+  spinUserMutexQueue.set(userId, chained);
+
+  return prev.then(
+    async () => {
+      try {
+        return await task();
+      } finally {
+        release();
+        if (spinUserMutexQueue.get(userId) === chained) {
+          spinUserMutexQueue.delete(userId);
+        }
+      }
+    },
+    async () => {
+      try {
+        return await task();
+      } finally {
+        release();
+        if (spinUserMutexQueue.get(userId) === chained) {
+          spinUserMutexQueue.delete(userId);
+        }
+      }
+    },
+  );
+}
+
+function checkSpinWheelRateLimit(userId: string): { allowed: boolean; error?: string } {
+  const now = Date.now();
+  const entry = spinUserRateLimitMap.get(userId);
+  if (!entry) {
+    spinUserRateLimitMap.set(userId, { windowStartMs: now, count: 1, lastSpinMs: now });
+    return { allowed: true };
+  }
+  if (now - entry.lastSpinMs < 550) {
+    return {
+      allowed: false,
+      error: 'Spin Wheel ကို ခဏစောင့်ပြီးမှ ထပ်လှည့်ပါ။',
+    };
+  }
+  if (now - entry.windowStartMs > 60_000) {
+    spinUserRateLimitMap.set(userId, { windowStartMs: now, count: 1, lastSpinMs: now });
+    return { allowed: true };
+  }
+  if (entry.count >= 35) {
+    return {
+      allowed: false,
+      error: 'တစ်မိနစ်အတွင်း Spin အကြိမ်ရေ ကန့်သတ်ချက် ပြည့်သွားပါသည်။ ခဏစောင့်ပါ။',
+    };
+  }
+  entry.count += 1;
+  entry.lastSpinMs = now;
+  return { allowed: true };
+}
+
+function parseSystemSpinStore(raw: unknown): SystemSpinStorePayload {
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) {
+    return createEmptySystemSpinStore();
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || parsed._kind !== 'sys_spin_wheel_v1') {
+      return createEmptySystemSpinStore();
+    }
+    const chances: Record<string, number> = {};
+    if (parsed.chances && typeof parsed.chances === 'object' && !Array.isArray(parsed.chances)) {
+      for (const [uid, val] of Object.entries(parsed.chances as Record<string, unknown>)) {
+        const cleanUid = uid.trim();
+        if (!cleanUid) continue;
+        const n = Math.max(0, Math.floor(Number(val) || 0));
+        if (n > 0) chances[cleanUid] = n;
+      }
+    }
+    const spins: HubSpinHistoryRecord[] = [];
+    if (Array.isArray(parsed.spins)) {
+      for (const s of parsed.spins) {
+        if (!s || typeof s !== 'object') continue;
+        const o = s as Record<string, unknown>;
+        const id = String(o.id || '').trim();
+        const userId = String(o.userId || '').trim();
+        if (!id || !userId) continue;
+        spins.push({
+          id,
+          userId,
+          userName: typeof o.userName === 'string' ? o.userName : null,
+          userPhone: typeof o.userPhone === 'string' ? o.userPhone : null,
+          userEmail: typeof o.userEmail === 'string' ? o.userEmail : null,
+          entryType: o.entryType === 'spin_chance' ? 'spin_chance' : 'ticket',
+          entryCost: 1,
+          segmentId: String(o.segmentId || 'try_again'),
+          segmentLabel: String(o.segmentLabel || 'Try Again'),
+          prizeType:
+            o.prizeType === 'wallet' || o.prizeType === 'ticket' || o.prizeType === 'spin_chance'
+              ? (o.prizeType as HubSpinPrizeType)
+              : 'none',
+          rewardMmk: Math.min(HUB_SPIN_MAX_REWARD_MMK, Math.max(0, Math.round(Number(o.rewardMmk) || 0))),
+          ticketsAwarded: Math.max(0, Math.floor(Number(o.ticketsAwarded) || 0)),
+          chancesAwarded: Math.max(0, Math.floor(Number(o.chancesAwarded) || 0)),
+          previousWallet: Math.max(0, Math.round(Number(o.previousWallet) || 0)),
+          newWallet: Math.max(0, Math.round(Number(o.newWallet) || 0)),
+          previousTickets: Math.max(0, Math.floor(Number(o.previousTickets) || 0)),
+          newTickets: Math.max(0, Math.floor(Number(o.newTickets) || 0)),
+          previousChances: Math.max(0, Math.floor(Number(o.previousChances) || 0)),
+          newChances: Math.max(0, Math.floor(Number(o.newChances) || 0)),
+          requestId: typeof o.requestId === 'string' && o.requestId ? o.requestId : null,
+          createdAt: String(o.createdAt || new Date().toISOString()),
+        });
+      }
+    }
+    const grants: SpinChanceGrantRecord[] = [];
+    if (Array.isArray(parsed.grants)) {
+      for (const g of parsed.grants) {
+        if (!g || typeof g !== 'object') continue;
+        const o = g as Record<string, unknown>;
+        const id = String(o.id || '').trim();
+        const targetUserId = String(o.targetUserId || '').trim();
+        if (!id || !targetUserId) continue;
+        grants.push({
+          id,
+          targetUserId,
+          targetName: typeof o.targetName === 'string' ? o.targetName : null,
+          targetPhone: typeof o.targetPhone === 'string' ? o.targetPhone : null,
+          targetEmail: typeof o.targetEmail === 'string' ? o.targetEmail : null,
+          delta: Math.round(Number(o.delta) || 0),
+          balanceBefore: Math.max(0, Math.floor(Number(o.balanceBefore) || 0)),
+          balanceAfter: Math.max(0, Math.floor(Number(o.balanceAfter) || 0)),
+          reason: typeof o.reason === 'string' ? o.reason : null,
+          grantedBy: String(o.grantedBy || 'admin'),
+          requestId: typeof o.requestId === 'string' && o.requestId ? o.requestId : null,
+          createdAt: String(o.createdAt || new Date().toISOString()),
+        });
+      }
+    }
+    const processedGrantRequestIds: Record<string, string> = {};
+    if (
+      parsed.processedGrantRequestIds &&
+      typeof parsed.processedGrantRequestIds === 'object' &&
+      !Array.isArray(parsed.processedGrantRequestIds)
+    ) {
+      for (const [reqId, grantId] of Object.entries(
+        parsed.processedGrantRequestIds as Record<string, unknown>,
+      )) {
+        if (typeof grantId === 'string' && reqId.trim() && grantId.trim()) {
+          processedGrantRequestIds[reqId.trim()] = grantId.trim();
+        }
+      }
+    }
+    return {
+      _kind: 'sys_spin_wheel_v1',
+      v: 1,
+      chances,
+      spins,
+      grants,
+      processedGrantRequestIds,
+    };
+  } catch {
+    return createEmptySystemSpinStore();
+  }
+}
+
+async function loadSystemSpinStore(db: SupabaseClient = supabaseAdmin): Promise<{
+  exists: boolean;
+  rawHash: string | null;
+  store: SystemSpinStorePayload;
+  error?: string;
+}> {
+  const { data, error } = await db
+    .from('users_activity')
+    .select('user_id, password_hash')
+    .eq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
+    .maybeSingle();
+
+  if (error) {
+    return {
+      exists: false,
+      rawHash: null,
+      store: createEmptySystemSpinStore(),
+      error: error.message,
+    };
+  }
+  if (!data) {
+    return {
+      exists: false,
+      rawHash: null,
+      store: createEmptySystemSpinStore(),
+    };
+  }
+  const rawHash =
+    typeof (data as { password_hash?: unknown }).password_hash === 'string'
+      ? (data as { password_hash: string }).password_hash
+      : null;
+  return {
+    exists: true,
+    rawHash,
+    store: parseSystemSpinStore(rawHash || ''),
+  };
+}
+
+async function saveSystemSpinStoreCas(params: {
+  db?: SupabaseClient;
+  expectedExists: boolean;
+  expectedRawHash: string | null;
+  nextStore: SystemSpinStorePayload;
+}): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
+  const db = params.db ?? supabaseAdmin;
+  const nowIso = new Date().toISOString();
+
+  // Keep payload compact inside users_activity row
+  const trimmedSpins = params.nextStore.spins.slice(0, 450);
+  const trimmedGrants = params.nextStore.grants.slice(0, 250);
+  const reqEntries = Object.entries(params.nextStore.processedGrantRequestIds).slice(-500);
+  const trimmedStore: SystemSpinStorePayload = {
+    _kind: 'sys_spin_wheel_v1',
+    v: 1,
+    chances: params.nextStore.chances,
+    spins: trimmedSpins,
+    grants: trimmedGrants,
+    processedGrantRequestIds: Object.fromEntries(reqEntries),
+  };
+  const nextRawHash = JSON.stringify(trimmedStore);
+
+  if (!params.expectedExists) {
+    const ins = await db
+      .from('users_activity')
+      .insert({
+        user_id: SPIN_CHANCE_SYS_STORE_USER_ID,
+        account_name: '__SYSTEM_SPIN_WHEEL__',
+        phone_number: SPIN_CHANCE_SYS_STORE_USER_ID,
+        email: null,
+        password_hash: nextRawHash,
+        wallet_balance: 0,
+        last_login_at: nowIso,
+        created_at: nowIso,
+      })
+      .select('user_id')
+      .maybeSingle();
+
+    if (ins.error) {
+      const errCode = String((ins.error as { code?: string }).code || '');
+      if (errCode === '23505') {
+        return { ok: true, conflict: true };
+      }
+      return { ok: false, error: ins.error.message };
+    }
+    return { ok: true };
+  }
+
+  let query = db
+    .from('users_activity')
+    .update({
+      password_hash: nextRawHash,
+      last_login_at: nowIso,
+    })
+    .eq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID);
+  if (params.expectedRawHash !== null) {
+    query = query.eq('password_hash', params.expectedRawHash);
+  } else {
+    query = query.is('password_hash', null);
+  }
+  const upd = await query.select('user_id').maybeSingle();
+  if (upd.error) {
+    return { ok: false, error: upd.error.message };
+  }
+  if (!upd.data) {
+    return { ok: true, conflict: true };
+  }
+  return { ok: true };
+}
+
+async function mutateSystemSpinStoreCas<T>(
+  db: SupabaseClient,
+  mutator: (
+    store: SystemSpinStorePayload,
+  ) =>
+    | { commit: false; result: T }
+    | { commit: true; nextStore: SystemSpinStorePayload; result: T },
+): Promise<{ ok: true; result: T } | { ok: false; error: string }> {
+  return withGiftCodeFallbackLock(SPIN_CHANCE_SYS_STORE_USER_ID, async () => {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const loaded = await loadSystemSpinStore(db);
+      if (loaded.error) {
+        return { ok: false, error: loaded.error };
+      }
+      const outcome = mutator(loaded.store);
+      if (!outcome.commit) {
+        return { ok: true, result: outcome.result };
+      }
+      const saved = await saveSystemSpinStoreCas({
+        db,
+        expectedExists: loaded.exists,
+        expectedRawHash: loaded.rawHash,
+        nextStore: outcome.nextStore,
+      });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error || 'Failed to persist spin state.' };
+      }
+      if (!saved.conflict) {
+        return { ok: true, result: outcome.result };
+      }
+    }
+    return { ok: false, error: 'Spin store contention. Please retry.' };
+  });
+}
+
+function mapSpinHistoryDbRow(row: Record<string, unknown>): HubSpinHistoryRecord {
+  const segId = String(row.segment_id || 'try_again');
+  const rewardMmk = Math.min(HUB_SPIN_MAX_REWARD_MMK, Math.max(0, Math.round(Number(row.reward_mmk) || 0)));
+  return {
+    id: String(row.id || ''),
+    userId: String(row.user_id || ''),
+    userName: typeof row.user_name === 'string' ? row.user_name : null,
+    userPhone: typeof row.user_phone === 'string' ? row.user_phone : null,
+    userEmail: typeof row.user_email === 'string' ? row.user_email : null,
+    entryType: row.entry_type === 'spin_chance' ? 'spin_chance' : 'ticket',
+    entryCost: 1,
+    segmentId: segId,
+    segmentLabel: String(row.segment_label || HUB_SPIN_SEGMENT_MAP[segId]?.label || 'Spin'),
+    prizeType:
+      row.prize_type === 'wallet' || row.prize_type === 'ticket' || row.prize_type === 'spin_chance'
+        ? (row.prize_type as HubSpinPrizeType)
+        : 'none',
+    rewardMmk,
+    ticketsAwarded: Math.max(0, Math.floor(Number(row.tickets_awarded) || 0)),
+    chancesAwarded: Math.max(0, Math.floor(Number(row.chances_awarded) || 0)),
+    previousWallet: Math.max(0, Math.round(Number(row.previous_wallet) || 0)),
+    newWallet: Math.max(0, Math.round(Number(row.new_wallet) || 0)),
+    previousTickets: Math.max(0, Math.floor(Number(row.previous_tickets) || 0)),
+    newTickets: Math.max(0, Math.floor(Number(row.new_tickets) || 0)),
+    previousChances: Math.max(0, Math.floor(Number(row.previous_chances) || 0)),
+    newChances: Math.max(0, Math.floor(Number(row.new_chances) || 0)),
+    requestId: typeof row.request_id === 'string' ? row.request_id : null,
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+function mapSpinGrantDbRow(row: Record<string, unknown>): SpinChanceGrantRecord {
+  return {
+    id: String(row.id || ''),
+    targetUserId: String(row.target_user_id || ''),
+    targetName: typeof row.target_name === 'string' ? row.target_name : null,
+    targetPhone: typeof row.target_phone === 'string' ? row.target_phone : null,
+    targetEmail: typeof row.target_email === 'string' ? row.target_email : null,
+    delta: Math.round(Number(row.delta) || 0),
+    balanceBefore: Math.max(0, Math.floor(Number(row.balance_before) || 0)),
+    balanceAfter: Math.max(0, Math.floor(Number(row.balance_after) || 0)),
+    reason: typeof row.reason === 'string' ? row.reason : null,
+    grantedBy: String(row.granted_by || 'admin'),
+    requestId: typeof row.request_id === 'string' ? row.request_id : null,
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+async function getSpinChanceBalanceForUser(
+  userIds: string | string[],
+  db: SupabaseClient = supabaseAdmin,
+): Promise<{ spinChanceBalance: number; fallbackUsed: boolean; holderUserId: string }> {
+  const idList = Array.from(
+    new Set((Array.isArray(userIds) ? userIds : [userIds]).map((v) => v.trim()).filter(Boolean)),
+  );
+  if (idList.length === 0) {
+    return { spinChanceBalance: 0, fallbackUsed: false, holderUserId: '' };
+  }
+  const primaryUserId = idList[0];
+
+  const { data, error } = await db
+    .from('user_spin_chances')
+    .select('user_id, spin_chance_balance')
+    .in('user_id', idList);
+
+  if (error) {
+    if (isMissingSpinRelationError(error)) {
+      const sysRes = await loadSystemSpinStore(db);
+      if (sysRes.error) {
+        throw new Error(sysRes.error);
+      }
+      let total = 0;
+      let holder = primaryUserId;
+      for (const uid of idList) {
+        const bal = Math.max(0, Math.floor(Number(sysRes.store.chances[uid]) || 0));
+        if (bal > 0 && total === 0) holder = uid;
+        total += bal;
+      }
+      return { spinChanceBalance: total, fallbackUsed: true, holderUserId: holder };
+    }
+    throw new Error(error.message || 'Could not read spin chance balance');
+  }
+
+  let total = 0;
+  let holder = primaryUserId;
+  for (const row of (data || []) as Array<{ user_id: string; spin_chance_balance: number }>) {
+    const bal = Math.max(0, Math.floor(Number(row.spin_chance_balance) || 0));
+    if (bal > 0 && total === 0) holder = row.user_id;
+    total += bal;
+  }
+  return { spinChanceBalance: total, fallbackUsed: false, holderUserId: holder };
+}
+
+async function adjustSpinChanceNativeCas(params: {
+  userId: string;
+  delta: number;
+  forbidNegative?: boolean;
+  db: SupabaseClient;
+}): Promise<
+  | { ok: true; balanceBefore: number; balanceAfter: number; schemaMissing: false }
+  | { ok: false; error: string; balanceBefore: number; schemaMissing?: boolean }
+> {
+  const { userId, delta, forbidNegative = false, db } = params;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const readRes = await db
+      .from('user_spin_chances')
+      .select('spin_chance_balance')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (readRes.error) {
+      if (isMissingSpinRelationError(readRes.error)) {
+        return { ok: false, error: 'SCHEMA_MISSING', balanceBefore: 0, schemaMissing: true };
+      }
+      return { ok: false, error: readRes.error.message || 'Failed to read spin chances', balanceBefore: 0 };
+    }
+
+    if (!readRes.data) {
+      if (delta < 0) {
+        return {
+          ok: false,
+          error: 'Spin Chance လက်ကျန် 0 ဖြစ်နေပါသဖြင့် နှုတ်ယူ၍မရပါ။',
+          balanceBefore: 0,
+        };
+      }
+      const ins = await db
+        .from('user_spin_chances')
+        .insert({
+          user_id: userId,
+          spin_chance_balance: delta,
+          updated_at: new Date().toISOString(),
+        })
+        .select('spin_chance_balance')
+        .maybeSingle();
+
+      if (!ins.error && ins.data) {
+        return {
+          ok: true,
+          balanceBefore: 0,
+          balanceAfter: Math.max(0, Math.floor(Number(ins.data.spin_chance_balance) || delta)),
+          schemaMissing: false,
+        };
+      }
+      continue;
+    }
+
+    const prev = Math.max(0, Math.floor(Number(readRes.data.spin_chance_balance) || 0));
+    const next = prev + delta;
+    if (next < 0) {
+      if (forbidNegative) {
+        return {
+          ok: false,
+          error: `Spin Chance ${Math.abs(delta)} နှုတ်ယူ၍မရပါ — လက်ရှိလက်ကျန် ${prev} သာ ရှိပါသည်။`,
+          balanceBefore: prev,
+        };
+      }
+      return {
+        ok: false,
+        error: 'Spin Chance လက်ကျန် မလုံလောက်ပါ။',
+        balanceBefore: prev,
+      };
+    }
+
+    const upd = await db
+      .from('user_spin_chances')
+      .update({
+        spin_chance_balance: next,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('user_id', userId)
+      .eq('spin_chance_balance', prev)
+      .select('spin_chance_balance')
+      .maybeSingle();
+
+    if (upd.error) {
+      return { ok: false, error: upd.error.message || 'Spin chance update failed', balanceBefore: prev };
+    }
+    if (upd.data) {
+      return {
+        ok: true,
+        balanceBefore: prev,
+        balanceAfter: Math.max(0, Math.floor(Number(upd.data.spin_chance_balance) || next)),
+        schemaMissing: false,
+      };
+    }
+  }
+  return { ok: false, error: 'Concurrent spin chance conflict. Please retry.', balanceBefore: 0 };
+}
+
+async function loadUserSpinHistory(
+  userIds: string | string[],
+  db: SupabaseClient = supabaseAdmin,
+  limit = 30,
+): Promise<HubSpinHistoryRecord[]> {
+  const idList = Array.from(
+    new Set((Array.isArray(userIds) ? userIds : [userIds]).map((v) => v.trim()).filter(Boolean)),
+  );
+  if (idList.length === 0) return [];
+
+  const { data, error } = await db
+    .from('spin_wheel_history')
+    .select('*')
+    .in('user_id', idList)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (!error && Array.isArray(data)) {
+    return data.map((r) => mapSpinHistoryDbRow(r as Record<string, unknown>));
+  }
+  if (error && isMissingSpinRelationError(error)) {
+    const sysRes = await loadSystemSpinStore(db);
+    if (sysRes.error) return [];
+    const idSet = new Set(idList);
+    return sysRes.store.spins.filter((s) => idSet.has(s.userId)).slice(0, limit);
+  }
+  return [];
+}
+
+export interface HubSpinPlayDependencies {
+  db?: SupabaseClient;
+  randomFloatFn?: () => number;
+  adjustWallet?: typeof adjustUserWalletOnServer;
+  authOverride?: {
+    ok: true;
+    authUid: string;
+    resolvedUserId: string;
+    candidateUserIds: string[];
+    resolvedPhone: string;
+    resolvedEmail: string;
+    resolvedName: string;
+    walletBalance: number;
+  };
+}
+
+export async function handleHubSpinWheelPlay(
+  authHeader: string,
+  rawBody: unknown,
+  deps?: HubSpinPlayDependencies,
+): Promise<HandlerResult> {
+  const db = deps?.db ?? supabaseAdmin;
+  const adjustWallet = deps?.adjustWallet ?? adjustUserWalletOnServer;
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const requestId = normalizeTextField(body.requestId, 96) || '';
+
+  if (!requestId || !/^[A-Za-z0-9_-]{8,96}$/.test(requestId)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: 'Invalid spin requestId.' },
+    };
+  }
+
+  let authUser: {
+    authUid: string;
+    resolvedUserId: string;
+    candidateUserIds: string[];
+    resolvedPhone: string;
+    resolvedEmail: string;
+    resolvedName: string;
+    walletBalance: number;
+  };
+
+  if (deps?.authOverride) {
+    authUser = deps.authOverride;
+  } else {
+    const auth = await resolveAuthenticatedArcadeUser(authHeader);
+    if (!auth.ok) {
+      return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
+    }
+    let ensuredUserId = auth.resolvedUserId;
+    let ensuredWallet = auth.walletBalance;
+    if (!auth.hasActivityRow) {
+      const ensured = await ensureCustomerActivityRowForArcade({
+        userId: auth.resolvedUserId,
+        userPhone: auth.resolvedPhone,
+        userEmail: auth.resolvedEmail,
+        userName: auth.resolvedName,
+      });
+      if (ensured) {
+        ensuredUserId = ensured.userId;
+        ensuredWallet = ensured.walletBalance;
+      }
+    }
+    authUser = {
+      authUid: auth.authUid,
+      resolvedUserId: ensuredUserId,
+      candidateUserIds: Array.from(new Set([ensuredUserId, ...auth.candidateUserIds])),
+      resolvedPhone: auth.resolvedPhone,
+      resolvedEmail: auth.resolvedEmail,
+      resolvedName: auth.resolvedName,
+      walletBalance: ensuredWallet,
+    };
+  }
+
+  const gamesSettings = await readShopGamesHubSettingsFromDb(db);
+  if (!gamesSettings.globalEnabled || !gamesSettings.games.spinWheel?.enabled) {
+    return {
+      statusCode: 403,
+      payload: { ok: false, error: 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။' },
+    };
+  }
+
+  // Fast idempotency check BEFORE rate-limit cooldown so retries/double-clicks get clean replay
+  const lookupSpinByReq = async () => {
+    const { data, error } = await db
+      .from('spin_wheel_history')
+      .select('*')
+      .eq('request_id', requestId)
+      .maybeSingle();
+    if (!error) {
+      return {
+        fallback: false,
+        record: data ? mapSpinHistoryDbRow(data as Record<string, unknown>) : null,
+      };
+    }
+    if (isMissingSpinRelationError(error)) {
+      const sys = await loadSystemSpinStore(db);
+      const found = sys.store.spins.find((s) => s.requestId === requestId) || null;
+      return { fallback: true, record: found };
+    }
+    throw new Error(error.message || 'Could not check spin idempotency');
+  };
+
+  try {
+    const preDup = await lookupSpinByReq();
+    if (preDup.record) {
+      if (!authUser.candidateUserIds.includes(preDup.record.userId)) {
+        return { statusCode: 409, payload: { ok: false, error: 'Duplicate spin requestId.' } };
+      }
+      const [chanceInfo, ticketInfo] = await Promise.all([
+        getSpinChanceBalanceForUser(authUser.candidateUserIds, db),
+        getTicketBalanceForUser(authUser.resolvedUserId, db),
+      ]);
+      const segIndex = Math.max(
+        0,
+        HUB_SPIN_SEGMENTS.findIndex((s) => s.id === preDup.record?.segmentId),
+      );
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          spin: preDup.record,
+          segment: HUB_SPIN_SEGMENTS[segIndex] || HUB_SPIN_SEGMENT_MAP[preDup.record.segmentId] || HUB_SPIN_SEGMENTS[0],
+          segmentIndex: segIndex,
+          entryType: preDup.record.entryType,
+          walletBalance: preDup.record.newWallet,
+          ticketBalance: ticketInfo.ticketBalance,
+          spinChanceBalance: chanceInfo.spinChanceBalance,
+        },
+      };
+    }
+  } catch (err) {
+    console.error('[handleHubSpinWheelPlay] idempotency precheck error:', err);
+    return { statusCode: 500, payload: { ok: false, error: 'Spin verification failed.' } };
+  }
+
+  const rate = checkSpinWheelRateLimit(authUser.resolvedUserId);
+  if (!rate.allowed) {
+    return {
+      statusCode: 429,
+      payload: { ok: false, error: rate.error || 'Too many spins. Please slow down.' },
+    };
+  }
+
+  return withSpinUserLock(authUser.resolvedUserId, async () => {
+    try {
+      // Re-check idempotency inside lock
+      const dupCheck = await lookupSpinByReq();
+      if (dupCheck.record) {
+        if (!authUser.candidateUserIds.includes(dupCheck.record.userId)) {
+          return { statusCode: 409, payload: { ok: false, error: 'Duplicate spin requestId.' } };
+        }
+        const [chanceInfo, ticketInfo] = await Promise.all([
+          getSpinChanceBalanceForUser(authUser.candidateUserIds, db),
+          getTicketBalanceForUser(authUser.resolvedUserId, db),
+        ]);
+        const segIndex = Math.max(
+          0,
+          HUB_SPIN_SEGMENTS.findIndex((s) => s.id === dupCheck.record?.segmentId),
+        );
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            duplicate: true,
+            spin: dupCheck.record,
+            segment: HUB_SPIN_SEGMENTS[segIndex] || HUB_SPIN_SEGMENTS[0],
+            segmentIndex: segIndex,
+            entryType: dupCheck.record.entryType,
+            walletBalance: dupCheck.record.newWallet,
+            ticketBalance: ticketInfo.ticketBalance,
+            spinChanceBalance: chanceInfo.spinChanceBalance,
+          },
+        };
+      }
+
+      // Refresh authoritative balances inside lock
+      let currentWallet = authUser.walletBalance;
+      if (!deps?.authOverride) {
+        const freshAuth = await resolveAuthenticatedArcadeUser(authHeader);
+        if (!freshAuth.ok) {
+          return { statusCode: freshAuth.statusCode, payload: { ok: false, error: freshAuth.error } };
+        }
+        currentWallet = freshAuth.walletBalance;
+      }
+
+      const [chanceInfo, ticketInfo] = await Promise.all([
+        getSpinChanceBalanceForUser(authUser.candidateUserIds, db),
+        getTicketBalanceForUser(authUser.resolvedUserId, db),
+      ]);
+
+      const prevChances = chanceInfo.spinChanceBalance;
+      const chanceHolderUid = chanceInfo.holderUserId || authUser.resolvedUserId;
+      const prevTickets = ticketInfo.ticketBalance;
+      const useFallbackSpinTable = chanceInfo.fallbackUsed;
+
+      if (prevChances <= 0 && prevTickets <= 0) {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            insufficientBalance: true,
+            walletBalance: currentWallet,
+            ticketBalance: 0,
+            spinChanceBalance: 0,
+            error:
+              'Spin Chance သို့မဟုတ် Game Ticket မရှိသေးပါ။ Ticket (350 MMK) ဝယ်ယူ၍ ကစားနိုင်ပါသည်။',
+          },
+        };
+      }
+
+      // 1) Consume entry: Spin Chance first, else Ticket
+      let entryType: HubSpinEntryType = 'ticket';
+      let afterEntryChances = prevChances;
+      let afterEntryTickets = prevTickets;
+
+      if (prevChances > 0) {
+        entryType = 'spin_chance';
+        if (useFallbackSpinTable) {
+          const decFallback = await mutateSystemSpinStoreCas<
+            { ok: true; balanceAfter: number } | { ok: false; error: string }
+          >(db, (store) => {
+            const holderBal = Math.max(0, Math.floor(Number(store.chances[chanceHolderUid]) || 0));
+            if (holderBal <= 0) {
+              return { commit: false, result: { ok: false, error: 'Insufficient spin chances.' } };
+            }
+            const nextChances = { ...store.chances, [chanceHolderUid]: holderBal - 1 };
+            return {
+              commit: true,
+              nextStore: { ...store, chances: nextChances },
+              result: { ok: true, balanceAfter: prevChances - 1 },
+            };
+          });
+          if (!decFallback.ok || !decFallback.result.ok) {
+            const decErr = !decFallback.ok
+              ? decFallback.error
+              : 'error' in decFallback.result
+                ? decFallback.result.error
+                : 'Insufficient spin chances.';
+            return {
+              statusCode: 400,
+              payload: {
+                ok: false,
+                insufficientBalance: true,
+                walletBalance: currentWallet,
+                ticketBalance: prevTickets,
+                spinChanceBalance: 0,
+                error: decErr,
+              },
+            };
+          }
+          afterEntryChances = decFallback.result.balanceAfter;
+        } else {
+          const decNative = await adjustSpinChanceNativeCas({
+            userId: chanceHolderUid,
+            delta: -1,
+            db,
+          });
+          if (!decNative.ok) {
+            return {
+              statusCode: 400,
+              payload: {
+                ok: false,
+                insufficientBalance: true,
+                walletBalance: currentWallet,
+                ticketBalance: prevTickets,
+                spinChanceBalance: decNative.balanceBefore,
+                error: decNative.error,
+              },
+            };
+          }
+          afterEntryChances = Math.max(0, prevChances - 1);
+        }
+      } else {
+        entryType = 'ticket';
+        const decTkt = await adjustUserTicketUnified({
+          userId: authUser.resolvedUserId,
+          delta: -1,
+          db,
+        });
+        if (!decTkt.ok) {
+          return {
+            statusCode: 400,
+            payload: {
+              ok: false,
+              insufficientBalance: true,
+              walletBalance: currentWallet,
+              ticketBalance: decTkt.ticketBalance,
+              spinChanceBalance: prevChances,
+              error: decTkt.error,
+            },
+          };
+        }
+        afterEntryTickets = decTkt.newTickets;
+      }
+
+      const refundEntry = async () => {
+        try {
+          if (entryType === 'spin_chance') {
+            if (useFallbackSpinTable) {
+              await mutateSystemSpinStoreCas(db, (store) => {
+                const cur = Math.max(0, Math.floor(Number(store.chances[chanceHolderUid]) || 0));
+                return {
+                  commit: true,
+                  nextStore: {
+                    ...store,
+                    chances: { ...store.chances, [chanceHolderUid]: cur + 1 },
+                  },
+                  result: true,
+                };
+              });
+            } else {
+              await adjustSpinChanceNativeCas({ userId: chanceHolderUid, delta: 1, db });
+            }
+          } else {
+            await adjustUserTicketUnified({ userId: authUser.resolvedUserId, delta: 1, db });
+          }
+        } catch {
+          // best-effort rollback
+        }
+      };
+
+      // 2) Server crypto-secure weighted RNG BEFORE returning to client
+      const rngFloat = deps?.randomFloatFn
+        ? deps.randomFloatFn()
+        : crypto.randomInt(0, 1_000_000) / 1_000_000;
+      const { segment, index: segmentIndex } = selectHubSpinSegmentWeighted(rngFloat);
+
+      const rewardMmk =
+        segment.prizeType === 'wallet'
+          ? Math.min(HUB_SPIN_MAX_REWARD_MMK, Math.max(0, Math.round(segment.rewardMmk)))
+          : 0;
+      const ticketsAwarded =
+        segment.prizeType === 'ticket' ? Math.max(1, Math.floor(segment.ticketsAwarded || 1)) : 0;
+      const chancesAwarded =
+        segment.prizeType === 'spin_chance' ? Math.max(1, Math.floor(segment.chancesAwarded || 1)) : 0;
+
+      // 3) Apply prize atomically (with entry refund if prize credit fails)
+      let finalWallet = currentWallet;
+      let finalTickets = afterEntryTickets;
+      let finalChances = afterEntryChances;
+
+      if (rewardMmk > 0) {
+        const walletRes = await adjustWallet({
+          userId: authUser.resolvedUserId,
+          userPhone: authUser.resolvedPhone,
+          userEmail: authUser.resolvedEmail,
+          userName: authUser.resolvedName,
+          deltaMmk: rewardMmk,
+        });
+        if (!walletRes.ok) {
+          await refundEntry();
+          return {
+            statusCode: 500,
+            payload: { ok: false, error: walletRes.error || 'Failed to credit spin reward.' },
+          };
+        }
+        finalWallet = walletRes.newBalance ?? currentWallet + rewardMmk;
+      } else if (ticketsAwarded > 0) {
+        const addTkt = await adjustUserTicketUnified({
+          userId: authUser.resolvedUserId,
+          delta: ticketsAwarded,
+          db,
+        });
+        if (!addTkt.ok) {
+          await refundEntry();
+          return {
+            statusCode: 500,
+            payload: { ok: false, error: addTkt.error || 'Failed to credit prize ticket.' },
+          };
+        }
+        finalTickets = addTkt.newTickets;
+      } else if (chancesAwarded > 0) {
+        if (useFallbackSpinTable) {
+          const addChanceFallback = await mutateSystemSpinStoreCas(db, (store) => {
+            const cur = Math.max(0, Math.floor(Number(store.chances[authUser.resolvedUserId]) || 0));
+            return {
+              commit: true,
+              nextStore: {
+                ...store,
+                chances: { ...store.chances, [authUser.resolvedUserId]: cur + chancesAwarded },
+              },
+              result: cur + chancesAwarded,
+            };
+          });
+          if (!addChanceFallback.ok) {
+            await refundEntry();
+            return { statusCode: 500, payload: { ok: false, error: addChanceFallback.error } };
+          }
+          finalChances = afterEntryChances + chancesAwarded;
+        } else {
+          const addChanceNative = await adjustSpinChanceNativeCas({
+            userId: authUser.resolvedUserId,
+            delta: chancesAwarded,
+            db,
+          });
+          if (!addChanceNative.ok) {
+            await refundEntry();
+            return { statusCode: 500, payload: { ok: false, error: addChanceNative.error } };
+          }
+          finalChances = afterEntryChances + chancesAwarded;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const spinId = `spn_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const spinRecord: HubSpinHistoryRecord = {
+        id: spinId,
+        userId: authUser.resolvedUserId,
+        userName: authUser.resolvedName || null,
+        userPhone: authUser.resolvedPhone || null,
+        userEmail: authUser.resolvedEmail || null,
+        entryType,
+        entryCost: 1,
+        segmentId: segment.id,
+        segmentLabel: segment.label,
+        prizeType: segment.prizeType,
+        rewardMmk,
+        ticketsAwarded,
+        chancesAwarded,
+        previousWallet: currentWallet,
+        newWallet: finalWallet,
+        previousTickets: prevTickets,
+        newTickets: finalTickets,
+        previousChances: prevChances,
+        newChances: finalChances,
+        requestId,
+        createdAt: nowIso,
+      };
+
+      if (useFallbackSpinTable) {
+        await mutateSystemSpinStoreCas(db, (store) => ({
+          commit: true,
+          nextStore: {
+            ...store,
+            spins: [spinRecord, ...store.spins.filter((s) => s.requestId !== requestId)],
+          },
+          result: true,
+        }));
+      } else {
+        const insSpin = await db.from('spin_wheel_history').insert({
+          id: spinRecord.id,
+          user_id: spinRecord.userId,
+          user_name: spinRecord.userName,
+          user_phone: spinRecord.userPhone,
+          user_email: spinRecord.userEmail,
+          entry_type: spinRecord.entryType,
+          entry_cost: 1,
+          segment_id: spinRecord.segmentId,
+          segment_label: spinRecord.segmentLabel,
+          prize_type: spinRecord.prizeType,
+          reward_mmk: spinRecord.rewardMmk,
+          tickets_awarded: spinRecord.ticketsAwarded,
+          chances_awarded: spinRecord.chancesAwarded,
+          previous_wallet: spinRecord.previousWallet,
+          new_wallet: spinRecord.newWallet,
+          previous_tickets: spinRecord.previousTickets,
+          new_tickets: spinRecord.newTickets,
+          previous_chances: spinRecord.previousChances,
+          new_chances: spinRecord.newChances,
+          request_id: requestId,
+          created_at: nowIso,
+        });
+        if (insSpin.error && isMissingSpinRelationError(insSpin.error)) {
+          await mutateSystemSpinStoreCas(db, (store) => ({
+            commit: true,
+            nextStore: {
+              ...store,
+              spins: [spinRecord, ...store.spins],
+            },
+            result: true,
+          }));
+        }
+      }
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: false,
+          spin: spinRecord,
+          segment,
+          segmentIndex,
+          entryType,
+          walletBalance: finalWallet,
+          ticketBalance: finalTickets,
+          spinChanceBalance: finalChances,
+        },
+      };
+    } catch (err) {
+      console.error('[handleHubSpinWheelPlay] unexpected error:', err);
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: 'Spin Wheel request failed. Please try again.' },
+      };
+    }
+  });
+}
+
+export async function handleAdminSpinAction(params: {
+  action: 'spin_chances_overview' | 'spin_chance_adjust';
+  body: Record<string, unknown>;
+  deps?: { db?: SupabaseClient };
+}): Promise<HandlerResult> {
+  const db = params.deps?.db ?? supabaseAdmin;
+  const { action, body } = params;
+
+  try {
+    if (action === 'spin_chances_overview') {
+      const search = (normalizeTextField(body.search, 80) || '').toLowerCase();
+
+      const [actRes, profilesRes, nativeChancesRes, nativeGrantsRes, nativeSpinsRes] =
+        await Promise.all([
+          Promise.resolve(
+            db
+              .from('users_activity')
+              .select('user_id, account_name, phone_number, email, wallet_balance, last_login_at')
+              .neq('user_id', GIFT_CODE_SYS_STORE_USER_ID)
+              .neq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
+              .order('last_login_at', { ascending: false })
+              .limit(300),
+          ).catch(() => ({ data: [], error: null })),
+          Promise.resolve(
+            db
+              .from('profiles')
+              .select('id, name, phone_number, email, created_at')
+              .order('created_at', { ascending: false })
+              .limit(300),
+          ).catch(() => ({ data: [], error: null })),
+          Promise.resolve(
+            db.from('user_spin_chances').select('user_id, spin_chance_balance'),
+          ).catch(() => ({ data: null, error: { code: '42P01', message: 'missing' } })),
+          Promise.resolve(
+            db
+              .from('spin_chance_grants')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ).catch(() => ({ data: null, error: { code: '42P01', message: 'missing' } })),
+          Promise.resolve(
+            db
+              .from('spin_wheel_history')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ).catch(() => ({ data: null, error: { code: '42P01', message: 'missing' } })),
+        ]);
+
+      // Build chance balance map + audit/spin lists (native or fallback seamlessly)
+      let fallbackStore: SystemSpinStorePayload | null = null;
+      const needFallback = Boolean(
+        nativeChancesRes?.error && isMissingSpinRelationError(nativeChancesRes.error),
+      );
+      if (
+        needFallback ||
+        (nativeGrantsRes?.error && isMissingSpinRelationError(nativeGrantsRes.error)) ||
+        (nativeSpinsRes?.error && isMissingSpinRelationError(nativeSpinsRes.error))
+      ) {
+        const sysLoaded = await loadSystemSpinStore(db);
+        fallbackStore = sysLoaded.store;
+      }
+
+      const chanceMap = new Map<string, number>();
+      if (!needFallback && Array.isArray(nativeChancesRes?.data)) {
+        for (const r of nativeChancesRes.data as Array<{ user_id: string; spin_chance_balance: number }>) {
+          chanceMap.set(r.user_id, Math.max(0, Math.floor(Number(r.spin_chance_balance) || 0)));
+        }
+      } else if (fallbackStore) {
+        for (const [uid, bal] of Object.entries(fallbackStore.chances)) {
+          chanceMap.set(uid, Math.max(0, Math.floor(Number(bal) || 0)));
+        }
+      }
+
+      // Ticket balance map (native or arcade fallback)
+      const ticketMap = new Map<string, number>();
+      const nativeTicketsRes = await Promise.resolve(
+        db.from('user_game_tickets').select('user_id, ticket_balance'),
+      ).catch(() => ({ data: null, error: { code: '42P01', message: 'missing' } }));
+      if (!nativeTicketsRes?.error && Array.isArray(nativeTicketsRes?.data)) {
+        for (const r of nativeTicketsRes.data as Array<{ user_id: string; ticket_balance: number }>) {
+          ticketMap.set(r.user_id, Math.max(0, Math.floor(Number(r.ticket_balance) || 0)));
+        }
+      } else {
+        try {
+          const { state } = await readFallbackArcadeState(db);
+          for (const [uid, bal] of Object.entries(state.tickets)) {
+            ticketMap.set(uid, Math.max(0, Math.floor(Number(bal) || 0)));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const seenIds = new Set<string>();
+      const seenPhones = new Set<string>();
+      const seenEmails = new Set<string>();
+      const accounts: SpinChanceAccountSummary[] = [];
+
+      const rawActivities = Array.isArray(actRes?.data) ? actRes.data : [];
+      for (const a of rawActivities as Array<Record<string, unknown>>) {
+        const uid = String(a.user_id || '').trim();
+        if (
+          !uid ||
+          uid === GIFT_CODE_SYS_STORE_USER_ID ||
+          uid === SPIN_CHANCE_SYS_STORE_USER_ID
+        ) {
+          continue;
+        }
+        const phone = normalizePhone(String(a.phone_number || ''));
+        const email = String(a.email || '').trim().toLowerCase();
+        seenIds.add(uid);
+        if (phone) seenPhones.add(phone);
+        if (email) seenEmails.add(email);
+        accounts.push({
+          userId: uid,
+          name: String(a.account_name || 'Customer').trim() || 'Customer',
+          phone: phone || null,
+          email: email || null,
+          walletBalance: Math.max(0, Math.round(Number(a.wallet_balance) || 0)),
+          spinChanceBalance: chanceMap.get(uid) ?? 0,
+          ticketBalance: ticketMap.get(uid) ?? 0,
+          lastLoginAt: typeof a.last_login_at === 'string' ? a.last_login_at : null,
+        });
+      }
+
+      const rawProfiles = Array.isArray(profilesRes?.data) ? profilesRes.data : [];
+      for (const p of rawProfiles as Array<Record<string, unknown>>) {
+        const pid = String(p.id || '').trim();
+        const phone = normalizePhone(String(p.phone_number || ''));
+        const email = String(p.email || '').trim().toLowerCase();
+        const canonicalId = phone ? deriveUserIdFromPhone(phone) : pid;
+        if (
+          !canonicalId ||
+          seenIds.has(pid) ||
+          seenIds.has(canonicalId) ||
+          (phone && seenPhones.has(phone)) ||
+          (email && seenEmails.has(email))
+        ) {
+          continue;
+        }
+        seenIds.add(canonicalId);
+        if (phone) seenPhones.add(phone);
+        if (email) seenEmails.add(email);
+        accounts.push({
+          userId: canonicalId,
+          name: String(p.name || 'Customer').trim() || 'Customer',
+          phone: phone || null,
+          email: email || null,
+          walletBalance: 0,
+          spinChanceBalance: (chanceMap.get(canonicalId) ?? 0) + (pid !== canonicalId ? (chanceMap.get(pid) ?? 0) : 0),
+          ticketBalance: ticketMap.get(canonicalId) ?? 0,
+          lastLoginAt: typeof p.created_at === 'string' ? p.created_at : null,
+        });
+      }
+
+      const filteredAccounts = search
+        ? accounts.filter((acc) => {
+            const hay = `${acc.name} ${acc.phone || ''} ${acc.email || ''} ${acc.userId}`.toLowerCase();
+            return hay.includes(search);
+          })
+        : accounts;
+
+      const grants: SpinChanceGrantRecord[] =
+        !nativeGrantsRes?.error && Array.isArray(nativeGrantsRes?.data)
+          ? (nativeGrantsRes.data as Array<Record<string, unknown>>).map(mapSpinGrantDbRow)
+          : fallbackStore?.grants.slice(0, 50) || [];
+
+      const spins: HubSpinHistoryRecord[] =
+        !nativeSpinsRes?.error && Array.isArray(nativeSpinsRes?.data)
+          ? (nativeSpinsRes.data as Array<Record<string, unknown>>).map(mapSpinHistoryDbRow)
+          : fallbackStore?.spins.slice(0, 50) || [];
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          accounts: filteredAccounts.slice(0, 100),
+          totalAccounts: accounts.length,
+          grants,
+          spins,
+          segments: HUB_SPIN_SEGMENTS,
+          evSummary: HUB_SPIN_EV_SUMMARY,
+        },
+      };
+    }
+
+    // spin_chance_adjust (Grant positive 1..1000 or Revoke negative -1000..-1)
+    const rawTargetId = normalizeTextField(body.targetUserId, 120) || '';
+    const rawDelta = Number(body.delta);
+    const reason = normalizeTextField(body.reason, 160) || null;
+    const requestId = normalizeTextField(body.requestId, 96) || '';
+
+    if (
+      !rawTargetId ||
+      rawTargetId === GIFT_CODE_SYS_STORE_USER_ID ||
+      rawTargetId === SPIN_CHANCE_SYS_STORE_USER_ID
+    ) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Valid target account User ID is required.' },
+      };
+    }
+    if (!Number.isInteger(rawDelta) || rawDelta === 0 || rawDelta < -1000 || rawDelta > 1000) {
+      return {
+        statusCode: 400,
+        payload: {
+          ok: false,
+          error: 'Spin Chance delta must be a non-zero whole number between -1000 and 1000.',
+        },
+      };
+    }
+    if (!requestId || !/^[A-Za-z0-9_-]{8,96}$/.test(requestId)) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'Valid idempotency requestId is required.' },
+      };
+    }
+
+    // Check idempotency FIRST (native then fallback)
+    const existingGrantRes = await db
+      .from('spin_chance_grants')
+      .select('*')
+      .eq('request_id', requestId)
+      .maybeSingle();
+
+    const useFallbackGrants = Boolean(
+      existingGrantRes.error && isMissingSpinRelationError(existingGrantRes.error),
+    );
+    if (!useFallbackGrants && existingGrantRes.error) {
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: existingGrantRes.error.message || 'Grant check failed.' },
+      };
+    }
+    if (!useFallbackGrants && existingGrantRes.data) {
+      const existingGrant = mapSpinGrantDbRow(existingGrantRes.data as Record<string, unknown>);
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          targetUserId: existingGrant.targetUserId,
+          balanceBefore: existingGrant.balanceBefore,
+          balanceAfter: existingGrant.balanceAfter,
+          delta: existingGrant.delta,
+          grant: existingGrant,
+        },
+      };
+    }
+
+    // Verify target customer account actually exists in users_activity or profiles
+    const [actRes, profRes] = await Promise.all([
+      db
+        .from('users_activity')
+        .select('user_id, account_name, phone_number, email')
+        .eq('user_id', rawTargetId)
+        .maybeSingle(),
+      db
+        .from('profiles')
+        .select('id, name, phone_number, email')
+        .eq('id', rawTargetId)
+        .maybeSingle(),
+    ]);
+
+    let resolvedTargetId = rawTargetId;
+    let targetName: string | null = null;
+    let targetPhone: string | null = null;
+    let targetEmail: string | null = null;
+
+    if (actRes.data) {
+      const r = actRes.data as Record<string, unknown>;
+      resolvedTargetId = String(r.user_id || rawTargetId);
+      targetName = typeof r.account_name === 'string' ? r.account_name : null;
+      targetPhone = typeof r.phone_number === 'string' ? r.phone_number : null;
+      targetEmail = typeof r.email === 'string' ? r.email : null;
+    } else if (profRes.data) {
+      const r = profRes.data as Record<string, unknown>;
+      const ph = normalizePhone(String(r.phone_number || ''));
+      resolvedTargetId = ph ? deriveUserIdFromPhone(ph) : String(r.id || rawTargetId);
+      targetName = typeof r.name === 'string' ? r.name : null;
+      targetPhone = ph || (typeof r.phone_number === 'string' ? r.phone_number : null);
+      targetEmail = typeof r.email === 'string' ? r.email : null;
+    } else {
+      return {
+        statusCode: 404,
+        payload: {
+          ok: false,
+          error: 'Target customer account not found in database.',
+        },
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const grantId = `scg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    if (useFallbackGrants) {
+      const mutRes = await mutateSystemSpinStoreCas<
+        | { ok: true; duplicate: boolean; grant: SpinChanceGrantRecord }
+        | { ok: false; statusCode: number; error: string }
+      >(db, (store) => {
+        const dupGrantId = store.processedGrantRequestIds[requestId];
+        const dupGrant =
+          store.grants.find((g) => g.requestId === requestId || g.id === dupGrantId) || null;
+        if (dupGrant) {
+          return {
+            commit: false,
+            result: {
+              ok: true,
+              duplicate: true,
+              grant: dupGrant,
+            },
+          };
+        }
+        if (dupGrantId) {
+          // Request already applied previously even if trimmed from 250-item display list
+          const currentBal = Math.max(0, Math.floor(Number(store.chances[resolvedTargetId]) || 0));
+          return {
+            commit: false,
+            result: {
+              ok: true,
+              duplicate: true,
+              grant: {
+                id: dupGrantId,
+                targetUserId: resolvedTargetId,
+                targetName,
+                targetPhone,
+                targetEmail,
+                delta: rawDelta,
+                balanceBefore: Math.max(0, currentBal - rawDelta),
+                balanceAfter: currentBal,
+                reason,
+                grantedBy: 'admin',
+                requestId,
+                createdAt: nowIso,
+              } satisfies SpinChanceGrantRecord,
+            },
+          };
+        }
+
+        const prev = Math.max(0, Math.floor(Number(store.chances[resolvedTargetId]) || 0));
+        const next = prev + rawDelta;
+        if (next < 0) {
+          return {
+            commit: false,
+            result: {
+              ok: false,
+              statusCode: 400,
+              error: `Spin Chance ${Math.abs(rawDelta)} နှုတ်ယူ၍မရပါ — လက်ရှိလက်ကျန် ${prev} သာ ရှိပါသည်။`,
+            },
+          };
+        }
+
+        const grantRecord: SpinChanceGrantRecord = {
+          id: grantId,
+          targetUserId: resolvedTargetId,
+          targetName,
+          targetPhone,
+          targetEmail,
+          delta: rawDelta,
+          balanceBefore: prev,
+          balanceAfter: next,
+          reason,
+          grantedBy: 'admin',
+          requestId,
+          createdAt: nowIso,
+        };
+
+        return {
+          commit: true,
+          nextStore: {
+            ...store,
+            chances: { ...store.chances, [resolvedTargetId]: next },
+            grants: [grantRecord, ...store.grants],
+            processedGrantRequestIds: {
+              ...store.processedGrantRequestIds,
+              [requestId]: grantId,
+            },
+          },
+          result: {
+            ok: true,
+            duplicate: false,
+            grant: grantRecord,
+          },
+        };
+      });
+
+      if (!mutRes.ok) {
+        return { statusCode: 500, payload: { ok: false, error: mutRes.error } };
+      }
+      if (!mutRes.result.ok) {
+        return { statusCode: mutRes.result.statusCode, payload: { ok: false, error: mutRes.result.error } };
+      }
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          duplicate: mutRes.result.duplicate,
+          targetUserId: mutRes.result.grant.targetUserId,
+          balanceBefore: mutRes.result.grant.balanceBefore,
+          balanceAfter: mutRes.result.grant.balanceAfter,
+          delta: mutRes.result.grant.delta,
+          grant: mutRes.result.grant,
+        },
+      };
+    }
+
+    // Native table path
+    const adjNative = await adjustSpinChanceNativeCas({
+      userId: resolvedTargetId,
+      delta: rawDelta,
+      forbidNegative: true,
+      db,
+    });
+    if (!adjNative.ok) {
+      return {
+        statusCode: adjNative.schemaMissing ? 500 : 400,
+        payload: { ok: false, error: adjNative.error },
+      };
+    }
+
+    const grantRecord: SpinChanceGrantRecord = {
+      id: grantId,
+      targetUserId: resolvedTargetId,
+      targetName,
+      targetPhone,
+      targetEmail,
+      delta: rawDelta,
+      balanceBefore: adjNative.balanceBefore,
+      balanceAfter: adjNative.balanceAfter,
+      reason,
+      grantedBy: 'admin',
+      requestId,
+      createdAt: nowIso,
+    };
+
+    const insGrant = await db.from('spin_chance_grants').insert({
+      id: grantRecord.id,
+      target_user_id: grantRecord.targetUserId,
+      target_name: grantRecord.targetName,
+      target_phone: grantRecord.targetPhone,
+      target_email: grantRecord.targetEmail,
+      delta: grantRecord.delta,
+      balance_before: grantRecord.balanceBefore,
+      balance_after: grantRecord.balanceAfter,
+      reason: grantRecord.reason,
+      granted_by: 'admin',
+      request_id: requestId,
+      created_at: nowIso,
+    });
+
+    if (insGrant.error) {
+      // Roll back chance delta on audit insert failure (unless duplicate requestId race)
+      await adjustSpinChanceNativeCas({
+        userId: resolvedTargetId,
+        delta: -rawDelta,
+        db,
+      });
+      const reloadDup = await db
+        .from('spin_chance_grants')
+        .select('*')
+        .eq('request_id', requestId)
+        .maybeSingle();
+      if (reloadDup.data) {
+        const g = mapSpinGrantDbRow(reloadDup.data as Record<string, unknown>);
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            duplicate: true,
+            targetUserId: g.targetUserId,
+            balanceBefore: g.balanceBefore,
+            balanceAfter: g.balanceAfter,
+            delta: g.delta,
+            grant: g,
+          },
+        };
+      }
+      return {
+        statusCode: 500,
+        payload: { ok: false, error: insGrant.error.message || 'Failed to record grant audit.' },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        duplicate: false,
+        targetUserId: grantRecord.targetUserId,
+        balanceBefore: grantRecord.balanceBefore,
+        balanceAfter: grantRecord.balanceAfter,
+        delta: grantRecord.delta,
+        grant: grantRecord,
+      },
+    };
+  } catch (err) {
+    console.error('[handleAdminSpinAction] unexpected error:', err);
+    return {
+      statusCode: 500,
+      payload: { ok: false, error: 'Spin Chances admin action failed.' },
+    };
+  }
+}
+
 export async function handleGamesStatus(authHeader: string): Promise<HandlerResult> {
   try {
     const auth = await resolveAuthenticatedArcadeUser(authHeader);
@@ -10667,8 +12028,12 @@ export async function handleGamesStatus(authHeader: string): Promise<HandlerResu
       return { statusCode: auth.statusCode, payload: { ok: false, error: auth.error } };
     }
 
-    const ticketInfo = await getTicketBalanceForUser(auth.resolvedUserId);
-    const gamesSettings = await readShopGamesHubSettingsFromDb();
+    const [ticketInfo, spinChanceInfo, gamesSettings, recentSpins] = await Promise.all([
+      getTicketBalanceForUser(auth.resolvedUserId),
+      getSpinChanceBalanceForUser(auth.candidateUserIds),
+      readShopGamesHubSettingsFromDb(),
+      loadUserSpinHistory(auth.candidateUserIds, supabaseAdmin, 30),
+    ]);
     let recentSessions: GameSessionSummary[] = [];
 
     if (ticketInfo.schemaNeedsMigration) {
@@ -10703,10 +12068,13 @@ export async function handleGamesStatus(authHeader: string): Promise<HandlerResu
         ok: true,
         walletBalance: auth.walletBalance,
         ticketBalance: ticketInfo.ticketBalance,
+        spinChanceBalance: spinChanceInfo.spinChanceBalance,
         ticketPacks: GAME_TICKET_PACKS,
         games: gamesSettings.games,
         globalEnabled: gamesSettings.globalEnabled,
         recentSessions,
+        recentSpins,
+        spinSegments: HUB_SPIN_SEGMENTS,
         schemaNeedsMigration: ticketInfo.schemaNeedsMigration,
         unlimitedPlays: true,
         maxRewardMmk: MAX_GAME_REWARD_MMK,
@@ -11006,10 +12374,10 @@ export async function handleStartGameSession(
   const gameIdRaw = normalizeTextField(body.gameId, 40) || '';
   const requestId = normalizeTextField(body.requestId, 96) || '';
 
-  if (!isValidMiniGameId(gameIdRaw) || !ALLOWED_MINI_GAME_IDS.has(gameIdRaw)) {
+  if (!isValidArcadeScoreGameId(gameIdRaw) || !ALLOWED_SCORE_MINI_GAME_IDS.has(gameIdRaw)) {
     return {
       statusCode: 400,
-      payload: { ok: false, error: 'Unsupported game ID.' },
+      payload: { ok: false, error: 'Unsupported score game ID.' },
     };
   }
   if (!requestId || !/^[a-zA-Z0-9_-]{8,96}$/.test(requestId)) {
@@ -11292,7 +12660,7 @@ export async function handleCompleteGameSession(
           };
         }
 
-        const config = DEFAULT_MINI_GAME_CONFIGS[sess.gameId];
+        const config = getMiniGameConfig(sess.gameId);
         const startedMs = Date.parse(sess.startedAt) || nowMs;
         if (nowMs - startedMs < config.minDurationMs) {
           return {

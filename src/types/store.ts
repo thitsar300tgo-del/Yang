@@ -323,14 +323,89 @@ export interface ShopSettings {
 }
 
 export type MiniGameId =
+  | 'spinWheel'
   | 'diamondRainCatch'
   | 'lanternSkyRunner'
   | 'lethweiComboClash'
   | 'thingyanSplashBattle'
   | 'heroMemoryMatch';
 
+export type ActiveMiniGameId =
+  | 'spinWheel'
+  | 'diamondRainCatch'
+  | 'lanternSkyRunner'
+  | 'lethweiComboClash'
+  | 'thingyanSplashBattle';
+
 export type TicketPackId = 'single' | 'pack5' | 'pack10';
 export type GameRewardTier = 'none' | 'bronze' | 'silver' | 'gold';
+
+export type HubSpinPrizeType = 'none' | 'wallet' | 'ticket' | 'spin_chance';
+export type HubSpinEntryType = 'spin_chance' | 'ticket';
+
+export interface HubSpinSegment {
+  id: string;
+  label: string;
+  myanmarLabel: string;
+  shortLabel: string;
+  prizeType: HubSpinPrizeType;
+  rewardMmk: number;
+  ticketsAwarded: number;
+  chancesAwarded: number;
+  weight: number; // Out of 1000 basis points (e.g. 15 = 1.5%)
+  color: string;
+  accentColor: string;
+}
+
+export interface HubSpinHistoryRecord {
+  id: string;
+  userId: string;
+  userName?: string | null;
+  userPhone?: string | null;
+  userEmail?: string | null;
+  entryType: HubSpinEntryType;
+  entryCost: number;
+  segmentId: string;
+  segmentLabel: string;
+  prizeType: HubSpinPrizeType;
+  rewardMmk: number;
+  ticketsAwarded: number;
+  chancesAwarded: number;
+  previousWallet: number;
+  newWallet: number;
+  previousTickets: number;
+  newTickets: number;
+  previousChances: number;
+  newChances: number;
+  requestId?: string | null;
+  createdAt: string;
+}
+
+export interface SpinChanceGrantRecord {
+  id: string;
+  targetUserId: string;
+  targetName?: string | null;
+  targetPhone?: string | null;
+  targetEmail?: string | null;
+  delta: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  reason?: string | null;
+  grantedBy: string;
+  requestId?: string | null;
+  createdAt: string;
+}
+
+export interface SpinChanceAccountSummary {
+  userId: string;
+  name: string;
+  phone?: string | null;
+  email?: string | null;
+  walletBalance: number;
+  spinChanceBalance: number;
+  ticketBalance: number;
+  lastLoginAt?: string | null;
+}
 
 export interface TicketPackConfig {
   id: TicketPackId;
@@ -374,7 +449,7 @@ export interface GameSessionSummary {
 export interface GamesHubSettings {
   globalEnabled: boolean;
   updatedAt: string;
-  games: Record<MiniGameId, MiniGameConfig>;
+  games: Partial<Record<MiniGameId, MiniGameConfig>> & Record<ActiveMiniGameId, MiniGameConfig>;
 }
 
 export type GameInputMode =

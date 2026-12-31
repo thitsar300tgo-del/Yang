@@ -439,12 +439,17 @@ export default function App() {
               user={store.user}
               walletBalance={store.walletBalance}
               ticketBalance={store.ticketBalance}
+              spinChanceBalance={store.spinChanceBalance}
               recentSessions={store.gameSessions}
+              recentSpins={store.hubSpinHistory}
+              spinSegments={store.hubSpinSegments || []}
               isLoadingGames={store.isLoadingGames}
               onRefreshGames={store.refreshGamesStatus}
               onBuyTickets={store.purchaseGameTickets}
+              onPlaySpinWheel={store.playHubSpinWheel}
               onStartGameSession={store.startGameSession}
               onCompleteGameSession={store.completeGameSession}
+              onNavigateRecharge={() => handleNavigateTab('recharge')}
               onRequireLogin={() => setAuthModalOpen(true)}
               onNotify={notify}
             />
@@ -603,6 +608,8 @@ export default function App() {
             onToggleGiftCode={store.toggleAdminGiftCode}
             onDeleteGiftCode={store.deleteAdminGiftCode}
             onFetchGiftCodeRedemptions={store.fetchAdminGiftCodeRedemptions}
+            onFetchSpinChancesOverview={store.fetchAdminSpinChancesOverview}
+            onAdjustSpinChance={store.adjustAdminSpinChance}
             onUpdateAdminPin={store.updateAdminPin}
             onUpdateGame={store.updateGame}
             onAddGameSlot={store.addGameSlot}

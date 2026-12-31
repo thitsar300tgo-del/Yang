@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Disc3,
   Gamepad2,
   Infinity as InfinityIcon,
   Loader2,
   RefreshCw,
+  Sparkles,
   Ticket,
   Trophy,
   Volume2,
@@ -12,8 +14,12 @@ import {
 } from 'lucide-react';
 import { formatMmk } from '../../data/catalog';
 import type {
+  ActiveMiniGameId,
   GameSessionSummary,
   GamesHubSettings,
+  HubSpinEntryType,
+  HubSpinHistoryRecord,
+  HubSpinSegment,
   MiniGameId,
   TicketPackId,
   UserAccount,
@@ -24,9 +30,13 @@ import {
   GAME_TICKET_PACKS,
   MAX_GAME_REWARD_MMK,
   MINI_GAME_ORDER,
+  TICKET_PRICE_MMK,
+  getMiniGameConfig,
   sanitizeGamesHubSettings,
 } from '../../utils/gamesHub';
+import { HUB_SPIN_SEGMENT_MAP, HUB_SPIN_SEGMENTS } from '../../utils/spinWheel';
 import { FullScreenArcadeGame } from './FullScreenArcadeGame';
+import { SpinWheelGame } from './SpinWheelGame';
 import { MINI_GAME_ARTWORK } from './gameArtwork';
 import type { ArcadeSessionResult } from './gameTypes';
 
@@ -35,13 +45,29 @@ interface GamesHubViewProps {
   user: UserAccount | null;
   walletBalance: number;
   ticketBalance: number;
+  spinChanceBalance: number;
   recentSessions: GameSessionSummary[];
+  recentSpins: HubSpinHistoryRecord[];
+  spinSegments: HubSpinSegment[];
   isLoadingGames: boolean;
   onRefreshGames: () => void | Promise<void>;
   onBuyTickets: (packId: TicketPackId) => Promise<{
     ok: boolean;
     walletBalance?: number;
     ticketBalance?: number;
+    error?: string;
+  }>;
+  onPlaySpinWheel: (requestId?: string) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    spin?: HubSpinHistoryRecord;
+    segment?: HubSpinSegment;
+    segmentIndex?: number;
+    entryType?: HubSpinEntryType;
+    walletBalance?: number;
+    ticketBalance?: number;
+    spinChanceBalance?: number;
+    insufficientBalance?: boolean;
     error?: string;
   }>;
   onStartGameSession: (gameId: MiniGameId) => Promise<{
@@ -56,6 +82,7 @@ interface GamesHubViewProps {
     result?: ArcadeSessionResult;
     error?: string;
   }>;
+  onNavigateRecharge: () => void;
   onRequireLogin: () => void;
   onNotify: (msg: string, tone: 'info' | 'success' | 'warn' | 'error') => void;
 }
@@ -65,17 +92,22 @@ export function GamesHubView({
   user,
   walletBalance,
   ticketBalance,
+  spinChanceBalance,
   recentSessions,
+  recentSpins,
+  spinSegments,
   isLoadingGames,
   onRefreshGames,
   onBuyTickets,
+  onPlaySpinWheel,
   onStartGameSession,
   onCompleteGameSession,
+  onNavigateRecharge,
   onRequireLogin,
   onNotify,
 }: GamesHubViewProps) {
   const safeSettings = useMemo(() => sanitizeGamesHubSettings(settings), [settings]);
-  const [activeGameId, setActiveGameId] = useState<MiniGameId | null>(null);
+  const [activeGameId, setActiveGameId] = useState<ActiveMiniGameId | null>(null);
   const [muted, setMuted] = useState<boolean>(() => gamesAudio.isMuted());
   const [buyingPackId, setBuyingPackId] = useState<TicketPackId | null>(null);
   const [buyError, setBuyError] = useState<string | null>(null);
@@ -136,7 +168,10 @@ export function GamesHubView({
   };
 
   const activeConfig = activeGameId ? safeSettings.games[activeGameId] : null;
-  const completedSessions = recentSessions.filter((s) => s.status === 'completed').slice(0, 8);
+  const resolvedSegments =
+    Array.isArray(spinSegments) && spinSegments.length > 0 ? spinSegments : HUB_SPIN_SEGMENTS;
+  const completedSessions = recentSessions.filter((s) => s.status === 'completed').slice(0, 6);
+  const latestSpins = recentSpins.slice(0, 6);
 
   return (
     <div className="space-y-4 pb-6">
@@ -153,13 +188,13 @@ export function GamesHubView({
             <p className="text-xs text-[var(--ink-muted)] mt-0.5 flex items-center gap-1.5 flex-wrap">
               <span className="inline-flex items-center gap-1">
                 <InfinityIcon className="w-3.5 h-3.5 text-emerald-600" />
-                Unlimited plays
+                5 Games
               </span>
               <span>·</span>
-              <span>No daily cap</span>
+              <span>1 Ticket = {TICKET_PRICE_MMK.toLocaleString()} MMK</span>
               <span>·</span>
               <span>
-                Rewards {GAME_REWARD_AMOUNTS.bronze} / {GAME_REWARD_AMOUNTS.silver} / {GAME_REWARD_AMOUNTS.gold} MMK (Max {MAX_GAME_REWARD_MMK})
+                Rewards up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK
               </span>
             </p>
           </div>
@@ -185,25 +220,35 @@ export function GamesHubView({
           </div>
         </div>
 
-        {/* Live Wallet & Ticket Balance */}
-        <div className="grid grid-cols-2 gap-2.5">
+        {/* Live Wallet, Ticket & Spin Chance Balances */}
+        <div className="grid grid-cols-3 gap-2">
           <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2.5">
             <div className="text-[11px] font-bold text-[var(--ink-muted)] flex items-center gap-1">
-              <Wallet className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Wallet Balance</span>
+              <Wallet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="truncate">Wallet</span>
             </div>
-            <div className="text-base font-mono-num font-black text-[var(--ink-main)] mt-0.5">
+            <div className="text-sm sm:text-base font-mono-num font-black text-[var(--ink-main)] mt-0.5 tabular-nums truncate">
               {user ? formatMmk(walletBalance) : 'Sign in'}
             </div>
           </div>
 
           <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2.5">
             <div className="text-[11px] font-bold text-[var(--ink-muted)] flex items-center gap-1">
-              <Ticket className="w-3.5 h-3.5 text-amber-600" />
-              <span>Ticket Balance</span>
+              <Ticket className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span className="truncate">Tickets</span>
             </div>
-            <div className="text-base font-mono-num font-black text-[var(--ink-main)] mt-0.5">
-              {user ? `${ticketBalance} ticket${ticketBalance === 1 ? '' : 's'}` : '0 tickets'}
+            <div className="text-sm sm:text-base font-mono-num font-black text-[var(--ink-main)] mt-0.5 tabular-nums">
+              {user ? ticketBalance : 0}
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-soft)] px-3 py-2.5">
+            <div className="text-[11px] font-bold text-[var(--ink-muted)] flex items-center gap-1">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--theme-accent-text)] shrink-0" />
+              <span className="truncate">Spin Chances</span>
+            </div>
+            <div className="text-sm sm:text-base font-mono-num font-black text-[var(--theme-accent-text)] mt-0.5 tabular-nums">
+              {user ? spinChanceBalance : 0}
             </div>
           </div>
         </div>
@@ -221,7 +266,7 @@ export function GamesHubView({
               <span>Buy Game Tickets</span>
             </h2>
             <p className="text-[11px] text-[var(--ink-muted)]">
-              1 ticket starts 1 play · Opening a game card is always free
+              1 ticket plays any arcade game or Spin Wheel (Spin Chances are always used first)
             </p>
           </div>
         </div>
@@ -262,7 +307,7 @@ export function GamesHubView({
         )}
       </div>
 
-      {/* Exactly 5 Games Lobby Grid */}
+      {/* Exactly 5 Games Lobby Grid (Spin Wheel Featured First) */}
       {!safeSettings.globalEnabled ? (
         <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-6 text-center text-sm text-[var(--ink-muted)]">
           Games Hub is temporarily paused by admin.
@@ -272,6 +317,7 @@ export function GamesHubView({
           {MINI_GAME_ORDER.map((id) => {
             const game = safeSettings.games[id];
             const disabled = !game.enabled;
+            const isSpinWheel = id === 'spinWheel';
             return (
               <button
                 key={id}
@@ -281,16 +327,26 @@ export function GamesHubView({
                   gamesAudio.click();
                   setActiveGameId(id);
                 }}
-                className="group yy-hub-card rounded-2xl overflow-hidden bg-[var(--bg-surface)] border border-[var(--border-soft)] hover:border-[var(--theme-accent-bg)] text-left flex flex-col cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
+                className={`group yy-hub-card rounded-2xl overflow-hidden bg-[var(--bg-surface)] text-left flex flex-col cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${
+                  isSpinWheel
+                    ? 'sm:col-span-2 lg:col-span-1 border-2 border-[var(--theme-accent-bg)] shadow-md'
+                    : 'border border-[var(--border-soft)] hover:border-[var(--theme-accent-bg)]'
+                }`}
               >
                 <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-900">
                   <img
                     src={MINI_GAME_ARTWORK[id]}
                     alt={game.name}
-                    loading="lazy"
+                    loading={isSpinWheel ? 'eager' : 'lazy'}
                     className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-300"
                   />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/55 via-transparent to-transparent" />
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/60 via-transparent to-transparent" />
+                  {isSpinWheel && (
+                    <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-[var(--theme-accent-bg)] text-[var(--theme-accent-ink)] text-[10px] font-black tracking-wide uppercase inline-flex items-center gap-1 shadow">
+                      <Disc3 className="w-3 h-3" />
+                      Featured
+                    </span>
+                  )}
                 </div>
 
                 <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
@@ -308,13 +364,27 @@ export function GamesHubView({
                   </p>
 
                   <div className="pt-2 border-t border-[var(--border-soft)] flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-bold text-[var(--ink-main)] inline-flex items-center gap-1">
-                      <Ticket className="w-3.5 h-3.5 text-amber-600" />
-                      1 Ticket
-                    </span>
-                    <span className="font-mono-num font-bold text-emerald-700">
-                      {GAME_REWARD_AMOUNTS.bronze} · {GAME_REWARD_AMOUNTS.silver} · {GAME_REWARD_AMOUNTS.gold} MMK
-                    </span>
+                    {isSpinWheel ? (
+                      <>
+                        <span className="font-bold text-[var(--theme-accent-text)] inline-flex items-center gap-1">
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                          Chance or 1 Ticket
+                        </span>
+                        <span className="font-mono-num font-bold text-emerald-700">
+                          Up to {MAX_GAME_REWARD_MMK.toLocaleString()} MMK
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-bold text-[var(--ink-main)] inline-flex items-center gap-1">
+                          <Ticket className="w-3.5 h-3.5 text-amber-600" />
+                          1 Ticket
+                        </span>
+                        <span className="font-mono-num font-bold text-emerald-700">
+                          {GAME_REWARD_AMOUNTS.bronze} · {GAME_REWARD_AMOUNTS.silver} · {GAME_REWARD_AMOUNTS.gold} MMK
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </button>
@@ -323,16 +393,61 @@ export function GamesHubView({
         </div>
       )}
 
-      {/* Recent Completed Plays */}
+      {/* Recent Spin Wheel Outcomes */}
+      {user && latestSpins.length > 0 && (
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-4 space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-black text-[var(--ink-main)]">
+            <Disc3 className="w-4 h-4 text-[var(--theme-accent-text)]" />
+            <span>Recent Spin Wheel Results</span>
+          </div>
+          <div className="divide-y divide-[var(--border-soft)]">
+            {latestSpins.map((sp) => (
+              <div
+                key={sp.id}
+                className="py-2 flex items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-[var(--ink-main)] truncate">
+                    {sp.segmentLabel}
+                  </div>
+                  <div className="text-[11px] text-[var(--ink-muted)]">
+                    {sp.entryType === 'spin_chance' ? 'Spin Chance' : '1 Ticket'} ·{' '}
+                    {HUB_SPIN_SEGMENT_MAP[sp.segmentId]?.myanmarLabel || sp.segmentLabel}
+                  </div>
+                </div>
+                <div
+                  className={`font-mono-num font-black shrink-0 ${
+                    sp.rewardMmk > 0
+                      ? 'text-emerald-600'
+                      : sp.ticketsAwarded > 0 || sp.chancesAwarded > 0
+                        ? 'text-[var(--theme-accent-text)]'
+                        : 'text-[var(--ink-muted)]'
+                  }`}
+                >
+                  {sp.rewardMmk > 0
+                    ? `+${sp.rewardMmk.toLocaleString()} MMK`
+                    : sp.ticketsAwarded > 0
+                      ? `+${sp.ticketsAwarded} Ticket`
+                      : sp.chancesAwarded > 0
+                        ? `+${sp.chancesAwarded} Spin`
+                        : '0 MMK'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Recent Completed Arcade Plays */}
       {user && completedSessions.length > 0 && (
         <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-soft)] p-4 space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-black text-[var(--ink-main)]">
             <Trophy className="w-4 h-4 text-amber-600" />
-            <span>Recent Plays</span>
+            <span>Recent Arcade Plays</span>
           </div>
           <div className="divide-y divide-[var(--border-soft)]">
             {completedSessions.map((s) => {
-              const gName = safeSettings.games[s.gameId]?.name || s.gameId;
+              const gName = getMiniGameConfig(s.gameId).name;
               return (
                 <div
                   key={s.id}
@@ -358,8 +473,34 @@ export function GamesHubView({
         </div>
       )}
 
-      {/* Full-Screen Active Game Overlay */}
-      {activeGameId && activeConfig && (
+      {/* Full-Screen Active Spin Wheel Overlay */}
+      {activeGameId === 'spinWheel' && activeConfig && (
+        <SpinWheelGame
+          config={activeConfig}
+          isLoggedIn={Boolean(user)}
+          walletBalance={walletBalance}
+          ticketBalance={ticketBalance}
+          spinChanceBalance={spinChanceBalance}
+          segments={resolvedSegments}
+          recentSpins={recentSpins}
+          isLoadingGames={isLoadingGames}
+          muted={muted}
+          onToggleMute={handleToggleMute}
+          onRefreshGames={onRefreshGames}
+          onPlaySpinWheel={onPlaySpinWheel}
+          onBack={() => setActiveGameId(null)}
+          onRequireLogin={onRequireLogin}
+          onBuyTickets={handleBuyTicketsFromGame}
+          onRechargeWallet={() => {
+            setActiveGameId(null);
+            onNavigateRecharge();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Full-Screen Active Arcade Game Overlay */}
+      {activeGameId && activeGameId !== 'spinWheel' && activeConfig && (
         <FullScreenArcadeGame
           config={activeConfig}
           artworkUrl={MINI_GAME_ARTWORK[activeGameId]}

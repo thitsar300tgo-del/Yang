@@ -24,6 +24,7 @@ import {
   playCloudSpinWheel,
   completeGameSessionOnServer,
   fetchGamesStatusFromServer,
+  playHubSpinWheelOnServer,
   purchaseGameTicketsOnServer,
   removeLocalDirectoryEntry,
   saveCustomerAvatarToCloud,
@@ -37,6 +38,8 @@ import {
   toggleGiftCodeAdminApi,
   deleteGiftCodeAdminApi,
   fetchGiftCodeRedemptionsAdminApi,
+  fetchAdminSpinChancesOverviewApi,
+  adjustAdminSpinChanceApi,
   type DeletedAccountSummary,
   type TelegramNotifyResult,
 } from '../lib/supabaseStore';
@@ -54,8 +57,12 @@ import type {
   GamePackage,
   GameRewardTier,
   GameSessionSummary,
+  HubSpinHistoryRecord,
+  HubSpinSegment,
   InboxMessage,
   MiniGameId,
+  SpinChanceAccountSummary,
+  SpinChanceGrantRecord,
   OrderRecord,
   PaymentAccount,
   PromoSlide,
@@ -608,7 +615,10 @@ export function useStoreState() {
   );
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [ticketBalance, setTicketBalance] = useState(0);
+  const [spinChanceBalance, setSpinChanceBalance] = useState(0);
   const [gameSessions, setGameSessions] = useState<GameSessionSummary[]>([]);
+  const [hubSpinHistory, setHubSpinHistory] = useState<HubSpinHistoryRecord[]>([]);
+  const [hubSpinSegments, setHubSpinSegments] = useState<HubSpinSegment[] | undefined>(undefined);
   const [isLoadingGames, setIsLoadingGames] = useState(false);
   const [gamesSchemaNeedsMigration, setGamesSchemaNeedsMigration] = useState(false);
 
@@ -2529,6 +2539,50 @@ export function useStoreState() {
     return listGiftCodesAdminApi(adminPin);
   }, []);
 
+  const fetchAdminSpinChancesOverview = useCallback(
+    async (
+      search = '',
+    ): Promise<{
+      ok: boolean;
+      accounts?: SpinChanceAccountSummary[];
+      totalAccounts?: number;
+      grants?: SpinChanceGrantRecord[];
+      spins?: HubSpinHistoryRecord[];
+      segments?: HubSpinSegment[];
+      evSummary?: {
+        ticketPriceMmk: number;
+        maxPrizeMmk: number;
+        directCashEvMmk: number;
+        effectiveCashRtpMmk: number;
+        hitRatePercent: number;
+      };
+      error?: string;
+    }> => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return fetchAdminSpinChancesOverviewApi(adminPin, search);
+    },
+    [],
+  );
+
+  const adjustAdminSpinChance = useCallback(
+    async (params: {
+      targetUserId: string;
+      delta: number;
+      reason?: string;
+      requestId: string;
+    }) => {
+      const adminPin = adminPinRef.current;
+      if (!adminPin) {
+        return { ok: false, error: 'Admin session is locked. Please unlock again.' };
+      }
+      return adjustAdminSpinChanceApi(adminPin, params);
+    },
+    [],
+  );
+
   const createAdminGiftCode = useCallback(
     async (
       input: GiftCodeFormInput,
@@ -3440,7 +3494,9 @@ export function useStoreState() {
   const refreshGamesStatus = useCallback(async () => {
     if (!isSupabaseConfigured || !latestRef.current.user) {
       setTicketBalance(0);
+      setSpinChanceBalance(0);
       setGameSessions([]);
+      setHubSpinHistory([]);
       return;
     }
     setIsLoadingGames(true);
@@ -3453,14 +3509,48 @@ export function useStoreState() {
         if (typeof res.ticketBalance === 'number') {
           setTicketBalance(res.ticketBalance);
         }
+        if (typeof res.spinChanceBalance === 'number') {
+          setSpinChanceBalance(res.spinChanceBalance);
+        }
         if (Array.isArray(res.recentSessions)) {
           setGameSessions(res.recentSessions);
+        }
+        if (Array.isArray(res.recentSpins)) {
+          setHubSpinHistory(res.recentSpins);
+        }
+        if (Array.isArray(res.spinSegments) && res.spinSegments.length > 0) {
+          setHubSpinSegments(res.spinSegments);
         }
         setGamesSchemaNeedsMigration(Boolean(res.schemaNeedsMigration));
       }
     } finally {
       setIsLoadingGames(false);
     }
+  }, []);
+
+  const playHubSpinWheel = useCallback(async (requestIdArg?: string) => {
+    if (!isSupabaseConfigured) {
+      return { ok: false, error: 'Spin Wheel requires server connection.' };
+    }
+    const requestId =
+      requestIdArg && /^[A-Za-z0-9_-]{8,96}$/.test(requestIdArg)
+        ? requestIdArg
+        : `spw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const res = await playHubSpinWheelOnServer({ requestId });
+    if (typeof res.walletBalance === 'number' && Number.isFinite(res.walletBalance)) {
+      setWalletBalance(Math.max(0, Math.round(res.walletBalance)));
+    }
+    if (typeof res.ticketBalance === 'number' && Number.isFinite(res.ticketBalance)) {
+      setTicketBalance(Math.max(0, Math.floor(res.ticketBalance)));
+    }
+    if (typeof res.spinChanceBalance === 'number' && Number.isFinite(res.spinChanceBalance)) {
+      setSpinChanceBalance(Math.max(0, Math.floor(res.spinChanceBalance)));
+    }
+    if (res.ok && res.spin) {
+      const spinRec = res.spin;
+      setHubSpinHistory((prev) => [spinRec, ...prev.filter((s) => s.id !== spinRec.id)].slice(0, 30));
+    }
+    return res;
   }, []);
 
   const purchaseGameTickets = useCallback(
@@ -4595,13 +4685,19 @@ export function useStoreState() {
     resetSpinDailyLimits,
     playSpinWheel,
     ticketBalance,
+    spinChanceBalance,
     gameSessions,
+    hubSpinHistory,
+    hubSpinSegments,
     isLoadingGames,
     gamesSchemaNeedsMigration,
     refreshGamesStatus,
+    playHubSpinWheel,
     purchaseGameTickets,
     startGameSession,
     completeGameSession,
+    fetchAdminSpinChancesOverview,
+    adjustAdminSpinChance,
     verifyAdminPin,
     updateAdminPin,
     updateGame,

@@ -1,4 +1,5 @@
 import type {
+  ActiveMiniGameId,
   GameRewardTier,
   GamesHubSettings,
   MiniGameConfig,
@@ -7,19 +8,26 @@ import type {
   TicketPackId,
 } from '../types/store';
 
-export const MINI_GAME_ORDER: MiniGameId[] = [
+export const MINI_GAME_ORDER: ActiveMiniGameId[] = [
+  'spinWheel',
   'diamondRainCatch',
   'lanternSkyRunner',
   'lethweiComboClash',
   'thingyanSplashBattle',
-  'heroMemoryMatch',
+];
+
+export const ARCADE_SCORE_GAME_IDS: ActiveMiniGameId[] = [
+  'diamondRainCatch',
+  'lanternSkyRunner',
+  'lethweiComboClash',
+  'thingyanSplashBattle',
 ];
 
 export const TICKET_COST_PER_PLAY = 1;
 export const TICKET_PRICE_MMK = 350;
 export const MAX_GAME_REWARD_MMK = 1000;
 
-/** Universal score thresholds across all 5 mini-games. */
+/** Universal score thresholds across all score-based mini-games. */
 export const UNIVERSAL_SCORE_THRESHOLDS = {
   bronze: 1000,
   silver: 5000,
@@ -71,10 +79,17 @@ export const GAME_TICKET_PACK_MAP: Record<TicketPackId, TicketPackConfig> = {
   pack10: GAME_TICKET_PACKS[2],
 };
 
-export function isValidMiniGameId(value: unknown): value is MiniGameId {
+export function isValidMiniGameId(value: unknown): value is ActiveMiniGameId {
   return (
     typeof value === 'string' &&
-    MINI_GAME_ORDER.includes(value as MiniGameId)
+    MINI_GAME_ORDER.includes(value as ActiveMiniGameId)
+  );
+}
+
+export function isValidArcadeScoreGameId(value: unknown): value is ActiveMiniGameId {
+  return (
+    typeof value === 'string' &&
+    ARCADE_SCORE_GAME_IDS.includes(value as ActiveMiniGameId)
   );
 }
 
@@ -82,7 +97,22 @@ export function isValidTicketPackId(value: unknown): value is TicketPackId {
   return value === 'single' || value === 'pack5' || value === 'pack10';
 }
 
-export const DEFAULT_MINI_GAME_CONFIGS: Record<MiniGameId, MiniGameConfig> = {
+export const DEFAULT_MINI_GAME_CONFIGS: Record<ActiveMiniGameId, MiniGameConfig> = {
+  spinWheel: {
+    id: 'spinWheel',
+    name: 'Spin Wheel',
+    myanmarName: 'ကံစမ်းမဲ လှည့်စက်',
+    subtitle: 'Featured · Win up to 1,000 MMK, Tickets & Bonus Spins',
+    howToPlay:
+      'Uses 1 Spin Chance first if available, or 1 Game Ticket (350 MMK). Server picks weighted prizes up to 1,000 MMK wallet credit, +1 Ticket, or +1 Spin Chance.',
+    durationSec: 0,
+    enabled: true,
+    ticketCost: 1,
+    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+    maxPossibleScore: 1000,
+    minDurationMs: 0,
+    accentHex: '#7c3aed',
+  },
   diamondRainCatch: {
     id: 'diamondRainCatch',
     name: 'Diamond Rain Catch',
@@ -143,25 +173,32 @@ export const DEFAULT_MINI_GAME_CONFIGS: Record<MiniGameId, MiniGameConfig> = {
     minDurationMs: 8000,
     accentHex: '#0891b2',
   },
-  heroMemoryMatch: {
-    id: 'heroMemoryMatch',
-    name: 'Hero Memory Match',
-    myanmarName: 'သူရဲကောင်း မှတ်ဉာဏ်ကတ်',
-    subtitle: 'Endless stages · Larger grids & card swaps past 2,000 pts',
-    howToPlay:
-      'Clear escalating stages (6→8→10→12 pairs) to earn bonus time & stage points. Past 2,000 pts: quick flashes, bigger boards, penalties & shuffling misses!',
-    durationSec: 55,
-    enabled: true,
-    ticketCost: 1,
-    tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
-    maxPossibleScore: 20000,
-    minDurationMs: 8000,
-    accentHex: '#059669',
-  },
 };
 
+const LEGACY_HERO_MEMORY_CONFIG: MiniGameConfig = {
+  id: 'heroMemoryMatch',
+  name: 'Hero Memory Match',
+  myanmarName: 'သူရဲကောင်း မှတ်ဉာဏ်ကတ်',
+  subtitle: 'Retired mode',
+  howToPlay: 'Historical session record.',
+  durationSec: 55,
+  enabled: false,
+  ticketCost: 1,
+  tierThresholds: { ...UNIVERSAL_SCORE_THRESHOLDS },
+  maxPossibleScore: 20000,
+  minDurationMs: 8000,
+  accentHex: '#059669',
+};
+
+export function getMiniGameConfig(gameId: MiniGameId): MiniGameConfig {
+  if (gameId === 'heroMemoryMatch') {
+    return LEGACY_HERO_MEMORY_CONFIG;
+  }
+  return DEFAULT_MINI_GAME_CONFIGS[gameId] || DEFAULT_MINI_GAME_CONFIGS.spinWheel;
+}
+
 export function createDefaultGamesHubSettings(): GamesHubSettings {
-  const games = {} as Record<MiniGameId, MiniGameConfig>;
+  const games = {} as Record<ActiveMiniGameId, MiniGameConfig>;
   for (const id of MINI_GAME_ORDER) {
     const base = DEFAULT_MINI_GAME_CONFIGS[id];
     games[id] = {
@@ -187,7 +224,7 @@ export function sanitizeGamesHubSettings(raw?: unknown): GamesHubSettings {
       ? (obj.games as Record<string, unknown>)
       : {};
 
-  const games = {} as Record<MiniGameId, MiniGameConfig>;
+  const games = {} as Record<ActiveMiniGameId, MiniGameConfig>;
   for (const id of MINI_GAME_ORDER) {
     const base = defaults.games[id];
     const incoming =
@@ -225,8 +262,8 @@ export function evaluateGameReward(
   gameId: MiniGameId,
   rawScore: unknown,
 ): { clampedScore: number; tier: GameRewardTier; rewardMmk: number } {
-  const config = DEFAULT_MINI_GAME_CONFIGS[gameId];
-  if (!config) {
+  const config = getMiniGameConfig(gameId);
+  if (!config || gameId === 'spinWheel') {
     return { clampedScore: 0, tier: 'none', rewardMmk: 0 };
   }
   const num = Number(rawScore);
