@@ -4806,6 +4806,7 @@ async function postAdminGiftCodeRequest(
 export async function listGiftCodesAdminApi(adminPin: string): Promise<{
   ok: boolean;
   giftCodes?: GiftCodeRecord[];
+  fallbackStorage?: boolean;
   schemaNeedsMigration?: boolean;
   error?: string;
 }> {
@@ -4820,6 +4821,7 @@ export async function listGiftCodesAdminApi(adminPin: string): Promise<{
   return {
     ok: true,
     giftCodes: Array.isArray(data.giftCodes) ? (data.giftCodes as GiftCodeRecord[]) : [],
+    fallbackStorage: Boolean(data.fallbackStorage),
   };
 }
 
@@ -4829,6 +4831,7 @@ export async function createGiftCodeAdminApi(
 ): Promise<{
   ok: boolean;
   giftCode?: GiftCodeRecord;
+  fallbackStorage?: boolean;
   schemaNeedsMigration?: boolean;
   error?: string;
 }> {
@@ -4847,6 +4850,7 @@ export async function createGiftCodeAdminApi(
   return {
     ok: true,
     giftCode: data.giftCode as GiftCodeRecord,
+    fallbackStorage: Boolean(data.fallbackStorage),
   };
 }
 
@@ -4857,6 +4861,7 @@ export async function updateGiftCodeAdminApi(
 ): Promise<{
   ok: boolean;
   giftCode?: GiftCodeRecord;
+  fallbackStorage?: boolean;
   error?: string;
 }> {
   const data = await postAdminGiftCodeRequest({
@@ -4874,6 +4879,7 @@ export async function updateGiftCodeAdminApi(
   return {
     ok: true,
     giftCode: data.giftCode as GiftCodeRecord,
+    fallbackStorage: Boolean(data.fallbackStorage),
   };
 }
 
@@ -4884,6 +4890,7 @@ export async function toggleGiftCodeAdminApi(
 ): Promise<{
   ok: boolean;
   giftCode?: GiftCodeRecord;
+  fallbackStorage?: boolean;
   error?: string;
 }> {
   const data = await postAdminGiftCodeRequest({
@@ -4901,6 +4908,7 @@ export async function toggleGiftCodeAdminApi(
   return {
     ok: true,
     giftCode: data.giftCode as GiftCodeRecord,
+    fallbackStorage: Boolean(data.fallbackStorage),
   };
 }
 

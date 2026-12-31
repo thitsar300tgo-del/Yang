@@ -41,23 +41,33 @@ interface AdminGiftCodesPanelProps {
   onListCodes: () => Promise<{
     ok: boolean;
     giftCodes?: GiftCodeRecord[];
-    schemaNeedsMigration?: boolean;
+    fallbackStorage?: boolean;
     error?: string;
   }>;
   onCreateCode: (input: GiftCodeFormInput) => Promise<{
     ok: boolean;
     giftCode?: GiftCodeRecord;
-    schemaNeedsMigration?: boolean;
+    fallbackStorage?: boolean;
     error?: string;
   }>;
   onUpdateCode: (
     id: string,
     input: Partial<GiftCodeFormInput>,
-  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    giftCode?: GiftCodeRecord;
+    fallbackStorage?: boolean;
+    error?: string;
+  }>;
   onToggleCode: (
     id: string,
     isActive: boolean,
-  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    giftCode?: GiftCodeRecord;
+    fallbackStorage?: boolean;
+    error?: string;
+  }>;
   onDeleteCode: (id: string) => Promise<{ ok: boolean; deletedId?: string; error?: string }>;
   onFetchRedemptions: (id: string) => Promise<{
     ok: boolean;
@@ -102,7 +112,7 @@ export function AdminGiftCodesPanel({
   const [codes, setCodes] = useState<GiftCodeRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [schemaMissing, setSchemaMissing] = useState(false);
+  const [usingFallbackStorage, setUsingFallbackStorage] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Form state (shared for Create and Edit)
@@ -138,10 +148,9 @@ export function AdminGiftCodesPanel({
     setLoadError(null);
     const res = await onListCodes();
     if (!res.ok) {
-      setSchemaMissing(Boolean(res.schemaNeedsMigration));
       setLoadError(res.error || 'Failed to load gift codes.');
     } else {
-      setSchemaMissing(false);
+      setUsingFallbackStorage(Boolean(res.fallbackStorage));
       setCodes(res.giftCodes || []);
     }
     setLoading(false);
@@ -280,9 +289,11 @@ export function AdminGiftCodesPanel({
           isActive: validated.value.isActive,
         });
         if (!res.ok || !res.giftCode) {
-          if (res.schemaNeedsMigration) setSchemaMissing(true);
           setFormError(res.error || 'Failed to create gift code.');
           return;
+        }
+        if (res.fallbackStorage !== undefined) {
+          setUsingFallbackStorage(Boolean(res.fallbackStorage));
         }
         setCodes((prev) => [res.giftCode!, ...prev]);
         onNotify(`Gift code ${res.giftCode.code} created.`, 'success');
@@ -465,20 +476,13 @@ export function AdminGiftCodesPanel({
           </div>
         </div>
 
-        {schemaMissing && (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-400/50 bg-amber-50 px-3 py-2.5 text-[11px] text-amber-900">
-            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
-            <div>
-              <span className="font-bold">Database migration required:</span> Run{' '}
-              <code className="font-mono text-[10px] bg-amber-100 px-1 py-0.5 rounded">
-                supabase/migrations/20261230_gift_codes.sql
-              </code>{' '}
-              (and{' '}
-              <code className="font-mono text-[10px] bg-amber-100 px-1 py-0.5 rounded">
-                20261231_fix_gift_redeem_wallet_table.sql
-              </code>
-              ) in Supabase SQL Editor to enable Gift Codes.
-            </div>
+        {usingFallbackStorage && (
+          <div className="flex items-start gap-2 rounded-xl border border-sky-400/35 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-900">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-sky-600" />
+            <span>
+              Compatibility storage mode is active — all Fixed and Random Split gift codes create,
+              update, and redeem normally.
+            </span>
           </div>
         )}
       </div>

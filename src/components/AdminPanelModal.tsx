@@ -369,23 +369,25 @@ interface AdminPanelModalProps {
   onListGiftCodes?: () => Promise<{
     ok: boolean;
     giftCodes?: GiftCodeRecord[];
+    fallbackStorage?: boolean;
     schemaNeedsMigration?: boolean;
     error?: string;
   }>;
   onCreateGiftCode?: (input: GiftCodeFormInput) => Promise<{
     ok: boolean;
     giftCode?: GiftCodeRecord;
+    fallbackStorage?: boolean;
     schemaNeedsMigration?: boolean;
     error?: string;
   }>;
   onUpdateGiftCode?: (
     id: string,
     input: Partial<GiftCodeFormInput>,
-  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; fallbackStorage?: boolean; error?: string }>;
   onToggleGiftCode?: (
     id: string,
     isActive: boolean,
-  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; error?: string }>;
+  ) => Promise<{ ok: boolean; giftCode?: GiftCodeRecord; fallbackStorage?: boolean; error?: string }>;
   onDeleteGiftCode?: (id: string) => Promise<{ ok: boolean; deletedId?: string; error?: string }>;
   onFetchGiftCodeRedemptions?: (id: string) => Promise<{
     ok: boolean;
