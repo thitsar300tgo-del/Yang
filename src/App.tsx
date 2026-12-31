@@ -597,6 +597,7 @@ export default function App() {
         {adminModalOpen && (
           <AdminPanelModal
             isOpen
+            currentUser={store.user}
             isSyncingCloud={store.isSyncingCloud}
             adminSyncError={store.adminSyncError}
             adminServiceRoleConfigured={store.adminServiceRoleConfigured}

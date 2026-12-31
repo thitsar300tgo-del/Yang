@@ -97,6 +97,7 @@ import type {
   GiftCodeFormInput,
   GiftCodeRecord,
   GiftCodeRedemptionRecord,
+  UserAccount,
   UserWarningLevel,
   UserWarningRecord,
   VipBadgeColor,
@@ -341,10 +342,12 @@ interface AdminPanelModalProps {
     recharge?: RechargeRecord;
     error?: string;
   }>;
+  currentUser?: UserAccount | null;
   onDeleteUserAccount?: (params: {
     userId?: string;
     email?: string;
     phone?: string;
+    confirmText: string;
   }) => Promise<{
     ok: boolean;
     deletedAccount?: {
@@ -606,6 +609,7 @@ export function AdminPanelModal({
   customerWallets = [],
   onDeductWallet,
   onAddWallet,
+  currentUser = null,
   onDeleteUserAccount,
   onCheckTelegramWebhook,
   onSyncTelegramWebhook,
@@ -766,7 +770,10 @@ export function AdminPanelModal({
     userName?: string;
     currentBalance?: number;
     sourceLabel: string;
+    isProtectedAdmin?: boolean;
   } | null>(null);
+  const [deleteAccountConfirmInput, setDeleteAccountConfirmInput] = useState('');
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [isSubmittingDeleteAccount, setIsSubmittingDeleteAccount] = useState(false);
 
   const [telegramStatus, setTelegramStatus] = useState<TelegramWebhookStatus | null>(null);
@@ -1843,14 +1850,59 @@ export function AdminPanelModal({
     }
   };
 
+  const isAccountSelfOrAdmin = (target: {
+    userId?: string;
+    email?: string;
+    phone?: string;
+    isProtectedAdmin?: boolean;
+  }): { protected: boolean; reason: string | null } => {
+    if (target.isProtectedAdmin) {
+      return { protected: true, reason: 'Admin account (protected)' };
+    }
+    if (!currentUser) return { protected: false, reason: null };
+    const tId = target.userId?.trim() || '';
+    const tEmail = target.email?.trim().toLowerCase() || '';
+    const tPhone = normalizePhone(target.phone || '');
+    const cEmail = currentUser.email?.trim().toLowerCase() || '';
+    const cPhone = normalizePhone(currentUser.phone || '');
+    if (
+      (tId && tId === currentUser.userId) ||
+      (tEmail && cEmail && tEmail === cEmail) ||
+      (tPhone && cPhone && tPhone === cPhone)
+    ) {
+      return { protected: true, reason: 'Current signed-in account' };
+    }
+    return { protected: false, reason: null };
+  };
+
+  const handleCloseDeleteAccountModal = () => {
+    if (isSubmittingDeleteAccount) return;
+    setDeleteAccountModalTarget(null);
+    setDeleteAccountConfirmInput('');
+    setDeleteAccountError(null);
+  };
+
   const handleOpenDeleteAccountModal = (target: {
     userId?: string;
     email?: string;
     phone?: string;
     userName?: string;
     sourceLabel: string;
+    isProtectedAdmin?: boolean;
   }) => {
     const matched = findCustomerWalletRecord(target);
+    const guard = isAccountSelfOrAdmin({
+      userId: matched?.userId || target.userId,
+      email: matched?.userEmail || target.email,
+      phone: matched?.userPhone || target.phone,
+      isProtectedAdmin: matched?.isProtectedAdmin || target.isProtectedAdmin,
+    });
+    if (guard.protected) {
+      onNotify(guard.reason || 'This account is protected and cannot be deleted.', 'warn');
+      return;
+    }
+    setDeleteAccountConfirmInput('');
+    setDeleteAccountError(null);
     setDeleteAccountModalTarget({
       userId: matched?.userId || target.userId,
       email: matched?.userEmail || target.email,
@@ -1858,20 +1910,29 @@ export function AdminPanelModal({
       userName: matched?.userName || target.userName,
       currentBalance: matched?.walletBalance,
       sourceLabel: target.sourceLabel,
+      isProtectedAdmin: Boolean(matched?.isProtectedAdmin || target.isProtectedAdmin),
     });
   };
 
   const handleConfirmDeleteAccount = async () => {
     if (!deleteAccountModalTarget || !onDeleteUserAccount || isSubmittingDeleteAccount) return;
+    if (deleteAccountConfirmInput.trim() !== 'DELETE') {
+      setDeleteAccountError('Please type DELETE exactly to confirm permanent deletion.');
+      return;
+    }
+    setDeleteAccountError(null);
     setIsSubmittingDeleteAccount(true);
     try {
       const res = await onDeleteUserAccount({
         userId: deleteAccountModalTarget.userId,
         email: deleteAccountModalTarget.email,
         phone: deleteAccountModalTarget.phone,
+        confirmText: deleteAccountConfirmInput.trim(),
       });
       if (!res.ok) {
-        onNotify(res.error || 'Account deletion failed.', 'error');
+        const msg = res.error || 'Account deletion failed. No changes were committed.';
+        setDeleteAccountError(msg);
+        onNotify(msg, 'error');
         return;
       }
       const targetPhone = normalizePhone(deleteAccountModalTarget.phone || '');
@@ -1889,8 +1950,10 @@ export function AdminPanelModal({
       }
       const label = deleteAccountModalTarget.sourceLabel;
       setDeleteAccountModalTarget(null);
+      setDeleteAccountConfirmInput('');
+      setDeleteAccountError(null);
       onNotify(
-        `Account "${label}" ကို အပြီးတိုင် ဖျက်သိမ်းပြီးပါပြီ။ မူလ Phone / Email ဖြင့် အကောင့်အသစ် ပြန်ဖွင့်နိုင်ပါပြီ။`,
+        `Account "${label}" and all associated data have been permanently deleted.`,
         'success',
       );
     } finally {
@@ -5676,29 +5739,42 @@ export function AdminPanelModal({
                             </span>
                           </button>
 
-                          {onDeleteUserAccount && hasFormIdentifier && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleOpenDeleteAccountModal({
-                                  userId: matchedFormWallet?.userId || deductUserIdInput.trim() || undefined,
-                                  email: matchedFormWallet?.userEmail || deductEmailInput.trim() || undefined,
-                                  phone: matchedFormWallet?.userPhone || deductPhoneInput.trim() || undefined,
-                                  userName: matchedFormWallet?.userName || deductUserNameInput.trim() || undefined,
-                                  sourceLabel:
-                                    matchedFormWallet?.userName ||
-                                    matchedFormWallet?.userPhone ||
-                                    deductPhoneInput.trim() ||
-                                    deductEmailInput.trim() ||
-                                    deductUserIdInput.trim(),
-                                })
-                              }
-                              className="h-11 px-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-100 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                              <span>Delete Account</span>
-                            </button>
-                          )}
+                          {onDeleteUserAccount && hasFormIdentifier && (() => {
+                            const formGuard = isAccountSelfOrAdmin({
+                              userId: matchedFormWallet?.userId || deductUserIdInput.trim() || undefined,
+                              email: matchedFormWallet?.userEmail || deductEmailInput.trim() || undefined,
+                              phone: matchedFormWallet?.userPhone || deductPhoneInput.trim() || undefined,
+                              isProtectedAdmin: matchedFormWallet?.isProtectedAdmin,
+                            });
+                            return (
+                              <button
+                                type="button"
+                                disabled={formGuard.protected}
+                                title={formGuard.reason || 'Delete account permanently'}
+                                onClick={() =>
+                                  handleOpenDeleteAccountModal({
+                                    userId: matchedFormWallet?.userId || deductUserIdInput.trim() || undefined,
+                                    email: matchedFormWallet?.userEmail || deductEmailInput.trim() || undefined,
+                                    phone: matchedFormWallet?.userPhone || deductPhoneInput.trim() || undefined,
+                                    userName: matchedFormWallet?.userName || deductUserNameInput.trim() || undefined,
+                                    isProtectedAdmin: matchedFormWallet?.isProtectedAdmin,
+                                    sourceLabel:
+                                      matchedFormWallet?.userName ||
+                                      matchedFormWallet?.userPhone ||
+                                      deductPhoneInput.trim() ||
+                                      deductEmailInput.trim() ||
+                                      deductUserIdInput.trim(),
+                                  })
+                                }
+                                className="h-11 px-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                                <span>
+                                  {formGuard.protected ? 'Protected' : 'Delete account permanently'}
+                                </span>
+                              </button>
+                            );
+                          })()}
                         </div>
                       </>
                     ) : (
@@ -5864,25 +5940,42 @@ export function AdminPanelModal({
                                     <span>Deduct</span>
                                   </button>
                                 )}
-                                {onDeleteUserAccount && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleOpenDeleteAccountModal({
-                                        userId: wallet.userId,
-                                        email: wallet.userEmail,
-                                        phone: wallet.userPhone,
-                                        userName: wallet.userName,
-                                        sourceLabel: displayLabel,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
-                                    title="Delete Account Permanently"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                    <span>Delete</span>
-                                  </button>
-                                )}
+                                {onDeleteUserAccount && (() => {
+                                  const rowGuard = isAccountSelfOrAdmin({
+                                    userId: wallet.userId,
+                                    email: wallet.userEmail,
+                                    phone: wallet.userPhone,
+                                    isProtectedAdmin: wallet.isProtectedAdmin,
+                                  });
+                                  return rowGuard.protected ? (
+                                    <span
+                                      title={rowGuard.reason || 'Protected account'}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-bold"
+                                    >
+                                      <ShieldCheck className="w-3 h-3" />
+                                      <span>{wallet.isProtectedAdmin ? 'Admin' : 'You'}</span>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleOpenDeleteAccountModal({
+                                          userId: wallet.userId,
+                                          email: wallet.userEmail,
+                                          phone: wallet.userPhone,
+                                          userName: wallet.userName,
+                                          isProtectedAdmin: wallet.isProtectedAdmin,
+                                          sourceLabel: displayLabel,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                                      title="Delete account permanently"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>Delete account permanently</span>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </div>
                           );
@@ -11619,27 +11712,24 @@ export function AdminPanelModal({
               );
             })()}
 
-            {/* Delete Customer Account Confirmation Modal */}
+            {/* Delete Customer Account Permanently Confirmation Modal */}
             {deleteAccountModalTarget && (() => {
               const liveMatched = findCustomerWalletRecord(deleteAccountModalTarget);
               const currentBal =
                 liveMatched?.walletBalance ?? deleteAccountModalTarget.currentBalance;
+              const isConfirmPhraseValid = deleteAccountConfirmInput.trim() === 'DELETE';
 
               return (
                 <div
                   role="dialog"
                   aria-modal="true"
                   aria-labelledby="delete-account-modal-title"
-                  onClick={() => {
-                    if (!isSubmittingDeleteAccount) {
-                      setDeleteAccountModalTarget(null);
-                    }
-                  }}
+                  onClick={handleCloseDeleteAccountModal}
                   className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
                 >
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="w-full max-w-[430px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-red-200 shadow-2xl overflow-hidden"
+                    className="w-full max-w-[440px] sm:max-w-md bg-[#fdf8ee] rounded-t-3xl sm:rounded-2xl border border-red-300 shadow-2xl overflow-hidden"
                   >
                     <div className="flex items-center justify-between px-4 py-3 border-b border-red-100 bg-white">
                       <div className="min-w-0">
@@ -11648,7 +11738,7 @@ export function AdminPanelModal({
                           className="text-sm font-bold text-red-700 truncate flex items-center gap-1.5"
                         >
                           <UserX className="w-4 h-4 shrink-0" />
-                          <span>Delete Customer Account</span>
+                          <span>Delete account permanently</span>
                         </h3>
                         <p className="text-[11px] text-[#786446] truncate">
                           {deleteAccountModalTarget.sourceLabel}
@@ -11657,7 +11747,7 @@ export function AdminPanelModal({
                       <button
                         type="button"
                         disabled={isSubmittingDeleteAccount}
-                        onClick={() => setDeleteAccountModalTarget(null)}
+                        onClick={handleCloseDeleteAccountModal}
                         aria-label="Close delete account modal"
                         className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#786446] hover:bg-[#fffaf0] cursor-pointer disabled:opacity-50"
                       >
@@ -11669,12 +11759,10 @@ export function AdminPanelModal({
                       <div className="rounded-xl bg-red-50 border border-red-200 p-3 space-y-1.5">
                         <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
                           <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-                          <span>ဒီ Account ကို အပြီးဖျက်မှာ သေချာပါသလား?</span>
+                          <span>Irreversible action — no undo or restore</span>
                         </div>
                         <p className="text-[11px] text-red-700 leading-relaxed">
-                          <span className="font-mono-num">users_activity</span>,{' '}
-                          <span className="font-mono-num">profiles</span> နှင့် Supabase Auth (
-                          <span className="font-mono-num">auth.users</span>) ထဲမှ Account အချက်အလက်များကို အပြီးတိုင် ဖျက်သိမ်းပါမည်။ ဖျက်ပြီးပါက Customer သည် ဤ Phone Number / Email ဖြင့် အကောင့်အသစ် ပြန်လည်ဖွင့်လှစ်နိုင်ပါမည်။
+                          This will permanently delete <strong>{deleteAccountModalTarget.sourceLabel}</strong> and erase all associated data: auth identity &amp; active sessions, profile, wallet balance, orders, recharge/top-up records &amp; receipt files, VIP claims, referrals, gift code redemptions, spin wheel records, mini-game tickets/sessions, bans, and warnings.
                         </p>
                       </div>
 
@@ -11710,24 +11798,58 @@ export function AdminPanelModal({
                         )}
                       </div>
 
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="confirm-delete-account-input"
+                          className="block text-[11px] font-bold text-[#292012]"
+                        >
+                          Type <span className="font-mono-num text-red-700 bg-red-50 px-1 py-0.5 rounded border border-red-200">DELETE</span> to enable permanent deletion
+                        </label>
+                        <input
+                          id="confirm-delete-account-input"
+                          type="text"
+                          value={deleteAccountConfirmInput}
+                          onChange={(e) => {
+                            setDeleteAccountConfirmInput(e.target.value);
+                            if (deleteAccountError) setDeleteAccountError(null);
+                          }}
+                          placeholder="Type DELETE"
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={isSubmittingDeleteAccount}
+                          className="w-full h-10 px-3 rounded-xl bg-white border border-red-200 font-mono-num text-xs font-bold text-[#292012] outline-none focus:border-red-500 disabled:opacity-60"
+                        />
+                      </div>
+
+                      {deleteAccountError && (
+                        <div
+                          role="alert"
+                          className="rounded-xl bg-red-100 border border-red-300 px-3 py-2 text-[11px] font-semibold text-red-800"
+                        >
+                          {deleteAccountError}
+                        </div>
+                      )}
+
                       <div className="flex items-center gap-2 pt-1">
                         <button
                           type="button"
                           disabled={isSubmittingDeleteAccount}
-                          onClick={() => setDeleteAccountModalTarget(null)}
+                          onClick={handleCloseDeleteAccountModal}
                           className="flex-1 h-11 rounded-xl bg-white border border-[#e8cfa0] text-xs font-bold text-[#786446] hover:text-[#292012] cursor-pointer disabled:opacity-50"
                         >
                           Cancel
                         </button>
                         <button
                           type="button"
-                          disabled={isSubmittingDeleteAccount}
+                          disabled={!isConfirmPhraseValid || isSubmittingDeleteAccount}
                           onClick={() => void handleConfirmDeleteAccount()}
-                          className="flex-1 h-11 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-700 cursor-pointer disabled:opacity-60"
+                          className="flex-1 h-11 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-red-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <Trash2 className="w-4 h-4" />
                           <span>
-                            {isSubmittingDeleteAccount ? 'Deleting...' : 'Confirm Delete Account'}
+                            {isSubmittingDeleteAccount
+                              ? 'Deleting...'
+                              : 'Delete account permanently'}
                           </span>
                         </button>
                       </div>

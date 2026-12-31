@@ -2595,12 +2595,185 @@ async function addCustomerBalanceOnServer(params: {
   }
 }
 
+const deletedAccountUidHashesCache = new Set<string>();
+const MAX_DELETED_ACCOUNT_HASHES = 1000;
+
+function hashDeletedUid(uid: string): string {
+  return crypto.createHash('sha256').update(`yy-del-uid-v1:${uid.trim()}`).digest('hex').slice(0, 32);
+}
+
+function getConfiguredAdminEmailSet(): Set<string> {
+  const raw = [
+    cleanEnvValue(process.env.ADMIN_EMAIL),
+    cleanEnvValue(process.env.ADMIN_EMAILS),
+  ]
+    .filter(Boolean)
+    .join(',');
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+function isAuthUserMarkedAdmin(u: {
+  email?: string | null;
+  app_metadata?: Record<string, unknown> | null;
+  user_metadata?: Record<string, unknown> | null;
+}): boolean {
+  const appMeta = (u.app_metadata || {}) as Record<string, unknown>;
+  const userMeta = (u.user_metadata || {}) as Record<string, unknown>;
+  const appRole = typeof appMeta.role === 'string' ? appMeta.role.trim().toLowerCase() : '';
+  const userRole = typeof userMeta.role === 'string' ? userMeta.role.trim().toLowerCase() : '';
+  if (
+    appRole === 'admin' ||
+    appRole === 'super_admin' ||
+    userRole === 'admin' ||
+    userRole === 'super_admin' ||
+    appMeta.is_admin === true ||
+    userMeta.is_admin === true
+  ) {
+    return true;
+  }
+  const adminEmails = getConfiguredAdminEmailSet();
+  const em = (u.email || '').trim().toLowerCase();
+  if (em && adminEmails.has(em)) return true;
+  return false;
+}
+
+function extractReceiptStoragePath(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('ign:') || trimmed.startsWith('data:')) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const markerPublic = '/storage/v1/object/public/receipts/';
+    const markerSign = '/storage/v1/object/sign/receipts/';
+    const idxPub = parsed.pathname.indexOf(markerPublic);
+    const idxSign = parsed.pathname.indexOf(markerSign);
+    let rel = '';
+    if (idxPub >= 0) {
+      rel = parsed.pathname.slice(idxPub + markerPublic.length);
+    } else if (idxSign >= 0) {
+      rel = parsed.pathname.slice(idxSign + markerSign.length);
+    } else {
+      return null;
+    }
+    const decoded = decodeURIComponent(rel).replace(/^\/+/, '');
+    if (!decoded || decoded.includes('..') || decoded.includes('\\')) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function isIgnorableMissingSchemaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const code = String(e.code || '').toUpperCase();
+  const msg = `${e.message || ''} ${e.details || ''}`.toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('could not find the column') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function isUidTombstoned(
+  candidateIds: Array<string | null | undefined>,
+  scObj?: Record<string, unknown> | null,
+): Promise<boolean> {
+  const cleanIds = candidateIds.map((v) => (typeof v === 'string' ? v.trim() : '')).filter(Boolean);
+  if (cleanIds.length === 0) return false;
+  const hashes = cleanIds.map(hashDeletedUid);
+  if (hashes.some((h) => deletedAccountUidHashesCache.has(h))) return true;
+
+  let persistedHashes: string[] = [];
+  if (scObj && Array.isArray(scObj.deletedAccountHashes)) {
+    persistedHashes = scObj.deletedAccountHashes.filter((x): x is string => typeof x === 'string');
+  } else {
+    try {
+      const { data } = await supabaseAdmin
+        .from('shop_settings')
+        .select('support_contact')
+        .eq('id', 'default')
+        .maybeSingle();
+      const sc =
+        data?.support_contact &&
+        typeof data.support_contact === 'object' &&
+        !Array.isArray(data.support_contact)
+          ? (data.support_contact as Record<string, unknown>)
+          : null;
+      if (sc && Array.isArray(sc.deletedAccountHashes)) {
+        persistedHashes = sc.deletedAccountHashes.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (persistedHashes.length === 0) return false;
+  for (const h of persistedHashes) deletedAccountUidHashesCache.add(h);
+  return hashes.some((h) => deletedAccountUidHashesCache.has(h));
+}
+
+async function recordDeletedAccountUidTombstones(userIds: string[]): Promise<boolean> {
+  const newHashes = Array.from(
+    new Set(userIds.map((u) => u.trim()).filter(Boolean).map(hashDeletedUid)),
+  );
+  if (newHashes.length === 0) return false;
+  for (const h of newHashes) deletedAccountUidHashesCache.add(h);
+  try {
+    const { data } = await supabaseAdmin
+      .from('shop_settings')
+      .select('support_contact')
+      .eq('id', 'default')
+      .maybeSingle();
+    const sc =
+      data?.support_contact &&
+      typeof data.support_contact === 'object' &&
+      !Array.isArray(data.support_contact)
+        ? { ...(data.support_contact as Record<string, unknown>) }
+        : {};
+    const existing = Array.isArray(sc.deletedAccountHashes)
+      ? sc.deletedAccountHashes.filter((x): x is string => typeof x === 'string')
+      : [];
+    const merged = Array.from(new Set([...newHashes, ...existing])).slice(
+      0,
+      MAX_DELETED_ACCOUNT_HASHES,
+    );
+    const { error } = await supabaseAdmin
+      .from('shop_settings')
+      .update({
+        support_contact: {
+          ...sc,
+          deletedAccountHashes: merged,
+        },
+      })
+      .eq('id', 'default');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 async function deleteCustomerAccountOnServer(params: {
   userId?: string | null;
   userPhone?: string | null;
   userEmail?: string | null;
+  confirmText?: string | null;
+  confirmedViaTelegram?: boolean;
+  actorUserId?: string | null;
+  actorEmail?: string | null;
+  actorPhone?: string | null;
 }): Promise<{
   ok: boolean;
+  statusCode?: number;
   deletedAccount?: {
     userId: string;
     userName: string | null;
@@ -2610,6 +2783,23 @@ async function deleteCustomerAccountOnServer(params: {
     authDeletedCount: number;
     activityDeletedCount: number;
     profileDeletedCount: number;
+    ordersDeletedCount: number;
+    rechargesDeletedCount: number;
+    vipClaimsDeletedCount: number;
+    referralsDeletedCount: number;
+    giftRedemptionsDeletedCount: number;
+    giftSlicesDeletedCount: number;
+    spinHistoryDeletedCount: number;
+    spinGrantsDeletedCount: number;
+    spinChancesDeletedCount: number;
+    gameTicketsDeletedCount: number;
+    gamePurchasesDeletedCount: number;
+    gameSessionsDeletedCount: number;
+    bansDeletedCount: number;
+    warningsDeletedCount: number;
+    storageFilesDeletedCount: number;
+    fallbackRecordsCleaned: number;
+    tombstoneRecorded: boolean;
   };
   error?: string;
 }> {
@@ -2620,7 +2810,29 @@ async function deleteCustomerAccountOnServer(params: {
   if (!cleanUserId && !cleanPhone && !cleanEmail) {
     return {
       ok: false,
-      error: 'ဖျက်သိမ်းမည့် Customer Email, Phone, သို့မဟုတ် User ID ထည့်သွင်းပါ။',
+      statusCode: 400,
+      error: 'Please provide the target customer Email, Phone, or User ID.',
+    };
+  }
+
+  // Enforce explicit confirmation phrase on API calls (Telegram uses single-use confirmation token)
+  if (!params.confirmedViaTelegram && params.confirmText !== 'DELETE') {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Confirmation required: type DELETE exactly to permanently delete this account.',
+    };
+  }
+
+  // Block deleting internal system store sentinel rows
+  if (
+    cleanUserId === GIFT_CODE_SYS_STORE_USER_ID ||
+    cleanUserId === SPIN_CHANCE_SYS_STORE_USER_ID
+  ) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'System store accounts cannot be deleted.',
     };
   }
 
@@ -2635,71 +2847,201 @@ async function deleteCustomerAccountOnServer(params: {
     if (!resolved.found) {
       return {
         ok: false,
-        error: 'သက်ဆိုင်ရာ Customer Account ကို Supabase တွင် ရှာမတွေ့ပါ။',
+        statusCode: 404,
+        error: 'Customer account not found.',
       };
     }
 
-    let activityDeletedCount = 0;
-    let profileDeletedCount = 0;
+    // Protect internal system IDs even if discovered indirectly
+    if (
+      resolved.allUserIds.includes(GIFT_CODE_SYS_STORE_USER_ID) ||
+      resolved.allUserIds.includes(SPIN_CHANCE_SYS_STORE_USER_ID)
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'System store accounts cannot be deleted.',
+      };
+    }
+
+    // Protect admin accounts and prevent self-deletion
+    const adminEmails = getConfiguredAdminEmailSet();
+    if (resolved.allEmails.some((em) => adminEmails.has(em.trim().toLowerCase()))) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'Admin accounts are protected and cannot be deleted.',
+      };
+    }
+
+    for (const authUser of resolved.authUsers) {
+      try {
+        const { data: fullAuth } = await supabaseAdmin.auth.admin.getUserById(authUser.id);
+        if (fullAuth?.user && isAuthUserMarkedAdmin(fullAuth.user)) {
+          return {
+            ok: false,
+            statusCode: 403,
+            error: 'Admin accounts are protected and cannot be deleted.',
+          };
+        }
+      } catch {
+        // Continue if single lookup fails; still checked via email list below
+      }
+    }
+
+    const actorUserId = params.actorUserId?.trim() || '';
+    const actorEmail = params.actorEmail?.trim().toLowerCase() || '';
+    const actorPhone = params.actorPhone ? normalizePhone(params.actorPhone) : '';
+    if (
+      (actorUserId &&
+        (resolved.allUserIds.includes(actorUserId) || resolved.allAuthIds.includes(actorUserId))) ||
+      (actorEmail && resolved.allEmails.includes(actorEmail)) ||
+      (actorPhone && resolved.allPhones.includes(actorPhone))
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'You cannot delete your own currently signed-in account.',
+      };
+    }
+
+    const allIds = Array.from(new Set([...resolved.allUserIds, ...resolved.allAuthIds].filter(Boolean)));
+    const allPhones = Array.from(new Set(resolved.allPhones.filter(Boolean)));
+    const allEmails = Array.from(new Set(resolved.allEmails.map((e) => e.trim().toLowerCase()).filter(Boolean)));
+    const idSet = new Set(allIds);
+    const phoneSet = new Set(allPhones);
+    const emailSet = new Set(allEmails);
+
+    // Snapshot primary identity rows so we can roll back if Auth or primary delete fails
+    const activitySnapshotRes =
+      allIds.length > 0
+        ? await Promise.resolve(
+            supabaseAdmin.from('users_activity').select('*').in('user_id', allIds),
+          ).catch(() => ({ data: null, error: null }))
+        : { data: null, error: null };
+    const activityBackupRows = Array.isArray(activitySnapshotRes.data)
+      ? (activitySnapshotRes.data as Array<Record<string, unknown>>)
+      : [];
+
+    const profileSnapshotRes =
+      resolved.allAuthIds.length > 0
+        ? await Promise.resolve(
+            supabaseAdmin.from('profiles').select('*').in('id', resolved.allAuthIds),
+          ).catch(() => ({ data: null, error: null }))
+        : { data: null, error: null };
+    const profileBackupRows = Array.isArray(profileSnapshotRes.data)
+      ? (profileSnapshotRes.data as Array<Record<string, unknown>>)
+      : [];
+
+    // Collect uploaded receipt file paths BEFORE deleting recharge rows
+    const receiptStoragePaths = new Set<string>();
+    const collectReceiptUrls = (rows: unknown) => {
+      if (!Array.isArray(rows)) return;
+      for (const r of rows) {
+        const url =
+          r && typeof r === 'object' ? (r as { receipt_url?: unknown }).receipt_url : null;
+        if (typeof url === 'string') {
+          const storagePath = extractReceiptStoragePath(url);
+          if (storagePath) receiptStoragePaths.add(storagePath);
+        }
+      }
+    };
+    if (allIds.length > 0) {
+      const { data } = await supabaseAdmin
+        .from('recharges')
+        .select('receipt_url')
+        .in('user_id', allIds);
+      collectReceiptUrls(data);
+    }
+    if (allPhones.length > 0) {
+      const { data } = await supabaseAdmin
+        .from('recharges')
+        .select('receipt_url')
+        .in('user_phone', allPhones);
+      collectReceiptUrls(data);
+    }
+    for (const em of allEmails) {
+      const { data } = await supabaseAdmin
+        .from('recharges')
+        .select('receipt_url')
+        .ilike('user_email', em);
+      collectReceiptUrls(data);
+    }
+
+    // Track hard errors on critical operations so we roll back & fail honestly
+    const hardErrors: string[] = [];
+
+    const deleteByCriteria = async (
+      table: string,
+      selectCol: string,
+      opts: {
+        idCols?: string[];
+        phoneCols?: string[];
+        emailCols?: string[];
+        critical?: boolean;
+      },
+    ): Promise<number> => {
+      const seen = new Set<string>();
+      const recordRows = (data: unknown) => {
+        if (!Array.isArray(data)) return;
+        for (const row of data) {
+          const val =
+            row && typeof row === 'object'
+              ? String((row as Record<string, unknown>)[selectCol] ?? '')
+              : '';
+          if (val) seen.add(val);
+          else seen.add(`row-${seen.size}`);
+        }
+      };
+
+      const runDelete = async (
+        builder: PromiseLike<{ data: unknown; error: { code?: string; message?: string } | null }>,
+      ) => {
+        try {
+          const { data, error } = await builder;
+          if (error) {
+            if (!isIgnorableMissingSchemaError(error) && opts.critical) {
+              hardErrors.push(`${table}: ${error.message || error.code || 'delete failed'}`);
+            }
+            return;
+          }
+          recordRows(data);
+        } catch (err) {
+          if (opts.critical) {
+            hardErrors.push(
+              `${table}: ${err instanceof Error ? err.message : 'delete failed'}`,
+            );
+          }
+        }
+      };
+
+      for (const col of opts.idCols || []) {
+        if (allIds.length > 0) {
+          await runDelete(
+            supabaseAdmin.from(table).delete().in(col, allIds).select(selectCol),
+          );
+        }
+      }
+      for (const col of opts.phoneCols || []) {
+        if (allPhones.length > 0) {
+          await runDelete(
+            supabaseAdmin.from(table).delete().in(col, allPhones).select(selectCol),
+          );
+        }
+      }
+      for (const col of opts.emailCols || []) {
+        for (const em of allEmails) {
+          await runDelete(
+            supabaseAdmin.from(table).delete().ilike(col, em).select(selectCol),
+          );
+        }
+      }
+      return seen.size;
+    };
+
+    // 1. Delete Supabase Auth identity FIRST (immediately invalidates all sessions/refresh tokens
+    // and prevents deleting DB data if Auth refuses to remove the account).
     let authDeletedCount = 0;
-
-    // 1. Delete matching rows from public.users_activity
-    if (resolved.allUserIds.length > 0) {
-      const { data } = await supabaseAdmin
-        .from('users_activity')
-        .delete()
-        .in('user_id', resolved.allUserIds)
-        .select('user_id');
-      activityDeletedCount += Array.isArray(data) ? data.length : 0;
-    }
-    if (resolved.allPhones.length > 0) {
-      const { data } = await supabaseAdmin
-        .from('users_activity')
-        .delete()
-        .in('phone_number', resolved.allPhones)
-        .select('user_id');
-      activityDeletedCount += Array.isArray(data) ? data.length : 0;
-    }
-    for (const em of resolved.allEmails) {
-      const { data } = await supabaseAdmin
-        .from('users_activity')
-        .delete()
-        .ilike('email', em)
-        .select('user_id');
-      activityDeletedCount += Array.isArray(data) ? data.length : 0;
-    }
-
-    // 2. Delete matching rows from public.profiles
-    try {
-      if (resolved.allAuthIds.length > 0) {
-        const { data } = await supabaseAdmin
-          .from('profiles')
-          .delete()
-          .in('id', resolved.allAuthIds)
-          .select('id');
-        profileDeletedCount += Array.isArray(data) ? data.length : 0;
-      }
-      if (resolved.allPhones.length > 0) {
-        const { data } = await supabaseAdmin
-          .from('profiles')
-          .delete()
-          .in('phone_number', resolved.allPhones)
-          .select('id');
-        profileDeletedCount += Array.isArray(data) ? data.length : 0;
-      }
-      for (const em of resolved.allEmails) {
-        const { data } = await supabaseAdmin
-          .from('profiles')
-          .delete()
-          .ilike('email', em)
-          .select('id');
-        profileDeletedCount += Array.isArray(data) ? data.length : 0;
-      }
-    } catch {
-      // Non-fatal if profiles table is missing
-    }
-
-    // 3. Delete matching users from Supabase Auth (auth.users) so Phone & Email can re-register freely
     for (const authUser of resolved.authUsers) {
       const { error: delAuthErr } = await supabaseAdmin.auth.admin.deleteUser(authUser.id);
       if (delAuthErr) {
@@ -2707,7 +3049,8 @@ async function deleteCustomerAccountOnServer(params: {
         if (!msg.includes('not found') && !msg.includes('does not exist')) {
           return {
             ok: false,
-            error: `Supabase Auth delete error: ${delAuthErr.message}`,
+            statusCode: 500,
+            error: `Auth delete failed (no data was removed): ${delAuthErr.message}`,
           };
         }
       } else {
@@ -2715,41 +3058,401 @@ async function deleteCustomerAccountOnServer(params: {
       }
     }
 
-    // 4. Clear any active bans/warnings for this deleted user so re-creating the account starts clean
+    // 2. Cascade hard-delete all dependent database tables
+    const ordersDeletedCount = await deleteByCriteria('orders', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['user_phone'],
+      emailCols: ['user_email'],
+      critical: true,
+    });
+    const rechargesDeletedCount = await deleteByCriteria('recharges', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['user_phone'],
+      emailCols: ['user_email'],
+      critical: true,
+    });
+    const vipClaimsDeletedCount = await deleteByCriteria('vip_claims', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['user_phone'],
+      emailCols: ['user_email'],
+    });
+    const referralsDeletedCount = await deleteByCriteria('referrals', 'id', {
+      idCols: ['referrer_id', 'referred_user_id'],
+      phoneCols: ['referred_user_phone'],
+    });
+    const giftRedemptionsDeletedCount = await deleteByCriteria('gift_code_redemptions', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['user_phone'],
+      emailCols: ['user_email'],
+    });
+    // Delete claimed slice rows belonging to the deleted user so no user reference remains
+    // while keeping total pool / paid_out_mmk accurate and preventing double-claims
+    const giftSlicesDeletedCount = await deleteByCriteria('gift_code_slices', 'id', {
+      idCols: ['claimed_by_user_id'],
+    });
+    const spinHistoryDeletedCount = await deleteByCriteria('spin_wheel_history', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['user_phone'],
+      emailCols: ['user_email'],
+    });
+    const spinGrantsDeletedCount = await deleteByCriteria('spin_chance_grants', 'id', {
+      idCols: ['target_user_id'],
+      phoneCols: ['target_phone'],
+      emailCols: ['target_email'],
+    });
+    const spinChancesDeletedCount = await deleteByCriteria('user_spin_chances', 'user_id', {
+      idCols: ['user_id'],
+    });
+    const gameTicketsDeletedCount = await deleteByCriteria('user_game_tickets', 'user_id', {
+      idCols: ['user_id'],
+    });
+    const gamePurchasesDeletedCount = await deleteByCriteria('game_ticket_purchases', 'id', {
+      idCols: ['user_id'],
+    });
+    const gameSessionsDeletedCount = await deleteByCriteria('game_play_sessions', 'id', {
+      idCols: ['user_id'],
+    });
+    const bansDeletedCount = await deleteByCriteria('banned_users', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['phone'],
+      emailCols: ['email'],
+    });
+    const warningsDeletedCount = await deleteByCriteria('user_warnings', 'id', {
+      idCols: ['user_id'],
+      phoneCols: ['phone'],
+      emailCols: ['email'],
+    });
+
+    // 3. Delete profile & primary activity/wallet rows
+    const profileDeletedCount = await deleteByCriteria('profiles', 'id', {
+      idCols: ['id'],
+      phoneCols: ['phone_number'],
+      emailCols: ['email'],
+    });
+    const activityDeletedCount = await deleteByCriteria('users_activity', 'user_id', {
+      idCols: ['user_id'],
+      phoneCols: ['phone_number'],
+      emailCols: ['email'],
+      critical: true,
+    });
+
+    if (hardErrors.length > 0) {
+      // Best-effort rollback of primary identity rows so the account is not left half-deleted
+      try {
+        if (activityBackupRows.length > 0) {
+          await supabaseAdmin.from('users_activity').upsert(activityBackupRows, { onConflict: 'user_id' });
+        }
+        if (profileBackupRows.length > 0) {
+          await supabaseAdmin.from('profiles').upsert(profileBackupRows, { onConflict: 'id' });
+        }
+      } catch {
+        // Ignore rollback failure
+      }
+      return {
+        ok: false,
+        statusCode: 500,
+        error: `Account deletion failed and rolled back primary records: ${hardErrors[0]}`,
+      };
+    }
+
+    // 4. Clean all fallback JSON stores in shop_settings, SYS-* gift_codes stores, and gcsplit_* metadata
+    let fallbackRecordsCleaned = 0;
+
+    const matchesAnyUser = (obj: Record<string, unknown>): boolean => {
+      const uidVals = [
+        obj.userId,
+        obj.user_id,
+        obj.targetUserId,
+        obj.target_user_id,
+        obj.referrerId,
+        obj.referrer_id,
+        obj.referredUserId,
+        obj.referred_user_id,
+      ];
+      for (const v of uidVals) {
+        if (typeof v === 'string' && v.trim() && idSet.has(v.trim())) return true;
+      }
+      const phoneVals = [
+        obj.userPhone,
+        obj.user_phone,
+        obj.phone,
+        obj.targetPhone,
+        obj.target_phone,
+        obj.referredUserPhone,
+        obj.referred_user_phone,
+      ];
+      for (const v of phoneVals) {
+        if (typeof v === 'string' && v.trim()) {
+          const np = normalizePhone(v);
+          if (np && phoneSet.has(np)) return true;
+        }
+      }
+      const emailVals = [obj.userEmail, obj.user_email, obj.email, obj.targetEmail, obj.target_email];
+      for (const v of emailVals) {
+        if (typeof v === 'string' && v.trim() && emailSet.has(v.trim().toLowerCase())) return true;
+      }
+      return false;
+    };
+
     try {
-      if (resolved.allUserIds.length > 0) {
-        await supabaseAdmin
-          .from('banned_users')
-          .delete()
-          .in('user_id', resolved.allUserIds);
-        await supabaseAdmin
-          .from('user_warnings')
-          .delete()
-          .in('user_id', resolved.allUserIds);
+      const { data: settingsData } = await supabaseAdmin
+        .from('shop_settings')
+        .select('support_contact')
+        .eq('id', 'default')
+        .maybeSingle();
+      if (
+        settingsData?.support_contact &&
+        typeof settingsData.support_contact === 'object' &&
+        !Array.isArray(settingsData.support_contact)
+      ) {
+        const sc = { ...(settingsData.support_contact as Record<string, unknown>) };
+        let scDirty = false;
+
+        if (Array.isArray(sc.vipClaimsFallback)) {
+          const next = sc.vipClaimsFallback.filter(
+            (item) => !(item && typeof item === 'object' && matchesAnyUser(item as Record<string, unknown>)),
+          );
+          if (next.length !== sc.vipClaimsFallback.length) {
+            fallbackRecordsCleaned += sc.vipClaimsFallback.length - next.length;
+            sc.vipClaimsFallback = next;
+            scDirty = true;
+          }
+        }
+        if (Array.isArray(sc.referralsFallback)) {
+          const next = sc.referralsFallback.filter(
+            (item) => !(item && typeof item === 'object' && matchesAnyUser(item as Record<string, unknown>)),
+          );
+          if (next.length !== sc.referralsFallback.length) {
+            fallbackRecordsCleaned += sc.referralsFallback.length - next.length;
+            sc.referralsFallback = next;
+            scDirty = true;
+          }
+        }
+        if (sc.arcadeStateFallback && typeof sc.arcadeStateFallback === 'object') {
+          const fb = sc.arcadeStateFallback as Record<string, unknown>;
+          const nextTickets =
+            fb.tickets && typeof fb.tickets === 'object'
+              ? { ...(fb.tickets as Record<string, unknown>) }
+              : {};
+          const nextPurchases =
+            fb.purchases && typeof fb.purchases === 'object'
+              ? { ...(fb.purchases as Record<string, unknown>) }
+              : {};
+          const nextSessions =
+            fb.sessions && typeof fb.sessions === 'object'
+              ? { ...(fb.sessions as Record<string, unknown>) }
+              : {};
+          let arcadeDirty = false;
+          for (const key of Object.keys(nextTickets)) {
+            if (idSet.has(key)) {
+              delete nextTickets[key];
+              fallbackRecordsCleaned += 1;
+              arcadeDirty = true;
+            }
+          }
+          for (const [key, val] of Object.entries(nextPurchases)) {
+            if (val && typeof val === 'object' && matchesAnyUser(val as Record<string, unknown>)) {
+              delete nextPurchases[key];
+              fallbackRecordsCleaned += 1;
+              arcadeDirty = true;
+            }
+          }
+          for (const [key, val] of Object.entries(nextSessions)) {
+            if (val && typeof val === 'object' && matchesAnyUser(val as Record<string, unknown>)) {
+              delete nextSessions[key];
+              fallbackRecordsCleaned += 1;
+              arcadeDirty = true;
+            }
+          }
+          if (arcadeDirty) {
+            sc.arcadeStateFallback = {
+              tickets: nextTickets,
+              purchases: nextPurchases,
+              sessions: nextSessions,
+            };
+            scDirty = true;
+          }
+        }
+
+        if (scDirty) {
+          await supabaseAdmin
+            .from('shop_settings')
+            .update({ support_contact: sc })
+            .eq('id', 'default');
+        }
       }
-      if (resolved.allPhones.length > 0) {
-        await supabaseAdmin
-          .from('banned_users')
-          .delete()
-          .in('phone', resolved.allPhones);
-        await supabaseAdmin
-          .from('user_warnings')
-          .delete()
-          .in('phone', resolved.allPhones);
-      }
-      for (const em of resolved.allEmails) {
-        await supabaseAdmin.from('banned_users').delete().ilike('email', em);
-        await supabaseAdmin.from('user_warnings').delete().ilike('email', em);
+    } catch {
+      // Non-fatal fallback cleanup
+    }
+
+    // Scrub SystemSpinStore fallback (SYS-*)
+    try {
+      const spinClean = await mutateSystemSpinStoreCas<number>(supabaseAdmin, (store) => {
+        let removed = 0;
+        const nextChances = { ...store.chances };
+        for (const k of Object.keys(nextChances)) {
+          if (idSet.has(k)) {
+            delete nextChances[k];
+            removed += 1;
+          }
+        }
+        const nextSpins = store.spins.filter((s) => {
+          const hit = matchesAnyUser(s as unknown as Record<string, unknown>);
+          if (hit) removed += 1;
+          return !hit;
+        });
+        const nextGrants = store.grants.filter((g) => {
+          const hit = matchesAnyUser(g as unknown as Record<string, unknown>);
+          if (hit) removed += 1;
+          return !hit;
+        });
+        const nextDailyUsage: typeof store.dailyUsage = {};
+        for (const [dayKey, dayMap] of Object.entries(store.dailyUsage || {})) {
+          const filteredDay: Record<string, LuckySpinDailyUserEntry> = {};
+          for (const [uKey, entry] of Object.entries(dayMap || {})) {
+            if (idSet.has(uKey)) {
+              removed += 1;
+            } else {
+              filteredDay[uKey] = entry;
+            }
+          }
+          if (Object.keys(filteredDay).length > 0) nextDailyUsage[dayKey] = filteredDay;
+        }
+        const nextGrantedRecharges: typeof store.grantedRecharges = {};
+        for (const [rid, entry] of Object.entries(store.grantedRecharges || {})) {
+          if (entry && idSet.has(entry.userId)) {
+            removed += 1;
+          } else {
+            nextGrantedRecharges[rid] = entry;
+          }
+        }
+        if (removed === 0) return { commit: false, result: 0 };
+        return {
+          commit: true,
+          nextStore: {
+            ...store,
+            chances: nextChances,
+            spins: nextSpins,
+            grants: nextGrants,
+            dailyUsage: nextDailyUsage,
+            grantedRecharges: nextGrantedRecharges,
+          },
+          result: removed,
+        };
+      });
+      if (spinClean.ok) fallbackRecordsCleaned += spinClean.result;
+    } catch {
+      // Non-fatal fallback cleanup
+    }
+
+    // Scrub SystemGiftCodeStore fallback (SYS-*)
+    try {
+      const gcClean = await mutateSystemGiftCodeStoreCas<number>(supabaseAdmin, (store) => {
+        let removed = 0;
+        const nextRedemptions = store.redemptions.filter((r) => {
+          const hit =
+            matchesAnyUser(r as unknown as Record<string, unknown>) ||
+            (Array.isArray(r.candidateUserIds) && r.candidateUserIds.some((c) => idSet.has(c)));
+          if (hit) removed += 1;
+          return !hit;
+        });
+        if (removed === 0) return { commit: false, result: 0 };
+        return {
+          commit: true,
+          nextStore: { ...store, redemptions: nextRedemptions },
+          result: removed,
+        };
+      });
+      if (gcClean.ok) fallbackRecordsCleaned += gcClean.result;
+    } catch {
+      // Non-fatal fallback cleanup
+    }
+
+    // Scrub pre-migration gcsplit_* metadata claims referencing the deleted user
+    try {
+      const { data: metaRows } = await supabaseAdmin
+        .from('gift_codes')
+        .select('id, note')
+        .like('id', `${GIFT_CODE_META_PREFIX}%`);
+      for (const metaRow of metaRows || []) {
+        const noteStr = typeof metaRow?.note === 'string' ? metaRow.note : '';
+        if (!noteStr.startsWith('{')) continue;
+        try {
+          const meta = JSON.parse(noteStr) as RandomSplitMetaPayload;
+          if (meta?._kind !== 'random_split_meta' || !meta.claims) continue;
+          let changed = false;
+          const nextClaims: Record<string, RandomSplitMetaClaim> = {};
+          for (const [idxKey, claim] of Object.entries(meta.claims)) {
+            if (claim && idSet.has(claim.userId)) {
+              changed = true;
+              fallbackRecordsCleaned += 1;
+            } else {
+              nextClaims[idxKey] = claim;
+            }
+          }
+          if (changed) {
+            await supabaseAdmin
+              .from('gift_codes')
+              .update({
+                note: JSON.stringify({ ...meta, claims: nextClaims }),
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', metaRow.id);
+          }
+        } catch {
+          // Ignore malformed meta row
+        }
       }
     } catch {
       // Non-fatal cleanup
     }
 
-    // 5. Clear server-side spin usage cache entries for deleted IDs
-    for (const uid of resolved.allUserIds) {
+    // 5. Remove uploaded receipt files from Supabase Storage bucket 'receipts'
+    let storageFilesDeletedCount = 0;
+    if (receiptStoragePaths.size > 0) {
+      try {
+        const pathArr = Array.from(receiptStoragePaths);
+        const { data: removedFiles, error: storageErr } = await supabaseAdmin.storage
+          .from('receipts')
+          .remove(pathArr);
+        if (!storageErr) {
+          storageFilesDeletedCount = Array.isArray(removedFiles)
+            ? removedFiles.length
+            : pathArr.length;
+        }
+      } catch {
+        // Non-fatal if storage file was already missing
+      }
+    }
+
+    // 6. Clear all server-side in-memory caches for deleted account
+    for (const uid of allIds) {
       spinUsageTodayCache.delete(uid);
       spinPlayLocks.delete(uid);
     }
+    for (const [key, row] of recentOrderPayloads.entries()) {
+      if (matchesAnyUser(row as unknown as Record<string, unknown>)) {
+        recentOrderPayloads.delete(key);
+      }
+    }
+    for (const [key, row] of recentRechargePayloads.entries()) {
+      if (matchesAnyUser(row as unknown as Record<string, unknown>)) {
+        recentRechargePayloads.delete(key);
+      }
+    }
+    for (const [tok, req] of pendingDeleteAccountRequests.entries()) {
+      if (
+        (req.userId && idSet.has(req.userId)) ||
+        (req.phone && phoneSet.has(normalizePhone(req.phone))) ||
+        (req.email && emailSet.has(req.email.trim().toLowerCase()))
+      ) {
+        pendingDeleteAccountRequests.delete(tok);
+      }
+    }
+
+    // 7. Record minimal SHA-256 hashed UID tombstones (NO email, phone, or name)
+    // so stale JWT tokens, caches, or syncs can never resurrect this account.
+    const tombstoneRecorded = await recordDeletedAccountUidTombstones(allIds);
 
     return {
       ok: true,
@@ -2762,12 +3465,30 @@ async function deleteCustomerAccountOnServer(params: {
         authDeletedCount,
         activityDeletedCount,
         profileDeletedCount,
+        ordersDeletedCount,
+        rechargesDeletedCount,
+        vipClaimsDeletedCount,
+        referralsDeletedCount,
+        giftRedemptionsDeletedCount,
+        giftSlicesDeletedCount,
+        spinHistoryDeletedCount,
+        spinGrantsDeletedCount,
+        spinChancesDeletedCount,
+        gameTicketsDeletedCount,
+        gamePurchasesDeletedCount,
+        gameSessionsDeletedCount,
+        bansDeletedCount,
+        warningsDeletedCount,
+        storageFilesDeletedCount,
+        fallbackRecordsCleaned,
+        tombstoneRecorded,
       },
     };
   } catch (err) {
     console.error('[deleteCustomerAccountOnServer] unexpected error:', err);
     return {
       ok: false,
+      statusCode: 500,
       error: 'Account deletion failed',
     };
   }
@@ -5126,6 +5847,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
             userId: pendingReq.userId,
             userPhone: pendingReq.phone,
             userEmail: pendingReq.email,
+            confirmedViaTelegram: true,
           });
 
           if (!delRes.ok || !delRes.deletedAccount) {
@@ -5144,7 +5866,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           await telegramApi('editMessageText', {
             chat_id: chatId,
             message_id: msg.message_id,
-            text: `🗑 <b>Account Deleted Permanently</b>\n\n👤 <b>Name:</b> ${escapeHtml(info.userName || 'Customer')}\n📞 <b>Phone:</b> <code>${escapeHtml(info.phone || '-')}</code>\n📧 <b>Email:</b> <code>${escapeHtml(info.email || '-')}</code>\n🆔 <b>UID:</b> <code>${escapeHtml(info.userId)}</code>\n💰 <b>Previous Balance:</b> ${escapeHtml(formatMmkAmount(info.walletBalance))}\n🧹 <b>Cleared:</b> Activity (${info.activityDeletedCount}), Profiles (${info.profileDeletedCount}), Auth (${info.authDeletedCount})\n👮 <b>Deleted by:</b> ${escapeHtml(reviewer)}\n\n✅ Customer သည် ဤ Phone Number / Email ဖြင့် အကောင့်အသစ် ပြန်လည်ဖွင့်လှစ်နိုင်ပါပြီ။`,
+            text: `🗑 <b>Account Deleted Permanently</b>\n\n👤 <b>Name:</b> ${escapeHtml(info.userName || 'Customer')}\n📞 <b>Phone:</b> <code>${escapeHtml(info.phone || '-')}</code>\n📧 <b>Email:</b> <code>${escapeHtml(info.email || '-')}</code>\n🆔 <b>UID:</b> <code>${escapeHtml(info.userId)}</code>\n💰 <b>Previous Balance:</b> ${escapeHtml(formatMmkAmount(info.walletBalance))}\n🧹 <b>Cleared:</b> Auth (${info.authDeletedCount}), Activity (${info.activityDeletedCount}), Profiles (${info.profileDeletedCount}), Orders (${info.ordersDeletedCount}), Recharges (${info.rechargesDeletedCount}), Spins (${info.spinHistoryDeletedCount}), Files (${info.storageFilesDeletedCount})\n👮 <b>Deleted by:</b> ${escapeHtml(reviewer)}`,
             parse_mode: 'HTML',
             reply_markup: { inline_keyboard: [] },
           });
@@ -7047,19 +7769,64 @@ export async function handleAdminSnapshot(rawBody: unknown): Promise<HandlerResu
       { allowCredit: false },
     );
 
+    // Load minimal SHA-256 UID tombstone set & mark any protected admin accounts
+    const tombstoneHashes = new Set<string>(
+      scObj && Array.isArray(scObj.deletedAccountHashes)
+        ? scObj.deletedAccountHashes.filter((x): x is string => typeof x === 'string')
+        : [],
+    );
+    for (const h of tombstoneHashes) deletedAccountUidHashesCache.add(h);
+    const isRowTombstoned = (uid: string | null | undefined): boolean => {
+      if (!uid) return false;
+      const h = hashDeletedUid(uid);
+      return tombstoneHashes.has(h) || deletedAccountUidHashesCache.has(h);
+    };
+
+    const adminEmailSet = getConfiguredAdminEmailSet();
+    const adminAuthUidSet = new Set<string>();
+    try {
+      const { data: authList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 200 });
+      for (const au of authList?.users || []) {
+        if (isAuthUserMarkedAdmin(au)) {
+          adminAuthUidSet.add(au.id);
+          if (au.email) adminEmailSet.add(au.email.trim().toLowerCase());
+        }
+      }
+    } catch {
+      // Non-fatal; deletion endpoint always runs an authoritative admin check
+    }
+
+    const filteredMergedWallets = mergedWallets
+      .filter((w) => !isRowTombstoned(w.user_id))
+      .map((w) => {
+        const cleanEm = (w.email || '').trim().toLowerCase();
+        const isProtected =
+          adminAuthUidSet.has(w.user_id) || Boolean(cleanEm && adminEmailSet.has(cleanEm));
+        return {
+          ...w,
+          is_admin: isProtected,
+        };
+      });
+
     return {
       statusCode: 200,
       payload: {
         ok: true,
         serviceRoleConfigured: HAS_SERVICE_ROLE_KEY,
-        orders: ordersRes.data || [],
-        recharges: reconciledAdminRecharges.rows,
-        vipClaims: enrichedVipClaims,
-        bannedUsers: !bannedUsersRes.error ? bannedUsersRes.data || [] : [],
-        userWarnings: !userWarningsRes.error ? userWarningsRes.data || [] : [],
-        customerWallets: mergedWallets,
+        orders: (ordersRes.data || []).filter((o) => !isRowTombstoned((o as { user_id?: string | null }).user_id)),
+        recharges: reconciledAdminRecharges.rows.filter((r) => !isRowTombstoned(r.user_id)),
+        vipClaims: enrichedVipClaims.filter((c) => !isRowTombstoned(c.user_id)),
+        bannedUsers: !bannedUsersRes.error
+          ? (bannedUsersRes.data || []).filter((b) => !isRowTombstoned((b as { user_id?: string | null }).user_id))
+          : [],
+        userWarnings: !userWarningsRes.error
+          ? (userWarningsRes.data || []).filter((w) => !isRowTombstoned((w as { user_id?: string | null }).user_id))
+          : [],
+        customerWallets: filteredMergedWallets,
         referralSettings,
-        referrals: referralsList,
+        referrals: referralsList.filter(
+          (ref) => !isRowTombstoned(ref.referrerId) && !isRowTombstoned(ref.referredUserId),
+        ),
         topReferrers,
       },
     };
@@ -7657,13 +8424,27 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
       const delEmail = rawEmail ? rawEmail.toLowerCase() : null;
       const rawPhone = normalizeTextField(body.phone, 40);
       const delPhone = rawPhone ? normalizePhone(rawPhone) : null;
+      const confirmText = typeof body.confirmText === 'string' ? body.confirmText.trim() : '';
+      const actorUserId = normalizeTextField(body.actorUserId, 120);
+      const actorEmail = normalizeTextField(body.actorEmail, 160)?.toLowerCase() || null;
+      const actorPhone = normalizeTextField(body.actorPhone, 40);
 
       if (!delUserId && !delEmail && !delPhone) {
         return {
           statusCode: 400,
           payload: {
             ok: false,
-            error: 'ဖျက်သိမ်းမည့် Customer Email, Phone, သို့မဟုတ် User ID ထည့်သွင်းပါ။',
+            error: 'Please provide the target customer Email, Phone, or User ID.',
+          },
+        };
+      }
+
+      if (confirmText !== 'DELETE') {
+        return {
+          statusCode: 400,
+          payload: {
+            ok: false,
+            error: 'Confirmation required: type DELETE exactly to permanently delete this account.',
           },
         };
       }
@@ -7672,11 +8453,15 @@ export async function handleAdminAction(rawBody: unknown): Promise<HandlerResult
         userId: delUserId,
         userPhone: delPhone || rawPhone,
         userEmail: delEmail,
+        confirmText,
+        actorUserId,
+        actorEmail,
+        actorPhone: actorPhone ? normalizePhone(actorPhone) : null,
       });
 
       if (!delRes.ok) {
         return {
-          statusCode: 400,
+          statusCode: delRes.statusCode || 400,
           payload: {
             ok: false,
             error: delRes.error || 'Account deletion failed',
@@ -7921,6 +8706,15 @@ export async function handleCustomerHistory(authHeader: string): Promise<Handler
     }
     const authUser = authData.user;
     const authUid = normalizeTextField(authUser.id, 120) || '';
+    if (await isUidTombstoned([authUid])) {
+      return {
+        statusCode: 401,
+        payload: {
+          ok: false,
+          error: 'This account has been permanently deleted.',
+        },
+      };
+    }
     const meta = (authUser.user_metadata || {}) as Record<string, unknown>;
     const verifiedEmail =
       normalizeTextField(authUser.email, 160)?.toLowerCase() ||
@@ -10087,6 +10881,13 @@ async function resolveAuthenticatedArcadeUser(authHeader: string): Promise<
   }
 
   const authUid = authData.user.id;
+  if (await isUidTombstoned([authUid])) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'This account has been permanently deleted.',
+    };
+  }
   const meta = (authData.user.user_metadata || {}) as Record<string, unknown>;
   const verifiedEmail =
     normalizeTextField(authData.user.email, 160)?.toLowerCase() ||

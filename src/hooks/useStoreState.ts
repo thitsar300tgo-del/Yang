@@ -4444,6 +4444,7 @@ export function useStoreState() {
       userId?: string;
       email?: string;
       phone?: string;
+      confirmText: string;
     }): Promise<{
       ok: boolean;
       deletedAccount?: DeletedAccountSummary | null;
@@ -4454,112 +4455,22 @@ export function useStoreState() {
       const cleanPhone = params.phone?.trim()
         ? normalizePhone(params.phone.trim())
         : undefined;
+      const cleanConfirm = (params.confirmText || '').trim();
 
       if (!cleanUserId && !cleanEmail && !cleanPhone) {
         return {
           ok: false,
-          error: 'ဖျက်သိမ်းမည့် Customer Email, Phone, သို့မဟုတ် User ID ထည့်သွင်းပါ။',
+          error: 'Please provide the target customer Email, Phone, or User ID.',
         };
       }
 
-      if (isSupabaseConfigured) {
-        if (!adminPinRef.current) {
-          return { ok: false, error: 'Admin PIN session expired.' };
-        }
-        const res = await performAdminCloudAction({
-          adminPin: adminPinRef.current,
-          action: 'delete_user_account',
-          userId: cleanUserId,
-          email: cleanEmail,
-          phone: cleanPhone,
-        });
-
-        if (!res.ok) {
-          if (res.serviceRoleConfigured === false) {
-            setAdminServiceRoleConfigured(false);
-            setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
-          }
-          const errMsg = res.error || 'Customer account deletion failed';
-          captureAppError({
-            source: 'admin',
-            action: 'Delete Customer Account',
-            message: errMsg,
-            endpoint: '/api/admin/action',
-          });
-          return { ok: false, error: errMsg };
-        }
-
-        const deleted = res.deletedAccount;
-        const matchPhones = new Set(
-          [cleanPhone, deleted?.phone ? normalizePhone(deleted.phone) : ''].filter(Boolean) as string[],
-        );
-        const matchEmails = new Set(
-          [cleanEmail, deleted?.email ? deleted.email.trim().toLowerCase() : ''].filter(
-            Boolean,
-          ) as string[],
-        );
-        const matchIds = new Set(
-          [cleanUserId, deleted?.userId].filter(Boolean) as string[],
-        );
-        for (const p of matchPhones) {
-          matchIds.add(deriveUserIdFromPhone(p));
-          matchIds.add(`usr-${p}`);
-        }
-
-        const matchesDeleted = (item: {
-          userId?: string | null;
-          userPhone?: string | null;
-          phone?: string | null;
-          userEmail?: string | null;
-          email?: string | null;
-        }) => {
-          if (item.userId && matchIds.has(item.userId)) return true;
-          const p = normalizePhone(item.userPhone || item.phone || '');
-          if (p && matchPhones.has(p)) return true;
-          const e = (item.userEmail || item.email || '').trim().toLowerCase();
-          if (e && matchEmails.has(e)) return true;
-          return false;
-        };
-
-        setAdminCustomerWallets((prev) => prev.filter((w) => !matchesDeleted(w)));
-        setAdminBannedUsers((prev) => prev.filter((b) => !matchesDeleted(b)));
-        setAdminUserWarnings((prev) => prev.filter((w) => !matchesDeleted(w)));
-
-        for (const p of matchPhones) {
-          removeLocalDirectoryEntry({ phone: p });
-        }
-        for (const e of matchEmails) {
-          removeLocalDirectoryEntry({ email: e });
-        }
-
-        const activeUser = latestRef.current.user;
-        if (
-          activeUser &&
-          matchesDeleted({
-            userId: activeUser.userId,
-            phone: activeUser.phone,
-            email: activeUser.email,
-          })
-        ) {
-          logoutUser();
-        }
-
+      if (cleanConfirm !== 'DELETE') {
         return {
-          ok: true,
-          deletedAccount: deleted ?? null,
+          ok: false,
+          error: 'Type DELETE exactly to confirm permanent account deletion.',
         };
       }
 
-      // Offline fallback
-      removeLocalDirectoryEntry({ phone: cleanPhone, email: cleanEmail });
-      setAdminCustomerWallets((prev) =>
-        prev.filter((w) => {
-          if (cleanUserId && w.userId === cleanUserId) return false;
-          if (cleanPhone && normalizePhone(w.userPhone || '') === cleanPhone) return false;
-          if (cleanEmail && (w.userEmail || '').trim().toLowerCase() === cleanEmail) return false;
-          return true;
-        }),
-      );
       const activeUser = latestRef.current.user;
       if (
         activeUser &&
@@ -4567,9 +4478,138 @@ export function useStoreState() {
           (cleanPhone && normalizePhone(activeUser.phone || '') === cleanPhone) ||
           (cleanEmail && (activeUser.email || '').trim().toLowerCase() === cleanEmail))
       ) {
+        return {
+          ok: false,
+          error: 'You cannot delete your own currently signed-in account.',
+        };
+      }
+
+      if (!isSupabaseConfigured) {
+        return {
+          ok: false,
+          error: 'Cloud backend is not configured; cannot permanently delete account.',
+        };
+      }
+
+      if (!adminPinRef.current) {
+        return { ok: false, error: 'Admin PIN session expired.' };
+      }
+
+      const res = await performAdminCloudAction({
+        adminPin: adminPinRef.current,
+        action: 'delete_user_account',
+        userId: cleanUserId,
+        email: cleanEmail,
+        phone: cleanPhone,
+        confirmText: cleanConfirm,
+        actorUserId: activeUser?.userId || undefined,
+        actorEmail: activeUser?.email?.trim().toLowerCase() || undefined,
+        actorPhone: activeUser?.phone ? normalizePhone(activeUser.phone) : undefined,
+      });
+
+      if (!res.ok) {
+        if (res.serviceRoleConfigured === false) {
+          setAdminServiceRoleConfigured(false);
+          setAdminSyncError(res.error || 'Missing SUPABASE_SERVICE_ROLE_KEY');
+        }
+        const errMsg = res.error || 'Customer account deletion failed';
+        captureAppError({
+          source: 'admin',
+          action: 'Delete Customer Account',
+          message: errMsg,
+          endpoint: '/api/admin/action',
+        });
+        return { ok: false, error: errMsg };
+      }
+
+      const deleted = res.deletedAccount;
+      const matchPhones = new Set(
+        [cleanPhone, deleted?.phone ? normalizePhone(deleted.phone) : ''].filter(Boolean) as string[],
+      );
+      const matchEmails = new Set(
+        [cleanEmail, deleted?.email ? deleted.email.trim().toLowerCase() : ''].filter(
+          Boolean,
+        ) as string[],
+      );
+      const matchIds = new Set(
+        [cleanUserId, deleted?.userId].filter(Boolean) as string[],
+      );
+      for (const p of matchPhones) {
+        matchIds.add(deriveUserIdFromPhone(p));
+        matchIds.add(`usr-${p}`);
+      }
+
+      const matchesDeleted = (item: {
+        userId?: string | null;
+        userPhone?: string | null;
+        phone?: string | null;
+        userEmail?: string | null;
+        email?: string | null;
+        referrerId?: string | null;
+        referredUserId?: string | null;
+        referredUserPhone?: string | null;
+      }) => {
+        if (item.userId && matchIds.has(item.userId)) return true;
+        if (item.referrerId && matchIds.has(item.referrerId)) return true;
+        if (item.referredUserId && matchIds.has(item.referredUserId)) return true;
+        const p = normalizePhone(item.userPhone || item.phone || item.referredUserPhone || '');
+        if (p && matchPhones.has(p)) return true;
+        const e = (item.userEmail || item.email || '').trim().toLowerCase();
+        if (e && matchEmails.has(e)) return true;
+        return false;
+      };
+
+      setAdminCustomerWallets((prev) => prev.filter((w) => !matchesDeleted(w)));
+      setAdminBannedUsers((prev) => prev.filter((b) => !matchesDeleted(b)));
+      setAdminUserWarnings((prev) => prev.filter((w) => !matchesDeleted(w)));
+      setAdminOrders((prev) => prev.filter((o) => !matchesDeleted(o)));
+      setAdminRecharges((prev) => prev.filter((r) => !matchesDeleted(r)));
+      setAdminVipClaims((prev) => prev.filter((c) => !matchesDeleted(c)));
+      setAdminReferrals((prev) => prev.filter((r) => !matchesDeleted(r)));
+      setAdminTopReferrers((prev) =>
+        prev.filter((tr) => !matchIds.has(tr.referrerId)),
+      );
+      setOrders((prev) => prev.filter((o) => !matchesDeleted(o)));
+      setRecharges((prev) => prev.filter((r) => !matchesDeleted(r)));
+      setVipClaims((prev) => prev.filter((c) => !matchesDeleted(c)));
+      setGameSessions((prev) =>
+        prev.filter((s) => !(s as { userId?: string }).userId || !matchIds.has((s as { userId?: string }).userId || '')),
+      );
+      setHubSpinHistory((prev) => prev.filter((s) => !matchesDeleted(s)));
+
+      for (const p of matchPhones) {
+        removeLocalDirectoryEntry({ phone: p });
+      }
+      for (const e of matchEmails) {
+        removeLocalDirectoryEntry({ email: e });
+      }
+
+      if (
+        activeUser &&
+        matchesDeleted({
+          userId: activeUser.userId,
+          phone: activeUser.phone,
+          email: activeUser.email,
+        })
+      ) {
+        try {
+          window.localStorage.removeItem(STORAGE_KEYS.orders);
+          window.localStorage.removeItem(STORAGE_KEYS.recharges);
+          window.localStorage.removeItem(STORAGE_KEYS.vipClaims);
+          window.localStorage.removeItem(STORAGE_KEYS.wallet);
+          window.localStorage.removeItem(STORAGE_KEYS.messages);
+          window.localStorage.removeItem(STORAGE_KEYS.savedIds);
+          window.localStorage.removeItem(STORAGE_KEYS.spinUsage);
+        } catch {
+          // Ignore storage removal errors
+        }
         logoutUser();
       }
-      return { ok: true, deletedAccount: null };
+
+      return {
+        ok: true,
+        deletedAccount: deleted ?? null,
+      };
     },
     [logoutUser],
   );

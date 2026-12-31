@@ -269,7 +269,7 @@ export function SpinWheelFloatingWidget({
 
   return (
     <div
-      className="fixed bottom-[calc(70px+env(safe-area-inset-bottom,0px))] right-3 md:bottom-6 md:right-6 z-40 flex flex-col items-end"
+      className="fixed bottom-[calc(68px+env(safe-area-inset-bottom,0px))] right-3 md:bottom-6 md:right-6 z-40 flex flex-col items-end"
       aria-label="Spin Wheel shortcut"
     >
       <div className="relative">
@@ -299,13 +299,13 @@ export function SpinWheelFloatingWidget({
           type="button"
           onClick={onOpen}
           aria-label={openAriaLabel}
-          className="group flex flex-row md:flex-col items-center gap-1.5 md:gap-0 pl-1 pr-2.5 py-1 md:p-1.5 rounded-full md:rounded-2xl bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[0_8px_24px_rgba(0,0,0,0.24)] hover:border-[var(--ink-main)] active:scale-[0.96] transition-all cursor-pointer"
+          className="group flex flex-row md:flex-col items-center gap-1.5 md:gap-0 pl-1 pr-2.5 py-0.5 md:p-1.5 rounded-full md:rounded-2xl bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[0_8px_24px_rgba(0,0,0,0.24)] hover:border-[var(--ink-main)] active:scale-[0.96] transition-all cursor-pointer"
         >
           <div className="transition-transform duration-300 group-hover:scale-105 shrink-0">
             <div className="yy-spin-idle-wheel md:hidden">
               <SpinWheelSvg
                 segments={activeSegments}
-                size={34}
+                size={28}
                 rotation={0}
                 mini
               />

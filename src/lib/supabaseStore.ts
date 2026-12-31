@@ -3914,6 +3914,7 @@ interface DbCustomerWalletRow {
   email?: string | null;
   wallet_balance?: number | null;
   last_login_at?: string | null;
+  is_admin?: boolean | null;
 }
 
 function mapCustomerWalletRowToRecord(row: DbCustomerWalletRow): CustomerWalletRecord {
@@ -3924,6 +3925,7 @@ function mapCustomerWalletRowToRecord(row: DbCustomerWalletRow): CustomerWalletR
     userEmail: row.email || undefined,
     walletBalance: Math.max(0, Math.round(Number(row.wallet_balance) || 0)),
     lastLoginAt: row.last_login_at ? formatDbTimestamp(row.last_login_at) : undefined,
+    isProtectedAdmin: Boolean(row.is_admin),
   };
 }
 
@@ -4054,6 +4056,23 @@ export interface DeletedAccountSummary {
   authDeletedCount?: number;
   activityDeletedCount?: number;
   profileDeletedCount?: number;
+  ordersDeletedCount?: number;
+  rechargesDeletedCount?: number;
+  vipClaimsDeletedCount?: number;
+  referralsDeletedCount?: number;
+  giftRedemptionsDeletedCount?: number;
+  giftSlicesDeletedCount?: number;
+  spinHistoryDeletedCount?: number;
+  spinGrantsDeletedCount?: number;
+  spinChancesDeletedCount?: number;
+  gameTicketsDeletedCount?: number;
+  gamePurchasesDeletedCount?: number;
+  gameSessionsDeletedCount?: number;
+  bansDeletedCount?: number;
+  warningsDeletedCount?: number;
+  storageFilesDeletedCount?: number;
+  fallbackRecordsCleaned?: number;
+  tombstoneRecorded?: boolean;
 }
 
 export async function performAdminCloudAction(params: {
@@ -4065,6 +4084,10 @@ export async function performAdminCloudAction(params: {
   email?: string;
   phone?: string;
   userName?: string;
+  confirmText?: string;
+  actorUserId?: string;
+  actorEmail?: string;
+  actorPhone?: string;
   warningLevel?: UserWarningLevel;
   customMessage?: string;
   amount?: number;
@@ -4109,6 +4132,10 @@ export async function performAdminCloudAction(params: {
           email: params.email,
           phone: params.phone,
           userName: params.userName,
+          confirmText: params.confirmText,
+          actorUserId: params.actorUserId,
+          actorEmail: params.actorEmail,
+          actorPhone: params.actorPhone,
           warningLevel: params.warningLevel,
           customMessage: params.customMessage,
           amount: params.amount,
@@ -4117,7 +4144,7 @@ export async function performAdminCloudAction(params: {
           settings: params.settings,
         }),
       },
-      { maxRetries: isNonIdempotentMutation ? 0 : 2, retryDelayMs: 1500 },
+      { maxRetries: isNonIdempotentMutation || params.action === 'delete_user_account' ? 0 : 2, retryDelayMs: 1500 },
     );
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;

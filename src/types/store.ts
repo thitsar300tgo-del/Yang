@@ -703,6 +703,7 @@ export interface CustomerWalletRecord {
   userEmail?: string;
   walletBalance: number;
   lastLoginAt?: string;
+  isProtectedAdmin?: boolean;
 }
 
 export interface TelegramWebhookStatus {
