@@ -8706,7 +8706,7 @@ export function AdminPanelModal({
                   {/* Live Preview + Weighted Odds Summary */}
                   <div className="grid grid-cols-1 sm:grid-cols-[156px_1fr] gap-3 items-center p-3 rounded-xl bg-[#fffaf0] border border-[#e8cfa0]">
                     <div className="flex justify-center">
-                      <SpinWheelSvg segments={activeSpinSegments} size={148} />
+                      <SpinWheelSvg segments={activeSpinSegments} size={148} mini />
                     </div>
 
                     <div className="space-y-2.5 min-w-0">

@@ -378,9 +378,11 @@ export function SpinWheelModal({
   } | null>(null);
   const [spinError, setSpinError] = useState('');
   const finishTimerRef = useRef<number | null>(null);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
     return () => {
+      inFlightRef.current = false;
       if (finishTimerRef.current) {
         window.clearTimeout(finishTimerRef.current);
       }
@@ -389,6 +391,7 @@ export function SpinWheelModal({
 
   useEffect(() => {
     if (!isOpen) {
+      inFlightRef.current = false;
       if (finishTimerRef.current) {
         window.clearTimeout(finishTimerRef.current);
         finishTimerRef.current = null;
@@ -422,7 +425,7 @@ export function SpinWheelModal({
       : 0;
 
   const handleSpinClick = async () => {
-    if (isRequesting || isSpinning) return;
+    if (inFlightRef.current || isRequesting || isSpinning) return;
 
     if (requiresSignIn) {
       onClose();
@@ -433,7 +436,6 @@ export function SpinWheelModal({
     if (!settings.enabled) {
       const msg = 'Spin Wheel ကို ယာယီပိတ်ထားပါသည်။';
       setSpinError(msg);
-      onNotify(msg, 'warn');
       return;
     }
 
@@ -442,21 +444,20 @@ export function SpinWheelModal({
         eligibility.blockReason ||
         'ယနေ့အတွက် လှည့်ခွင့်မရှိတော့ပါ / သတ်မှတ်ငွေပမာဏ ထပ်မံဖြည့်သွင်းပါ။';
       setSpinError(blockMsg);
-      onNotify(blockMsg, 'warn');
       return;
     }
 
+    inFlightRef.current = true;
     setSpinError('');
     setWinResult(null);
     setIsRequesting(true);
+    let startedSpinAnimation = false;
 
     try {
       const res = await onPlaySpin();
       if (!res.ok || !res.segment) {
         const msg = res.error || 'Spin လှည့်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။';
         setSpinError(msg);
-        onNotify(msg, 'warn');
-        setIsRequesting(false);
         return;
       }
 
@@ -470,6 +471,7 @@ export function SpinWheelModal({
         activeSegments.length,
       );
 
+      startedSpinAnimation = true;
       setIsRequesting(false);
       setIsSpinning(true);
       setWheelRotation(nextRotation);
@@ -484,6 +486,7 @@ export function SpinWheelModal({
       }
 
       finishTimerRef.current = window.setTimeout(() => {
+        inFlightRef.current = false;
         setIsSpinning(false);
         setWinResult({
           segment: winningSeg,
@@ -504,14 +507,18 @@ export function SpinWheelModal({
         }
       }, animationMs);
     } catch (err) {
-      setIsRequesting(false);
+      startedSpinAnimation = false;
       setIsSpinning(false);
       const msg =
         err instanceof Error && err.message
           ? err.message
           : 'Spin Wheel ချိတ်ဆက်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်။';
       setSpinError(msg);
-      onNotify(msg, 'error');
+    } finally {
+      if (!startedSpinAnimation) {
+        inFlightRef.current = false;
+        setIsRequesting(false);
+      }
     }
   };
 

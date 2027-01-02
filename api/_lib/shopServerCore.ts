@@ -11685,20 +11685,20 @@ function parseSystemSpinStore(raw: unknown): SystemSpinStorePayload {
 
 async function loadSystemSpinStore(db: SupabaseClient = supabaseAdmin): Promise<{
   exists: boolean;
-  rawHash: string | null;
+  lastLoginAt: string | null;
   store: SystemSpinStorePayload;
   error?: string;
 }> {
   const { data, error } = await db
     .from('users_activity')
-    .select('user_id, password_hash')
+    .select('user_id, password_hash, last_login_at')
     .eq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID)
     .maybeSingle();
 
   if (error) {
     return {
       exists: false,
-      rawHash: null,
+      lastLoginAt: null,
       store: createEmptySystemSpinStore(),
       error: error.message,
     };
@@ -11706,29 +11706,31 @@ async function loadSystemSpinStore(db: SupabaseClient = supabaseAdmin): Promise<
   if (!data) {
     return {
       exists: false,
-      rawHash: null,
+      lastLoginAt: null,
       store: createEmptySystemSpinStore(),
     };
   }
-  const rawHash =
-    typeof (data as { password_hash?: unknown }).password_hash === 'string'
-      ? (data as { password_hash: string }).password_hash
-      : null;
+  const row = data as { password_hash?: unknown; last_login_at?: unknown };
+  const rawHash = typeof row.password_hash === 'string' ? row.password_hash : '';
+  const lastLoginAt = typeof row.last_login_at === 'string' ? row.last_login_at : null;
   return {
     exists: true,
-    rawHash,
-    store: parseSystemSpinStore(rawHash || ''),
+    lastLoginAt,
+    store: parseSystemSpinStore(rawHash),
   };
 }
 
 async function saveSystemSpinStoreCas(params: {
   db?: SupabaseClient;
   expectedExists: boolean;
-  expectedRawHash: string | null;
+  expectedLastLoginAt: string | null;
   nextStore: SystemSpinStorePayload;
 }): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
   const db = params.db ?? supabaseAdmin;
-  const nowIso = new Date().toISOString();
+  const prevMs = params.expectedLastLoginAt ? Date.parse(params.expectedLastLoginAt) : 0;
+  const nextIso = new Date(
+    Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : 0),
+  ).toISOString();
 
   // Keep payload compact inside users_activity row (retain latest 14 Myanmar days)
   const trimmedSpins = params.nextStore.spins.slice(0, 450);
@@ -11764,8 +11766,8 @@ async function saveSystemSpinStoreCas(params: {
         email: null,
         password_hash: nextRawHash,
         wallet_balance: 0,
-        last_login_at: nowIso,
-        created_at: nowIso,
+        last_login_at: nextIso,
+        created_at: nextIso,
       })
       .select('user_id')
       .maybeSingle();
@@ -11780,17 +11782,19 @@ async function saveSystemSpinStoreCas(params: {
     return { ok: true };
   }
 
+  // Use the compact last_login_at timestamp for CAS instead of password_hash so the
+  // full JSON store is never encoded into PostgREST/Warp request URL headers.
   let query = db
     .from('users_activity')
     .update({
       password_hash: nextRawHash,
-      last_login_at: nowIso,
+      last_login_at: nextIso,
     })
     .eq('user_id', SPIN_CHANCE_SYS_STORE_USER_ID);
-  if (params.expectedRawHash !== null) {
-    query = query.eq('password_hash', params.expectedRawHash);
+  if (params.expectedLastLoginAt !== null) {
+    query = query.eq('last_login_at', params.expectedLastLoginAt);
   } else {
-    query = query.is('password_hash', null);
+    query = query.is('last_login_at', null);
   }
   const upd = await query.select('user_id').maybeSingle();
   if (upd.error) {
@@ -11823,7 +11827,7 @@ async function mutateSystemSpinStoreCas<T>(
       const saved = await saveSystemSpinStoreCas({
         db,
         expectedExists: loaded.exists,
-        expectedRawHash: loaded.rawHash,
+        expectedLastLoginAt: loaded.lastLoginAt,
         nextStore: outcome.nextStore,
       });
       if (!saved.ok) {
@@ -14544,20 +14548,20 @@ function mapSystemRedemptionEntry(entry: SystemGiftCodeRedemptionEntry): GiftCod
 
 async function loadSystemGiftCodeStore(db: SupabaseClient = supabaseAdmin): Promise<{
   exists: boolean;
-  rawHash: string | null;
+  lastLoginAt: string | null;
   store: SystemGiftCodeStorePayload;
   error?: string;
 }> {
   const { data, error } = await db
     .from('users_activity')
-    .select('user_id, password_hash')
+    .select('user_id, password_hash, last_login_at')
     .eq('user_id', GIFT_CODE_SYS_STORE_USER_ID)
     .maybeSingle();
 
   if (error) {
     return {
       exists: false,
-      rawHash: null,
+      lastLoginAt: null,
       store: createEmptySystemGiftCodeStore(),
       error: error.message,
     };
@@ -14565,16 +14569,16 @@ async function loadSystemGiftCodeStore(db: SupabaseClient = supabaseAdmin): Prom
   if (!data) {
     return {
       exists: false,
-      rawHash: null,
+      lastLoginAt: null,
       store: createEmptySystemGiftCodeStore(),
     };
   }
-  const rawHash = typeof (data as { password_hash?: unknown }).password_hash === 'string'
-    ? (data as { password_hash: string }).password_hash
-    : '';
+  const row = data as { password_hash?: unknown; last_login_at?: unknown };
+  const rawHash = typeof row.password_hash === 'string' ? row.password_hash : '';
+  const lastLoginAt = typeof row.last_login_at === 'string' ? row.last_login_at : null;
   return {
     exists: true,
-    rawHash,
+    lastLoginAt,
     store: parseSystemGiftCodeStore(rawHash),
   };
 }
@@ -14582,11 +14586,14 @@ async function loadSystemGiftCodeStore(db: SupabaseClient = supabaseAdmin): Prom
 async function saveSystemGiftCodeStoreCas(params: {
   db?: SupabaseClient;
   expectedExists: boolean;
-  expectedRawHash: string | null;
+  expectedLastLoginAt: string | null;
   nextStore: SystemGiftCodeStorePayload;
 }): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
   const db = params.db ?? supabaseAdmin;
-  const nowIso = new Date().toISOString();
+  const prevMs = params.expectedLastLoginAt ? Date.parse(params.expectedLastLoginAt) : 0;
+  const nextIso = new Date(
+    Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : 0),
+  ).toISOString();
   const nextRawHash = JSON.stringify(params.nextStore);
 
   if (!params.expectedExists) {
@@ -14599,8 +14606,8 @@ async function saveSystemGiftCodeStoreCas(params: {
         email: null,
         password_hash: nextRawHash,
         wallet_balance: 0,
-        last_login_at: nowIso,
-        created_at: nowIso,
+        last_login_at: nextIso,
+        created_at: nextIso,
       })
       .select('user_id')
       .maybeSingle();
@@ -14615,15 +14622,19 @@ async function saveSystemGiftCodeStoreCas(params: {
     return { ok: true };
   }
 
+  // Use the compact last_login_at timestamp for CAS instead of password_hash so the
+  // full JSON store is never encoded into PostgREST/Warp request URL headers.
   let query = db
     .from('users_activity')
     .update({
       password_hash: nextRawHash,
-      last_login_at: nowIso,
+      last_login_at: nextIso,
     })
     .eq('user_id', GIFT_CODE_SYS_STORE_USER_ID);
-  if (params.expectedRawHash !== null) {
-    query = query.eq('password_hash', params.expectedRawHash);
+  if (params.expectedLastLoginAt !== null) {
+    query = query.eq('last_login_at', params.expectedLastLoginAt);
+  } else {
+    query = query.is('last_login_at', null);
   }
   const upd = await query.select('user_id').maybeSingle();
   if (upd.error) {
@@ -14654,7 +14665,7 @@ async function mutateSystemGiftCodeStoreCas<T>(
       const saved = await saveSystemGiftCodeStoreCas({
         db,
         expectedExists: loaded.exists,
-        expectedRawHash: loaded.rawHash,
+        expectedLastLoginAt: loaded.lastLoginAt,
         nextStore: outcome.nextStore,
       });
       if (!saved.ok) {

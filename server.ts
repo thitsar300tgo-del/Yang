@@ -257,9 +257,11 @@ async function bootstrapServer() {
           ? 'Invalid JSON request body.'
           : status === 413
             ? 'Request payload too large.'
-            : status >= 500
-              ? 'Internal server error'
-              : 'Request failed.';
+            : status === 431
+              ? 'Request headers too large. Please refresh or sign in again.'
+              : status >= 500
+                ? 'Internal server error'
+                : 'Request failed.';
       console.error(`[server:${req.method} ${req.path}] Middleware caught error:`, err);
       res.status(status).json({
         ok: false,

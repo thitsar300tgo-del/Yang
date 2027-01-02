@@ -301,17 +301,15 @@ export function SpinWheelGame({
     gamesAudio.lever();
 
     const requestId = `lspin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    let startedSpinAnimation = false;
 
     try {
       const res = await onPlaySpinWheel(requestId);
       if (!mountedRef.current) return;
 
       if (!res.ok || !res.segment) {
-        inFlightRef.current = false;
-        setIsRequesting(false);
         const errMsg = res.error || 'Spin Wheel request failed. Please try again.';
         setSpinError(errMsg);
-        onNotify(errMsg, 'error');
         return;
       }
 
@@ -333,6 +331,7 @@ export function SpinWheelGame({
       );
       const durationMs = prefersReducedMotion ? 260 : 4200;
 
+      startedSpinAnimation = true;
       setIsRequesting(false);
       setIsSpinning(true);
       setTransitionDurationMs(durationMs);
@@ -434,12 +433,17 @@ export function SpinWheelGame({
       }, durationMs + 70);
     } catch (err) {
       if (!mountedRef.current) return;
-      inFlightRef.current = false;
-      setIsRequesting(false);
+      startedSpinAnimation = false;
       setIsSpinning(false);
       const errMsg = err instanceof Error ? err.message : 'Spin Wheel failed.';
       setSpinError(errMsg);
-      onNotify(errMsg, 'error');
+    } finally {
+      if (!startedSpinAnimation) {
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setIsRequesting(false);
+        }
+      }
     }
   }, [
     canSpinNow,

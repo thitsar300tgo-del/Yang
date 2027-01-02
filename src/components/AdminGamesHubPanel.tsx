@@ -141,6 +141,7 @@ export function AdminGamesHubPanel({
     text: string;
   } | null>(null);
   const adjustLockRef = useRef(false);
+  const resetLockRef = useRef(false);
 
   useEffect(() => {
     if (!isDirty && settings) {
@@ -263,7 +264,7 @@ export function AdminGamesHubPanel({
   };
 
   const handleConfirmAdjustment = async () => {
-    if (!pendingConfirm || !onAdjustSpinChance || adjustLockRef.current) return;
+    if (!pendingConfirm || !onAdjustSpinChance || isSubmittingAdjust || adjustLockRef.current) return;
     adjustLockRef.current = true;
     setIsSubmittingAdjust(true);
     setAdjustFeedback(null);
@@ -277,7 +278,6 @@ export function AdminGamesHubPanel({
       if (!res.ok) {
         const msg = res.error || 'Could not update Spin Chances.';
         setAdjustFeedback({ tone: 'error', text: msg });
-        onNotify(msg, 'error');
         return;
       }
 
@@ -307,7 +307,6 @@ export function AdminGamesHubPanel({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bonus spin adjustment failed.';
       setAdjustFeedback({ tone: 'error', text: msg });
-      onNotify(msg, 'error');
     } finally {
       adjustLockRef.current = false;
       setIsSubmittingAdjust(false);
@@ -315,7 +314,8 @@ export function AdminGamesHubPanel({
   };
 
   const handleResetSelectedUserToday = async () => {
-    if (!selectedAccount || !onResetUserSpinsToday || isResettingUser) return;
+    if (!selectedAccount || !onResetUserSpinsToday || isResettingUser || resetLockRef.current) return;
+    resetLockRef.current = true;
     setIsResettingUser(true);
     setAdjustFeedback(null);
     try {
@@ -323,7 +323,6 @@ export function AdminGamesHubPanel({
       if (!res.ok) {
         const msg = res.error || 'Could not reset user spins today.';
         setAdjustFeedback({ tone: 'error', text: msg });
-        onNotify(msg, 'error');
         return;
       }
       const msg =
@@ -341,8 +340,8 @@ export function AdminGamesHubPanel({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to reset user spins.';
       setAdjustFeedback({ tone: 'error', text: msg });
-      onNotify(msg, 'error');
     } finally {
+      resetLockRef.current = false;
       setIsResettingUser(false);
     }
   };

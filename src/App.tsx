@@ -155,19 +155,46 @@ export default function App() {
     });
   }, [store.shopSettings?.shopLogo]);
 
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
+
   const notify = useCallback(
     (message: string, tone: ToastItem['tone'] = 'info') => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
-      const durationMs = tone === 'error' || tone === 'warn' ? 7500 : 3800;
-      window.setTimeout(() => {
+      const isAlert = tone === 'error' || tone === 'warn';
+      if (isAlert) {
+        toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+        toastTimersRef.current.clear();
+        setToasts([{ id, message, tone }]);
+      } else {
+        setToasts((prev) => {
+          const withoutAlerts = prev.filter((t) => t.tone !== 'error' && t.tone !== 'warn');
+          return [...withoutAlerts.slice(-1), { id, message, tone }];
+        });
+      }
+      const durationMs = isAlert ? 7500 : 3800;
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, durationMs);
+      toastTimersRef.current.set(id, timerId);
     },
     [],
   );
 
   const dismissToast = useCallback((id: string) => {
+    const timerId = toastTimersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 

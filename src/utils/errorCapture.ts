@@ -150,12 +150,14 @@ export function captureAppError(input: CaptureAppErrorInput): CapturedAppError |
   const details = extractErrorDetails(input.error, input.details);
   const nowMs = Date.now();
 
+  const entryAction = sanitizeSensitiveText(input.action || 'Application Action', 120);
+
   // Deduplicate rapid identical errors (or matching endpoint+message) within 5 seconds
   const duplicate = errorHistory.find(
     (item) =>
       !item.dismissed &&
       nowMs - new Date(item.timestamp).getTime() < 5000 &&
-      ((item.action === input.action &&
+      ((item.action === entryAction &&
         item.message === message &&
         item.endpoint === input.endpoint) ||
         (Boolean(input.endpoint) &&
@@ -166,10 +168,24 @@ export function captureAppError(input: CaptureAppErrorInput): CapturedAppError |
     return duplicate;
   }
 
+  // Replace previous undismissed errors for the same endpoint, action, or header-size issue
+  // so error banners never stack on top of each other.
+  const incomingIsHeaderSize = isHeaderTooLargeError(0, message);
+  const filteredHistory = errorHistory.map((item) => {
+    if (item.dismissed) return item;
+    const sameEndpoint = Boolean(input.endpoint) && item.endpoint === input.endpoint;
+    const sameAction = item.source === (input.source || 'runtime') && item.action === entryAction;
+    const bothHeaderSize = incomingIsHeaderSize && isHeaderTooLargeError(0, item.message);
+    if (sameEndpoint || sameAction || bothHeaderSize) {
+      return { ...item, dismissed: true };
+    }
+    return item;
+  });
+
   const entry: CapturedAppError = {
     id: `err-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
     source: input.source || 'runtime',
-    action: sanitizeSensitiveText(input.action || 'Application Action', 120),
+    action: entryAction,
     message,
     endpoint: input.endpoint ? sanitizeSensitiveText(input.endpoint, 200) : undefined,
     route: sanitizeSensitiveText(route, 200),
@@ -180,7 +196,7 @@ export function captureAppError(input: CaptureAppErrorInput): CapturedAppError |
     onRetry: input.onRetry,
   };
 
-  errorHistory = [entry, ...errorHistory].slice(0, MAX_CAPTURED_ERRORS);
+  errorHistory = [entry, ...filteredHistory].slice(0, MAX_CAPTURED_ERRORS);
   notifyListeners();
   return entry;
 }
@@ -321,6 +337,82 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
+export const MAX_AUTH_TOKEN_LENGTH = 8192;
+export const HEADER_TOO_LARGE_USER_MESSAGE =
+  'Session headers became too large. Please sign out and sign in again, then retry.';
+
+const ALLOWED_REQUEST_HEADERS = new Map<string, string>([
+  ['content-type', 'Content-Type'],
+  ['cache-control', 'Cache-Control'],
+  ['authorization', 'Authorization'],
+  ['accept', 'Accept'],
+]);
+
+export function isHeaderTooLargeError(status?: number, rawMessage?: unknown): boolean {
+  if (status === 431) return true;
+  const text =
+    typeof rawMessage === 'string'
+      ? rawMessage
+      : rawMessage instanceof Error
+        ? rawMessage.message
+        : rawMessage && typeof rawMessage === 'object'
+          ? String(
+              (rawMessage as Record<string, unknown>).error ??
+                (rawMessage as Record<string, unknown>).message ??
+                '',
+            )
+          : '';
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('request headers too large') ||
+    lower.includes('header fields too large') ||
+    lower.includes('possible memory attack') ||
+    lower.includes('warp:')
+  );
+}
+
+/**
+ * Normalizes outbound API request headers into a minimal, duplicate-free map
+ * so retries or callers can never concatenate header values or leak oversized data.
+ */
+export function sanitizeRequestHeaders(
+  headersInit?: HeadersInit,
+): Record<string, string> {
+  const clean: Record<string, string> = {};
+  if (!headersInit) return clean;
+
+  const setHeader = (rawKey: string, rawVal: string) => {
+    const canonical = ALLOWED_REQUEST_HEADERS.get(rawKey.trim().toLowerCase());
+    if (!canonical) return;
+    const trimmed = String(rawVal ?? '').trim();
+    if (!trimmed) return;
+    if (canonical === 'Authorization') {
+      const tokenPart = trimmed.replace(/^Bearer\s+/i, '').trim();
+      if (!tokenPart || tokenPart.length > MAX_AUTH_TOKEN_LENGTH) return;
+      clean.Authorization = `Bearer ${tokenPart}`;
+      return;
+    }
+    if (trimmed.length > 512) return;
+    clean[canonical] = trimmed;
+  };
+
+  if (typeof Headers !== 'undefined' && headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => setHeader(key, value));
+  } else if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      setHeader(key, value);
+    }
+  } else {
+    for (const [key, value] of Object.entries(headersInit)) {
+      if (typeof value === 'string') {
+        setHeader(key, value);
+      }
+    }
+  }
+
+  return clean;
+}
+
 function isRetryableHttpStatus(status: number): boolean {
   return status === 429 || status === 502 || status === 503 || status === 504;
 }
@@ -335,17 +427,26 @@ export async function fetchWithAutoRetry(
 ): Promise<Response> {
   const maxRetries = Math.max(0, options?.maxRetries ?? 2);
   const retryDelayMs = Math.max(100, options?.retryDelayMs ?? 1500);
+  const cleanHeaders = init?.headers ? sanitizeRequestHeaders(init.headers) : undefined;
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const hasRetriesRemaining = attempt < maxRetries;
-    const attemptInit: RequestInit = init ? { ...init } : {};
+    const attemptInit: RequestInit = init
+      ? {
+          ...init,
+          ...(cleanHeaders ? { headers: { ...cleanHeaders } } : {}),
+        }
+      : {};
     if (hasRetriesRemaining) {
       suppressedFetchInits.add(attemptInit);
     }
 
     try {
       const response = await fetch(input, attemptInit);
+      if (isHeaderTooLargeError(response.status)) {
+        return response;
+      }
       if (hasRetriesRemaining) {
         if (isRetryableHttpStatus(response.status)) {
           await sleepMs(retryDelayMs);
@@ -356,6 +457,9 @@ export async function fetchWithAutoRetry(
             .clone()
             .text()
             .catch(() => '');
+          if (isHeaderTooLargeError(response.status, errBodyText)) {
+            return response;
+          }
           if (isTransientFetchFailure(errBodyText)) {
             await sleepMs(retryDelayMs);
             continue;
@@ -368,7 +472,12 @@ export async function fetchWithAutoRetry(
       const aborted =
         (init?.signal && init.signal.aborted) ||
         (err instanceof Error && err.name === 'AbortError');
-      if (!aborted && hasRetriesRemaining && isTransientFetchFailure(err)) {
+      if (
+        !aborted &&
+        hasRetriesRemaining &&
+        !isHeaderTooLargeError(0, err) &&
+        isTransientFetchFailure(err)
+      ) {
         await sleepMs(retryDelayMs);
         continue;
       }

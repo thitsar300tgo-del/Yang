@@ -76,11 +76,34 @@ import {
   uploadReceiptToStorage,
 } from './supabaseClient';
 import {
+  HEADER_TOO_LARGE_USER_MESSAGE,
+  MAX_AUTH_TOKEN_LENGTH,
   captureAppError,
   fetchWithAutoRetry,
+  isHeaderTooLargeError,
   isTransientFetchFailure,
   retryOnTransientError,
+  sanitizeRequestHeaders,
 } from '../utils/errorCapture';
+
+async function getCompactAccessToken(
+  providedToken?: string,
+): Promise<{ token: string | null; tooLarge: boolean }> {
+  let raw = typeof providedToken === 'string' ? providedToken.trim() : '';
+  if (!raw && supabase) {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      raw = sessionData?.session?.access_token?.trim() || '';
+    } catch {
+      return { token: null, tooLarge: false };
+    }
+  }
+  if (!raw) return { token: null, tooLarge: false };
+  if (raw.length > MAX_AUTH_TOKEN_LENGTH) {
+    return { token: null, tooLarge: true };
+  }
+  return { token: raw, tooLarge: false };
+}
 
 export { deriveUserIdFromPhone, normalizePhone };
 
@@ -674,16 +697,27 @@ async function fetchCustomerHistoryFromServer(accessToken: string): Promise<{
   resolvedUserIds?: string[];
 }> {
   try {
+    const auth = await getCompactAccessToken(accessToken);
+    if (auth.tooLarge || !auth.token) {
+      return {
+        ok: false,
+        orders: [],
+        recharges: [],
+        vipClaims: [],
+        banStatus: null,
+        warnings: [],
+      };
+    }
     const res = await fetchWithAutoRetry(
       '/api/customer/history',
       {
         method: 'POST',
         cache: 'no-store',
-        headers: {
+        headers: sanitizeRequestHeaders({
           'Content-Type': 'application/json',
           'Cache-Control': 'no-cache',
-          Authorization: `Bearer ${accessToken}`,
-        },
+          Authorization: `Bearer ${auth.token}`,
+        }),
       },
       { maxRetries: 2, retryDelayMs: 1500 },
     );
@@ -3865,20 +3899,15 @@ export async function playCloudSpinWheel(params: {
     return { ok: false, error: 'Supabase is not configured' };
   }
 
-  let accessToken: string | undefined;
-  try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    accessToken = sessionData?.session?.access_token;
-  } catch {
-    // Proceed cleanly if session fetch fails
+  const auth = await getCompactAccessToken();
+  if (auth.tooLarge) {
+    return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
   }
 
-  const headers: Record<string, string> = {
+  const headers = sanitizeRequestHeaders({
     'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers.Authorization = `Bearer ${accessToken}`;
-  }
+    ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+  });
 
   const requestId =
     params.requestId && /^[A-Za-z0-9_-]{8,96}$/.test(params.requestId)
@@ -3899,12 +3928,20 @@ export async function playCloudSpinWheel(params: {
 
   const data = (await res.json().catch(() => null)) as PlaySpinWheelResponse | null;
   if (!res.ok || !data) {
+    const rawErr = data?.error || `Spin Wheel error (HTTP ${res.status})`;
     return {
       ok: false,
-      error: data?.error || `Spin Wheel error (HTTP ${res.status})`,
+      error: isHeaderTooLargeError(res.status, rawErr)
+        ? HEADER_TOO_LARGE_USER_MESSAGE
+        : rawErr,
     };
   }
-  return data;
+  return {
+    ...data,
+    ...(data.error && isHeaderTooLargeError(res.status, data.error)
+      ? { error: HEADER_TOO_LARGE_USER_MESSAGE }
+      : {}),
+  };
 }
 
 interface DbCustomerWalletRow {
@@ -4165,7 +4202,10 @@ export async function performAdminCloudAction(params: {
     };
 
     if (!res.ok || !data.ok) {
-      const errMsg = data.error || `Admin action error (HTTP ${res.status})`;
+      const rawErrMsg = data.error || `Admin action error (HTTP ${res.status})`;
+      const errMsg = isHeaderTooLargeError(res.status, rawErrMsg)
+        ? HEADER_TOO_LARGE_USER_MESSAGE
+        : rawErrMsg;
       if (res.status !== 401 && !data.duplicate) {
         captureAppError({
           source: 'admin',
@@ -4280,9 +4320,17 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
     };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return {
+        ok: false,
+        referrals: [],
+        stats: emptyCustomerReferralStats(),
+        walletHistory: [],
+        error: HEADER_TOO_LARGE_USER_MESSAGE,
+      };
+    }
+    if (!auth.token) {
       return {
         ok: false,
         referrals: [],
@@ -4293,18 +4341,21 @@ export async function fetchCustomerReferralData(): Promise<CustomerReferralRespo
     }
     const res = await fetch('/api/customer/referral', {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+      headers: sanitizeRequestHeaders({
+        Authorization: `Bearer ${auth.token}`,
+      }),
     });
     const data = (await res.json().catch(() => ({}))) as Partial<CustomerReferralResponse>;
     if (!res.ok || !data.ok) {
+      const rawErr = data.error || `Referral load failed (HTTP ${res.status})`;
       return {
         ok: false,
         referrals: [],
         stats: emptyCustomerReferralStats(),
         walletHistory: [],
-        error: data.error || `Referral load failed (HTTP ${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -4337,17 +4388,19 @@ export async function claimCustomerReferralBonuses(
     return { ok: false, error: 'Supabase is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Authentication required.' };
     }
     const res = await fetch('/api/customer/referral', {
       method: 'POST',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({
         action: 'claim',
         ...(referralId ? { referralId } : {}),
@@ -4358,6 +4411,7 @@ export async function claimCustomerReferralBonuses(
       ? { ...emptyCustomerReferralStats(), ...data.stats }
       : undefined;
     if (!res.ok || !data.ok) {
+      const rawErr = data.error || `Bonus claim failed (HTTP ${res.status})`;
       return {
         ok: false,
         duplicate: Boolean(data.duplicate || res.status === 409),
@@ -4365,7 +4419,9 @@ export async function claimCustomerReferralBonuses(
         referrals: Array.isArray(data.referrals) ? data.referrals : undefined,
         stats: normalizedStats,
         walletHistory: Array.isArray(data.walletHistory) ? data.walletHistory : undefined,
-        error: data.error || `Bonus claim failed (HTTP ${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -4409,17 +4465,19 @@ export async function applyCustomerReferralCode(
     return { ok: false, error: 'Supabase is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Authentication required.' };
     }
     const res = await fetch('/api/customer/referral', {
       method: 'POST',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({ action: 'apply', referralCode: cleanCode }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -4431,10 +4489,13 @@ export async function applyCustomerReferralCode(
       error?: string;
     };
     if (!res.ok || !data.ok) {
+      const rawErr = data.error || `Referral apply failed (HTTP ${res.status})`;
       return {
         ok: false,
         duplicate: Boolean(data.duplicate || res.status === 409),
-        error: data.error || `Referral apply failed (HTTP ${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     clearStoredRefCode();
@@ -4472,7 +4533,6 @@ export async function saveCustomerReferralCodeToCloud(params: {
         await supabase.auth
           .updateUser({
             data: {
-              ...existingMeta,
               referral_code: cleanCode,
             },
           })
@@ -4534,22 +4594,30 @@ export async function fetchGamesStatusFromServer(): Promise<ServerGamesStatusRes
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Please sign in to access Games Hub.' };
     }
     const res = await fetch('/api/customer/history?action=games-status', {
       method: 'GET',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
     });
     const data = (await res.json().catch(() => ({}))) as ServerGamesStatusResponse;
     if (!res.ok || !data?.ok) {
-      return { ok: false, error: data?.error || `Failed to load games (${res.status})` };
+      const rawErr = data?.error || `Failed to load games (${res.status})`;
+      return {
+        ok: false,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
+      };
     }
     return {
       ok: true,
@@ -4610,19 +4678,21 @@ export async function playHubSpinWheelOnServer(params: {
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Spin Wheel လှည့်ရန် အကောင့်အရင် ဝင်ရောက်ပေးပါ။' };
     }
     const res = await fetch('/api/customer/history?action=spin-wheel-play', {
       method: 'POST',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({ requestId: params.requestId }),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -4682,7 +4752,11 @@ export async function playHubSpinWheelOnServer(params: {
         maxSpinsPerDay: maxPerDay,
         noSpinsRemaining: Boolean(data.noSpinsRemaining),
         insufficientBalance: Boolean(data.insufficientBalance),
-        error: typeof data.error === 'string' ? data.error : `Spin error (${res.status})`,
+        error: isHeaderTooLargeError(res.status, data.error)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : typeof data.error === 'string'
+            ? data.error
+            : `Spin error (${res.status})`,
       };
     }
 
@@ -4742,19 +4816,21 @@ export async function purchaseGameTicketsOnServer(params: {
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Please sign in to buy game tickets.' };
     }
     const res = await fetch('/api/customer/history?action=games-tickets-purchase', {
       method: 'POST',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({
         packId: params.packId,
         requestId: params.requestId,
@@ -4768,11 +4844,14 @@ export async function purchaseGameTicketsOnServer(params: {
       ? Math.max(0, Math.floor(data.ticketBalance))
       : undefined;
     if (!res.ok || !data.ok) {
+      const rawErr = typeof data.error === 'string' ? data.error : `Purchase error (${res.status})`;
       return {
         ok: false,
         walletBalance: wb,
         ticketBalance: tb,
-        error: typeof data.error === 'string' ? data.error : `Purchase error (${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -4804,19 +4883,21 @@ export async function startGameSessionOnServer(params: {
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Please sign in to play.' };
     }
     const res = await fetch('/api/customer/history?action=games-session-start', {
       method: 'POST',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({
         gameId: params.gameId,
         requestId: params.requestId,
@@ -4830,11 +4911,14 @@ export async function startGameSessionOnServer(params: {
       ? Math.max(0, Math.floor(data.ticketBalance))
       : undefined;
     if (!res.ok || !data.ok) {
+      const rawErr = typeof data.error === 'string' ? data.error : `Could not start (${res.status})`;
       return {
         ok: false,
         walletBalance: wb,
         ticketBalance: tb,
-        error: typeof data.error === 'string' ? data.error : `Could not start (${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -4868,19 +4952,21 @@ export async function completeGameSessionOnServer(params: {
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return { ok: false, error: HEADER_TOO_LARGE_USER_MESSAGE };
+    }
+    if (!auth.token) {
       return { ok: false, error: 'Please sign in to claim reward.' };
     }
     const res = await fetch('/api/customer/history?action=games-session-complete', {
       method: 'POST',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({
         sessionId: params.sessionId,
         score: Math.max(0, Math.round(params.score)),
@@ -4894,11 +4980,14 @@ export async function completeGameSessionOnServer(params: {
       ? Math.max(0, Math.floor(data.ticketBalance))
       : undefined;
     if (!res.ok || !data.ok) {
+      const rawErr = typeof data.error === 'string' ? data.error : `Claim failed (${res.status})`;
       return {
         ok: false,
         walletBalance: wb,
         ticketBalance: tb,
-        error: typeof data.error === 'string' ? data.error : `Claim failed (${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -4939,9 +5028,15 @@ export async function redeemGiftCodeOnServer(params: {
     return { ok: false, error: 'Server is not configured.' };
   }
   try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) {
+    const auth = await getCompactAccessToken();
+    if (auth.tooLarge) {
+      return {
+        ok: false,
+        errorCode: 'HEADER_TOO_LARGE',
+        error: HEADER_TOO_LARGE_USER_MESSAGE,
+      };
+    }
+    if (!auth.token) {
       return {
         ok: false,
         errorCode: 'UNAUTHORIZED',
@@ -4951,11 +5046,11 @@ export async function redeemGiftCodeOnServer(params: {
     const res = await fetch('/api/customer/history?action=gift-code-redeem', {
       method: 'POST',
       cache: 'no-store',
-      headers: {
+      headers: sanitizeRequestHeaders({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',
-        Authorization: `Bearer ${token}`,
-      },
+        Authorization: `Bearer ${auth.token}`,
+      }),
       body: JSON.stringify({
         code: params.code,
         requestId: params.requestId,
@@ -4967,15 +5062,22 @@ export async function redeemGiftCodeOnServer(params: {
         ? Math.max(0, Math.round(data.walletBalance))
         : undefined;
     if (!res.ok || !data.ok) {
+      const rawErr =
+        typeof data.error === 'string'
+          ? data.error
+          : `Gift code ထုတ်ယူ၍မရပါ (${res.status})`;
       return {
         ok: false,
         walletBalance: wb,
-        errorCode: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+        errorCode: isHeaderTooLargeError(res.status, rawErr)
+          ? 'HEADER_TOO_LARGE'
+          : typeof data.errorCode === 'string'
+            ? data.errorCode
+            : undefined,
         schemaNeedsMigration: Boolean(data.schemaNeedsMigration),
-        error:
-          typeof data.error === 'string'
-            ? data.error
-            : `Gift code ထုတ်ယူ၍မရပါ (${res.status})`,
+        error: isHeaderTooLargeError(res.status, rawErr)
+          ? HEADER_TOO_LARGE_USER_MESSAGE
+          : rawErr,
       };
     }
     return {
@@ -5008,20 +5110,26 @@ async function postAdminGiftCodeRequest(
     const res = await fetch('/api/admin/action', {
       method: 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
+      headers: sanitizeRequestHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const ok = Boolean(res.ok && data.ok);
+    const rawError = typeof data.error === 'string' ? data.error : undefined;
     return {
       ...data,
-      ok: Boolean(res.ok && data.ok),
+      ok,
       status: res.status,
+      ...(!ok && isHeaderTooLargeError(res.status, rawError)
+        ? { error: HEADER_TOO_LARGE_USER_MESSAGE }
+        : {}),
     };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error.';
     return {
       ok: false,
       status: 0,
-      error: err instanceof Error ? err.message : 'Network error.',
+      error: isHeaderTooLargeError(0, msg) ? HEADER_TOO_LARGE_USER_MESSAGE : msg,
     };
   }
 }
